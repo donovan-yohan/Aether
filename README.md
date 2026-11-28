@@ -16,6 +16,15 @@
 
 ---
 
+## Windows desktop fork
+
+The `windows-desktop` branch builds on Aether v2.2.0. Build the branch from source for these changes. The installation links below point to upstream releases.
+
+- Right-click a Caelestia launcher result or press **Shift+Enter** to open its action menu. Use the arrow keys to move through the menu and **Escape** to return to search.
+- Use **Ctrl+Shift+Enter** to run a supported app as administrator, **Ctrl+Shift+C** to copy the result, **Ctrl+Shift+E** to open its location, or **Ctrl+Shift+R** to open its folder in Terminal. **Ctrl+Shift+Delete** opens Windows installation settings for supported apps.
+- Caelestia requests exclusive keyboard focus while its launcher is open.
+- To keep the native Windows taskbar hidden, open `>aether`. Enable **Hide the Windows taskbar** and turn off **Reveal the Windows taskbar at the screen edge**. The native taskbar returns when Aether quits.
+
 ## Install
 
 1. Download **AetherSetup.exe** from the [latest release](https://github.com/crszy/aether/releases/latest)

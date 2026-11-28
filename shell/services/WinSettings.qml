@@ -21,7 +21,9 @@ Singleton {
     readonly property string ryokuUserShell: `${String(Quickshell.env("USERPROFILE") || "").replace(/\\/g, "/")}/.config/quickshell/ryoku/shell.qml`
     readonly property string ryokuShell: Win.FsUtils.classify(ryokuUserShell) === "file" ? ryokuUserShell : packageDir ? `${packageDir}/ryoku/shell/shell.qml` : ""
 
-    property alias hideTaskbar: adapter.hideTaskbar          // hide Windows' taskbar; it peeks out on hover
+    property alias hideTaskbar: adapter.hideTaskbar
+    property alias taskbarRevealOnHover: adapter.taskbarRevealOnHover
+    readonly property bool taskbarRevealSupported: typeof Win.Taskbar.revealOnHover === "boolean"
     property alias lockStyle: adapter.lockStyle              // "caelestia" (this shell's lock screen) or "windows"
     property alias lockOnStart: adapter.lockOnStart          // (reserved)
     property alias lockBlur: adapter.lockBlur                // 0..1 blur of the desktop/wallpaper behind the lock
@@ -312,6 +314,8 @@ Singleton {
     }
 
     function apply(): void {
+        if (taskbarRevealSupported)
+            Win.Taskbar.revealOnHover = adapter.taskbarRevealOnHover;
         Win.Taskbar.hoverOnly = adapter.hideTaskbar;
         Win.PasswordCheck.pinSalt = adapter.pinSalt;
         Win.PasswordCheck.pinHash = adapter.pinHash;
@@ -375,6 +379,7 @@ Singleton {
             id: adapter
 
             property bool hideTaskbar: false
+            property bool taskbarRevealOnHover: true
             property string lockStyle: "caelestia"
             property bool lockOnStart: false
             property real lockBlur: 0.3
@@ -476,6 +481,7 @@ Singleton {
             property string pinSalt: ""
 
             onHideTaskbarChanged: root.apply()
+            onTaskbarRevealOnHoverChanged: root.apply()
             onPinHashChanged: root.apply()
         }
     }

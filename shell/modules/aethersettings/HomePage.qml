@@ -235,9 +235,17 @@ PageScroll {
     }
     ToggleRow {
         label: "Hide the Windows taskbar"
-        desc: "Your bar takes over; Windows' slides in at the screen edge"
+        desc: "The native taskbar returns when Aether quits"
         checked: Cae.WinSettings.hideTaskbar
         onToggled: v => Cae.WinSettings.hideTaskbar = v
+    }
+    ToggleRow {
+        visible: Cae.WinSettings.taskbarRevealSupported
+        enabled: Cae.WinSettings.hideTaskbar
+        label: "Reveal the Windows taskbar at the screen edge"
+        desc: "Turn this off to keep the native taskbar hidden while Aether runs"
+        checked: Cae.WinSettings.taskbarRevealOnHover
+        onToggled: v => Cae.WinSettings.taskbarRevealOnHover = v
     }
     SegRow {
         label: "Aether colours"
