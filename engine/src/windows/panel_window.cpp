@@ -248,28 +248,28 @@ HRGN toHrgn(const QRegion& region) {
 // Top layer then go below it. Windows only tells AppBars this (ABN_FULLSCREENAPP), and registering one needs
 // Explorer's taskbar - without Explorer every registration fails, so bars stayed over fullscreen games
 // (2026-11-08, Roblox). This check needs nothing from Explorer.
-bool foregroundAppIsFullscreen() {
+std::optional<QRect> foregroundFullscreenBounds() {
 	HWND fg = GetForegroundWindow();
-	if (fg == nullptr || !IsWindowVisible(fg) || IsIconic(fg) || isOwnProcessWindow(fg)) return false;
+	if (fg == nullptr || !IsWindowVisible(fg) || IsIconic(fg) || isOwnProcessWindow(fg)) return std::nullopt;
 
 	wchar_t cls[32] {};
 	GetClassNameW(fg, cls, 32);
 	if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, L"Shell_TrayWnd") == 0) {
-		return false; // the desktop
+		return std::nullopt; // the desktop
 	}
 
 	// screen-sized windows that are not an app on screen: they stayed foreground after a screenshot (the snipping
 	// overlay is cloaked, not destroyed) or after leaving fullscreen, and the bars stayed under everything until a
 	// key gave Aether the focus (2026-11-21). Cloaked, click-through, no-activate and tool windows are overlays.
 	BOOL cloaked = FALSE;
-	if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+	if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return std::nullopt;
 	auto exStyle = GetWindowLongPtrW(fg, GWL_EXSTYLE);
-	if ((exStyle & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) != 0) return false;
+	if ((exStyle & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) != 0) return std::nullopt;
 	if ((exStyle & WS_EX_LAYERED) != 0) {
 		BYTE alpha = 255;
 		DWORD layeredFlags = 0;
 		if (GetLayeredWindowAttributes(fg, nullptr, &alpha, &layeredFlags) && (layeredFlags & LWA_ALPHA) != 0 && alpha == 0) {
-			return false;
+			return std::nullopt;
 		}
 	}
 	// another Quickshell (a second shell, its wallpaper / backdrop) or AetherWM's own windows are not a game
@@ -287,7 +287,7 @@ bool foregroundAppIsFullscreen() {
 				if (_wcsicmp(name, L"qsw.exe") == 0 || _wcsicmp(name, L"qs.exe") == 0 || _wcsicmp(name, L"aetherwm.exe") == 0
 				    || _wcsicmp(name, L"komorebi.exe") == 0 || _wcsicmp(name, L"ScreenClippingHost.exe") == 0)
 				{
-					return false;
+					return std::nullopt;
 				}
 			}
 		}
@@ -297,11 +297,12 @@ bool foregroundAppIsFullscreen() {
 	MONITORINFO info {};
 	info.cbSize = sizeof(info);
 	if (!GetWindowRect(fg, &rect) || !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &info)) {
-		return false;
+		return std::nullopt;
 	}
 	// maximized windows stop at the work area (the bars' reserved edges), so they do not count
-	return rect.left <= info.rcMonitor.left && rect.top <= info.rcMonitor.top && rect.right >= info.rcMonitor.right
-	    && rect.bottom >= info.rcMonitor.bottom;
+	const auto bounds = toQRect(rect);
+	if (!bounds.contains(toQRect(info.rcMonitor))) return std::nullopt;
+	return bounds;
 }
 
 class WinPanelStack {
@@ -315,7 +316,8 @@ public:
 			auto* fullscreenPoll = new QTimer(VirtualDesktops::instance());
 			fullscreenPoll->setInterval(500);
 			QObject::connect(fullscreenPoll, &QTimer::timeout, VirtualDesktops::instance(), [] {
-				stack->setFullscreenAppActive(foregroundAppIsFullscreen());
+				stack->syncFullscreenApp();
+				stack->repairTopPanels();
 			});
 			fullscreenPoll->start();
 
@@ -406,21 +408,39 @@ public:
 		}
 	}
 
-	[[nodiscard]] bool fullscreenAppActive() const { return this->mFullscreenApp; }
+	[[nodiscard]] bool fullscreenCovers(HWND hwnd) const {
+		if (!this->mFullscreenBounds) return false;
+		MONITORINFO info {};
+		info.cbSize = sizeof(info);
+		return GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL), &info)
+		    && this->mFullscreenBounds->contains(toQRect(info.rcMonitor));
+	}
 
-	void setFullscreenAppActive(bool active) {
-		if (active == this->mFullscreenApp) return;
-		this->mFullscreenApp = active;
-		WindowManager::setFullscreenApp(active); // QML: game mode follows it
+	void syncFullscreenApp() {
+		const auto bounds = foregroundFullscreenBounds();
+		if (bounds == this->mFullscreenBounds) return;
+		this->mFullscreenBounds = bounds;
+		WindowManager::setFullscreenApp(bounds.has_value()); // QML: game mode follows it
 
 		for (auto* panel: this->mPanels) {
 			if (panel->bLayer == PanelLayer::Top) panel->updateLayer();
 		}
 	}
 
+	void repairTopPanels() {
+		for (auto* panel: this->mPanels) {
+			if (panel->bLayer != PanelLayer::Top) continue;
+			auto* hwnd = panel->hwnd();
+			if (hwnd == nullptr || !IsWindowVisible(hwnd)) continue;
+
+			const auto topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+			if (topmost == this->fullscreenCovers(hwnd)) panel->updateLayer();
+		}
+	}
+
 private:
 	QList<WinPanelWindow*> mPanels;
-	bool mFullscreenApp = false;
+	std::optional<QRect> mFullscreenBounds;
 };
 
 bool WinProxiedWindow::event(QEvent* event) {
@@ -1033,7 +1053,7 @@ void WinPanelWindow::updateLayer() {
 	case PanelLayer::Background:
 	case PanelLayer::Bottom: insertAfter = HWND_BOTTOM; break;
 	case PanelLayer::Top:
-		insertAfter = WinPanelStack::instance()->fullscreenAppActive() ? HWND_BOTTOM : HWND_TOPMOST;
+		insertAfter = WinPanelStack::instance()->fullscreenCovers(hwnd) ? HWND_BOTTOM : HWND_TOPMOST;
 		break;
 	case PanelLayer::Overlay: insertAfter = HWND_TOPMOST; break;
 	}
@@ -1503,12 +1523,9 @@ bool WinPanelWindow::handleNativeMessage(MSG* msg, qintptr* result) {
 			this->appBar.invalidatePosition();
 			this->scheduleUpdateDimensions();
 			break;
-		case ABN_FULLSCREENAPP: {
-			auto active = msg->lParam != 0;
-			if (active && isOwnProcessWindow(GetForegroundWindow())) active = false;
-			WinPanelStack::instance()->setFullscreenAppActive(active);
+		case ABN_FULLSCREENAPP:
+			WinPanelStack::instance()->syncFullscreenApp();
 			break;
-		}
 		default: break;
 		}
 
