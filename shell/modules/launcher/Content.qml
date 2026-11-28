@@ -18,9 +18,67 @@ Item {
 
     readonly property int padding: Tokens.padding.large
     readonly property int rounding: Tokens.rounding.extraLarge
+    readonly property string resultKind: list.showWallpapers ? "wallpaper" : list.currentList?.displayState ?? "apps"
 
     implicitWidth: listWrapper.width + padding * 2
-    implicitHeight: search.height + listWrapper.height + padding + search.anchors.bottomMargin
+    implicitHeight: search.height + Math.max(listWrapper.height, resultMenu.opened ? resultMenu.implicitHeight + padding : 0)
+                    + padding + search.anchors.bottomMargin
+
+    function activateResult(item): void {
+        if (!item)
+            return;
+        if (list.showWallpapers) {
+            if (Colours.scheme === "dynamic" && item.modelData.path !== Wallpapers.actualCurrent)
+                Wallpapers.previewColourLock = true;
+            Wallpapers.setWallpaper(item.modelData.path);
+            screenState.launcher = false;
+        } else if (resultKind === "calc") {
+            item.onClicked();
+        } else if (resultKind === "apps") {
+            Apps.launch(item.modelData);
+            screenState.launcher = false;
+        } else {
+            item.modelData.onClicked(list.currentList);
+        }
+    }
+
+    function resultActions(item): var {
+        return actions.forItem(resultKind, item, () => root.activateResult(item));
+    }
+
+    function openResultMenu(item, position): void {
+        const entries = resultActions(item);
+        if (entries.length)
+            resultMenu.openFor(item, entries, position);
+    }
+
+    function handleResultShortcut(event, menuEntries): bool {
+        const key = actions.shortcutEvent(event);
+        if (!key)
+            return false;
+        const entries = menuEntries ?? resultActions(list.currentList?.currentItem);
+        const entry = entries.find(action => action.key === key);
+        if (entry)
+            resultMenu.trigger(entry);
+        event.accepted = true;
+        return true;
+    }
+
+    function handleSearchShortcut(event): bool {
+        const modifiers = event.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier | Qt.MetaModifier);
+        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && modifiers === Qt.ShiftModifier) {
+            openResultMenu(list.currentList?.currentItem, null);
+            event.accepted = true;
+            return true;
+        }
+        return handleResultShortcut(event);
+    }
+
+    ResultActions {
+        id: actions
+
+        closeLauncher: () => root.screenState.launcher = false
+    }
 
     Item {
         id: listWrapper
@@ -42,7 +100,28 @@ Item {
             search: search
             padding: root.padding
             rounding: root.rounding
+            onContextRequested: (item, position) => root.openResultMenu(item, position)
         }
+    }
+
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.LeftButton
+        visible: resultMenu.opened
+        z: 24
+        onClicked: resultMenu.close()
+    }
+
+    ResultMenu {
+        id: resultMenu
+
+        availableHeight: root.maxHeight - search.height - root.padding * 3
+        bottomEdge: search.y
+        onDismissed: {
+            if (root.screenState.launcher)
+                search.forceActiveFocus(Qt.PopupFocusReason);
+        }
+        onShortcutPressed: event => root.handleResultShortcut(event, resultMenu.rows)
     }
 
     SearchBar {
@@ -61,32 +140,18 @@ Item {
 
         placeholderText: Tr.tr("Type \"%1\" for commands").arg(GlobalConfig.launcher.actionPrefix)
 
-        onAccepted: {
-            const currentItem = list.currentList?.currentItem;
-            if (currentItem) {
-                if (list.showWallpapers) {
-                    if (Colours.scheme === "dynamic" && currentItem.modelData.path !== Wallpapers.actualCurrent)
-                        Wallpapers.previewColourLock = true;
-                    Wallpapers.setWallpaper(currentItem.modelData.path);
-                    root.screenState.launcher = false;
-                } else if (text.startsWith(GlobalConfig.launcher.actionPrefix)) {
-                    if (text.startsWith(`${GlobalConfig.launcher.actionPrefix}calc `))
-                        currentItem.onClicked();
-                    else
-                        currentItem.modelData.onClicked(list.currentList);
-                } else {
-                    Apps.launch(currentItem.modelData);
-                    root.screenState.launcher = false;
-                }
-            }
-        }
+        onAccepted: root.activateResult(list.currentList?.currentItem)
+        onTextChanged: resultMenu.close()
 
         Keys.onUpPressed: list.currentList?.decrementCurrentIndex()
         Keys.onDownPressed: list.currentList?.incrementCurrentIndex()
 
         Keys.onEscapePressed: root.screenState.launcher = false
 
+        Keys.priority: Keys.BeforeItem
         Keys.onPressed: event => {
+            if (root.handleSearchShortcut(event))
+                return;
             if (!GlobalConfig.launcher.vimKeybinds)
                 return;
 
@@ -111,8 +176,10 @@ Item {
 
         Connections {
             function onLauncherChanged(): void {
-                if (!root.screenState.launcher)
+                if (!root.screenState.launcher) {
+                    resultMenu.close();
                     search.text = "";
+                }
             }
 
             function onSessionChanged(): void {

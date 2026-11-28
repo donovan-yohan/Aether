@@ -71,7 +71,11 @@ StyledWindow {
     name: "drawers"
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: (fsTransitionProg > 0 && contentItem.Config.general.showOverFullscreen) || (hasSpecialWorkspace && hasFullscreenOnNormalWs) ? WlrLayer.Overlay : WlrLayer.Top
-    WlrLayershell.keyboardFocus: screenState.launcher || screenState.session ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: {
+        if (screenState.launcher && contentItem.Config.launcher.enabled && !hasFullscreen)
+            return WlrKeyboardFocus.Exclusive;
+        return screenState.session ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None;
+    }
 
     mask: hasFullscreen ? emptyRegion : regions
 

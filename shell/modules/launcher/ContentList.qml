@@ -23,6 +23,26 @@ Item {
     readonly property var currentList: showWallpapers ? wallpaperList.item : appList.item // Can be either ListView or PathView, so can't type properly
     property string animState: showWallpapers ? "wallpapers" : "apps"
 
+    signal contextRequested(Item item, point position)
+
+    function requestContextAt(point): void {
+        const view = currentList;
+        if (!view)
+            return;
+        const position = mapToItem(showWallpapers ? view : view.contentItem, point);
+        const item = view.itemAt(position.x, position.y);
+        if (!item)
+            return;
+        if (!showWallpapers)
+            view.currentIndex = view.indexAt(position.x, position.y);
+        contextRequested(item, mapToItem(item, point));
+    }
+
+    TapHandler {
+        acceptedButtons: Qt.RightButton
+        onTapped: eventPoint => root.requestContextAt(eventPoint.position)
+    }
+
     anchors.horizontalCenter: parent.horizontalCenter
     anchors.bottom: parent.bottom
 
