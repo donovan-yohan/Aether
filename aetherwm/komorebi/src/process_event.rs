@@ -802,9 +802,15 @@ impl WindowManager {
                     workspace.tile && workspace.contains_managed_window(window.hwnd)
                 };
                 if in_layout || moved_across_monitors {
-                    // Only legacy native/resize events infer motion from the rectangle.
+                    // Only native events infer move vs. resize from the rectangle.
+                    // Either modifier gesture can still transfer across monitors.
+                    let explicit_resize = matches!(
+                        event,
+                        WindowManagerEvent::ModifierDragEnd(_, _, ModifierDragKind::Resize { .. })
+                    );
                     let resize = resize.filter(|delta| {
-                        !moved_across_monitors && (delta.right != 0 || delta.bottom != 0)
+                        !moved_across_monitors
+                            && (explicit_resize || delta.right != 0 || delta.bottom != 0)
                     });
                     if resize.is_none() {
                         tracing::info!("moving with mouse");
@@ -929,12 +935,27 @@ impl WindowManager {
                             ops.push(resize_op!(resize.bottom, <, OperationDirection::Down));
                         }
 
-                        if !ops.is_empty() && workspace.container_idx_for_window(window.hwnd).is_some() {
-                            workspace.focus_container_by_window(window.hwnd)?;
+                        let mut modifier_resize_layer = None;
+                        if !ops.is_empty() {
+                            if let Some(index) = modifier_tile {
+                                // resize_window dispatches by focus layer and container. Route
+                                // this gesture to the grabbed tile without changing layer focus.
+                                workspace.focus_container(index);
+                                modifier_resize_layer = Some(std::mem::replace(
+                                    &mut workspace.layer,
+                                    WorkspaceLayer::Tiling,
+                                ));
+                            } else if workspace.container_idx_for_window(window.hwnd).is_some() {
+                                workspace.focus_container_by_window(window.hwnd)?;
+                            }
                         }
-                        for (edge, sizing, delta) in ops {
-                            self.resize_window(edge, sizing, delta, true)?;
+                        let result = ops.into_iter().try_for_each(|(edge, sizing, delta)| {
+                            self.resize_window(edge, sizing, delta, true)
+                        });
+                        if let Some(layer) = modifier_resize_layer {
+                            self.focused_workspace_mut()?.layer = layer;
                         }
+                        result?;
 
                         self.update_focused_workspace(false, false)?;
                     }
@@ -1041,8 +1062,8 @@ impl WindowManager {
     }
 
     fn ordinary_modifier_tile(workspace: &crate::workspace::Workspace, window: Window) -> Option<usize> {
+        // `layer` tracks focus; it does not hide the ordinary tiled containers.
         if !workspace.tile
-            || workspace.layer != WorkspaceLayer::Tiling
             || workspace.monocle_container.is_some()
             || workspace.maximized_window.is_some()
             || window.is_maximized()
@@ -1299,8 +1320,10 @@ mod tests {
         };
         let dragged = create()?;
         let peer_window = create()?;
+        let floating_window = create()?;
         let window = Window::from(dragged.0.0 as isize);
         let peer = Window::from(peer_window.0.0 as isize);
+        let floating = Window::from(floating_window.0.0 as isize);
         let point = (750, 100);
         let monitor = WindowsApi::monitor_from_point(POINT { x: point.0, y: point.1 });
         let socket = TestSocket(std::env::temp_dir().join(format!("aether-{}.sock", uuid::Uuid::new_v4())));
@@ -1315,10 +1338,47 @@ mod tests {
         ws.new_container_for_window(window);
         ws.new_container_for_window(peer);
         ws.focus_container(1);
-        ws.latest_layout = vec![before, Rect { left: 650, top: 0, right: 300, bottom: 300 }];
+        let target_slot = Rect { left: 650, top: 0, right: 300, bottom: 300 };
+        ws.latest_layout = vec![before, target_slot];
+        ws.layout = Layout::Default(DefaultLayout::Columns);
+        ws.floating_windows_mut().push_back(floating);
+        assert_eq!(ws.container_idx_for_window(window.hwnd), Some(0));
         assert_eq!(ws.container_idx_from_point(point), Some(1));
         wm.known_hwnds.insert(window.hwnd, (0, 0));
         wm.known_hwnds.insert(peer.hwnd, (0, 0));
+        wm.known_hwnds.insert(floating.hwnd, (0, 0));
+
+        let owner = WindowsApi::window_thread_process_id(window.hwnd);
+        let resize_release = |wm: &mut WindowManager| -> eyre::Result<()> {
+            let release = wm.modifier_release_for_monitor(point, monitor);
+            assert!(release.has_target());
+            let event = WindowManagerEvent::ModifierDragEnd(window, release, ModifierDragKind::Resize { owner });
+            assert!(window.should_manage(Some(event), &mut RuleDebug::default())?);
+            wm.process_event(event)
+        };
+        resize_release(&mut wm)?;
+        let ws = wm.focused_workspace_mut()?;
+        assert_eq!(ws.container_idx_for_window(window.hwnd), Some(0), "zero-delta resize swapped tiles");
+        assert_eq!(ws.focused_container_idx(), 1);
+        assert_eq!(ws.resize_dimensions, vec![None, None]);
+
+        // Simulate a completed right-edge preview: native bounds are wider than the
+        // prior slot. A different tile and the floating layer own focus in the model.
+        let live = WindowsApi::window_rect(window.hwnd)?;
+        ws.latest_layout = vec![Rect { right: live.right - 32, ..live }, target_slot];
+        ws.layer = WorkspaceLayer::Floating;
+        let floating_before = WindowsApi::window_rect(floating.hwnd)?;
+        resize_release(&mut wm)?;
+        let ws = wm.focused_workspace_mut()?;
+        assert_eq!(ws.resize_dimensions[0].map(|rect| rect.right), Some(64));
+        assert_eq!(ws.resize_dimensions[1], None);
+        assert_eq!(ws.layer, WorkspaceLayer::Floating);
+        assert_eq!(ws.container_idx_for_window(window.hwnd), Some(0));
+        assert_eq!(WindowsApi::window_rect(floating.hwnd)?, floating_before);
+        ws.resize_dimensions.fill(None);
+        ws.focus_container(1);
+        let before = WindowsApi::window_rect(window.hwnd)?;
+        ws.latest_layout = vec![before, target_slot];
 
         let (tx, rx) = crossbeam_channel::bounded(1);
         let release = wm.modifier_release_for_monitor(point, monitor);
@@ -1337,6 +1397,7 @@ mod tests {
         let landed = wm.focused_workspace()?.container_idx_for_window(window.hwnd);
         let peer_landed = wm.focused_workspace()?.container_idx_for_window(peer.hwnd);
         assert_eq!((landed, peer_landed), (Some(1), Some(0)), "the queued move did not apply its tile swap");
+        assert_eq!(wm.focused_workspace()?.layer, WorkspaceLayer::Floating);
 
         let second_peer_window = create()?;
         let second_peer = Window::from(second_peer_window.0.0 as isize);

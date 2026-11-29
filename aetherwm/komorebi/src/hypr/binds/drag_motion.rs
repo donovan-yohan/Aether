@@ -25,9 +25,16 @@ impl DragMotion {
 #[derive(Debug)]
 enum State {
     Idle,
-    Held(DragMotion, Option<Point>),
-    Released(DragMotion, ModifierRelease, Option<Point>),
+    Held(DragMotion, Preview),
+    Released(DragMotion, ModifierRelease, Preview),
     Finishing(DragMotion),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Preview {
+    Empty,
+    Pending(Point),
+    FailedResize,
 }
 
 /// Single producer (the hook), single consumer (the corresponding drag worker). Only the worker
@@ -50,7 +57,7 @@ impl DragMailbox {
         if !matches!(*state, State::Idle) {
             return false;
         }
-        *state = State::Held(drag, None);
+        *state = State::Held(drag, Preview::Empty);
         true
     }
 
@@ -64,8 +71,11 @@ impl DragMailbox {
     }
 
     pub(super) fn preview(&self, point: Point) {
-        if let State::Held(_, pending) = &mut *self.state.lock().unwrap()
-            && pending.replace(point).is_none()
+        if let State::Held(_, preview) = &mut *self.state.lock().unwrap()
+            && !matches!(
+                std::mem::replace(preview, Preview::Pending(point)),
+                Preview::Pending(_)
+            )
         {
             self.wake.notify_one();
         }
@@ -73,16 +83,16 @@ impl DragMailbox {
 
     pub(super) fn release(&self, release: ModifierRelease) {
         let mut state = self.state.lock().unwrap();
-        if let State::Held(drag, pending) = *state {
+        if let State::Held(drag, preview) = *state {
             // Move uses the exact up point. Resize keeps its last sampled geometry, not
             // a synthetic mouse-up resize. Rejecting the route discards queued work for both.
             let position = if release.has_target() {
                 match drag.geometry {
-                    DragGeometry::Move { .. } => Some(release.point),
-                    DragGeometry::Resize { .. } => pending,
+                    DragGeometry::Move { .. } => Preview::Pending(release.point),
+                    DragGeometry::Resize { .. } => preview,
                 }
             } else {
-                None
+                Preview::Empty
             };
             *state = State::Released(drag, release, position);
             self.wake.notify_one();
@@ -101,17 +111,17 @@ impl DragMailbox {
         position: impl FnOnce(DragMotion, Point) -> bool,
         publish: impl FnOnce(DragMotion, ModifierRelease) -> bool,
     ) {
-        let (drag, point, released) = {
+        let (drag, preview, released) = {
             let mut state = self.state.lock().unwrap();
             loop {
                 match &mut *state {
-                    State::Held(drag, pending) => {
-                        if let Some(point) = pending.take() {
-                            break (*drag, Some(point), None);
+                    State::Held(drag, preview) => {
+                        if let Preview::Pending(_) = preview {
+                            break (*drag, std::mem::replace(preview, Preview::Empty), None);
                         }
                     }
-                    State::Released(drag, release, position) => {
-                        let work = (*drag, *position, Some(*release));
+                    State::Released(drag, release, preview) => {
+                        let work = (*drag, *preview, Some(*release));
                         *state = State::Finishing(*drag);
                         break work;
                     }
@@ -123,9 +133,12 @@ impl DragMailbox {
         if let Some(mut release) = released {
             // Publish only after all admitted writes have returned, including the
             // last resize sample. Failure still needs the WM's recovery path.
-            if let Some(point) = point
-                && !position(drag, point)
-            {
+            let failed = match preview {
+                Preview::Empty => false,
+                Preview::Pending(point) => !position(drag, point),
+                Preview::FailedResize => true,
+            };
+            if failed {
                 release = ModifierRelease::cancelled(release.point);
             }
             // A cancellation is delivered only after any in-flight preview drained.
@@ -133,8 +146,17 @@ impl DragMailbox {
             if !publish(drag, release) {
                 self.complete(drag.hwnd);
             }
-        } else if let Some(point) = point {
-            position(drag, point);
+        } else if let Preview::Pending(point) = preview
+            && !position(drag, point)
+            && matches!(drag.geometry, DragGeometry::Resize { .. })
+        {
+            // A newer queued sample supersedes this result. Without one, retain the
+            // failure whether the hook has already recorded button-up or not.
+            match &mut *self.state.lock().unwrap() {
+                State::Held(_, preview @ Preview::Empty)
+                | State::Released(_, _, preview @ Preview::Empty) => *preview = Preview::FailedResize,
+                _ => {}
+            }
         }
     }
 }
@@ -371,8 +393,99 @@ mod tests {
     }
 
     #[test]
+    fn resize_release_cancels_when_its_last_in_flight_sample_fails() {
+        let mailbox = Arc::new(DragMailbox::new());
+        let (entered, entering) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let (published, received) = mpsc::channel();
+        let release = target_at((900, 700));
+        assert!(mailbox.begin(RESIZE));
+        let worker = Arc::clone(&mailbox);
+        let producer = thread::spawn(move || {
+            worker.process_next(
+                |drag, point| {
+                    assert_eq!((drag, point), (RESIZE, (10, 20)));
+                    entered.send(()).unwrap();
+                    held.recv_timeout(WAIT).unwrap();
+                    false
+                },
+                |_, _| panic!("preview published a release"),
+            );
+            worker.process_next(
+                |_, _| panic!("resize invented a final placement without a sample"),
+                |drag, result| {
+                    published.send((drag, result)).unwrap();
+                    true
+                },
+            );
+        });
+        mailbox.preview((10, 20));
+        entering.recv_timeout(WAIT).unwrap();
+        mailbox.release(release);
+        assert!(!mailbox.begin(OTHER));
+        assert!(matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        resume.send(()).unwrap();
+        assert_eq!(
+            received.recv_timeout(WAIT).unwrap(),
+            (RESIZE, ModifierRelease::cancelled(release.point)),
+        );
+        producer.join().unwrap();
+        assert!(!mailbox.begin(OTHER));
+        mailbox.complete(RESIZE.hwnd);
+        assert!(mailbox.begin(OTHER));
+    }
+
+    #[test]
+    fn resize_release_cancels_when_its_last_sample_failed_before_button_up() {
+        let mailbox = DragMailbox::new();
+        let release = target_at((900, 700));
+        assert!(mailbox.begin(RESIZE));
+        mailbox.preview((10, 20));
+        mailbox.process_next(
+            |drag, point| {
+                assert_eq!((drag, point), (RESIZE, (10, 20)));
+                false
+            },
+            |_, _| panic!("preview published a release"),
+        );
+        mailbox.release(release);
+        mailbox.process_next(
+            |_, _| panic!("resize invented a final placement without a sample"),
+            |drag, result| {
+                assert_eq!((drag, result), (RESIZE, ModifierRelease::cancelled(release.point)));
+                true
+            },
+        );
+    }
+
+    #[test]
+    fn resize_release_preserves_route_after_a_newer_successful_preview() {
+        let mailbox = DragMailbox::new();
+        let release = target_at((900, 700));
+        assert!(mailbox.begin(RESIZE));
+        for (point, succeeds) in [((10, 20), false), ((30, 40), true)] {
+            mailbox.preview(point);
+            mailbox.process_next(
+                |drag, sample| {
+                    assert_eq!((drag, sample), (RESIZE, point));
+                    succeeds
+                },
+                |_, _| panic!("preview published a release"),
+            );
+        }
+        mailbox.release(release);
+        mailbox.process_next(
+            |_, _| panic!("resize invented a final placement without a sample"),
+            |drag, result| {
+                assert_eq!((drag, result), (RESIZE, release));
+                true
+            },
+        );
+    }
+
+    #[test]
     fn resize_release_drains_latest_sample_before_publish_and_keeps_button_up_route() {
-        for succeeds in [true, false] {
+        for (preview_succeeds, succeeds) in [(true, true), (true, false), (false, true)] {
             let mailbox = Arc::new(DragMailbox::new());
             let (resume, held) = mpsc::channel();
             let (sent, received) = mpsc::channel();
@@ -386,7 +499,7 @@ mod tests {
                         sent.send("preview entered").unwrap();
                         held.recv_timeout(WAIT).unwrap();
                         sent.send("preview drained").unwrap();
-                        true
+                        preview_succeeds
                     },
                     |_, _| panic!("preview published a release"),
                 );
