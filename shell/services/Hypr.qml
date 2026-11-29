@@ -93,6 +93,11 @@ Singleton {
         return Hyprland.monitorFor(screen);
     }
 
+    function hasFullscreenOn(workspace: HyprlandWorkspace, monitor: HyprlandMonitor): bool {
+        // On Windows, an unmanaged window can be listed on the focused workspace of another display.
+        return !!monitor && (workspace?.toplevels.values.some(t => t.monitor === monitor && t.lastIpcObject.fullscreen > 1) ?? false);
+    }
+
     function trimWsName(name: string): string {
         return name.startsWith("special:") ? name.slice("special:".length) : name;
     }
