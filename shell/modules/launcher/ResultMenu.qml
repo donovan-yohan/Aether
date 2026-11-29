@@ -4,6 +4,7 @@ import QtQuick
 import Caelestia.Config
 import qs.components
 import qs.components.effects
+import qs.modules.aethersettings as Theme
 import qs.services
 
 FocusScope {
@@ -22,6 +23,13 @@ FocusScope {
 
     readonly property int rowHeight: Math.max(36, Tokens.padding.medium * 2 + 18)
     readonly property int inset: Tokens.padding.extraSmall
+    readonly property point origin: {
+        const point = anchorItem?.mapToItem(root, anchorX, anchorY);
+        return Qt.point(Math.max(8, Math.min(width - 8, point?.x ?? 8)),
+                        Math.max(8, Math.min(height - 8, point?.y ?? 8)));
+    }
+    property real openingProgress: 0
+    property real revealTime: 0
 
     objectName: "launcherResultMenu"
     visible: opened
@@ -43,6 +51,9 @@ FocusScope {
     }
 
     function openFor(item, actions, point): void {
+        entrance.stop();
+        openingProgress = 0;
+        revealTime = 0;
         anchorItem = item;
         anchorX = point?.x ?? item.width * 0.55;
         anchorY = point?.y ?? item.height / 2;
@@ -51,12 +62,14 @@ FocusScope {
         items.currentIndex = 0;
         items.positionViewAtBeginning();
         forceActiveFocus(Qt.PopupFocusReason);
+        entrance.start();
     }
 
     function close(): void {
         if (!opened)
             return;
         opened = false;
+        entrance.stop();
         rows = [];
         anchorItem = null;
         dismissed();
@@ -67,6 +80,29 @@ FocusScope {
             return;
         close();
         row.invoke();
+    }
+
+    function duration(ms: int): int {
+        return Math.round(ms / Theme.Prefs.motionSpeed);
+    }
+
+    ParallelAnimation {
+        id: entrance
+
+        // Match the Aether dashboard's opening spring; the menu starts smaller at its own anchor.
+        NumberAnimation {
+            target: root
+            property: "openingProgress"
+            from: 0
+            to: 1
+            duration: 460
+            easing.type: Theme.Prefs.motion === "expressive" && Theme.Prefs.bounce > 0 ? Easing.OutBack : Easing.OutCubic
+            easing.overshoot: 1.1
+        }
+        SequentialAnimation {
+            PauseAnimation { duration: root.duration(92) }
+            NumberAnimation { target: root; property: "revealTime"; to: 255; duration: root.duration(255) }
+        }
     }
 
     Keys.onPressed: event => {
@@ -102,9 +138,20 @@ FocusScope {
     }
 
     Elevation {
+        id: panel
+
+        readonly property real initialScale: 10 / Math.max(10, width, height)
+
         anchors.fill: parent
         radius: Tokens.rounding.large
         level: 2
+        opacity: Math.max(0, Math.min(1, root.openingProgress * 1.6))
+        scale: initialScale + (1 - initialScale) * root.openingProgress
+        transformOrigin: Item.TopLeft
+        transform: Translate {
+            x: root.origin.x * (1 - panel.scale)
+            y: root.origin.y * (1 - panel.scale)
+        }
 
         StyledRect {
             anchors.fill: parent
@@ -120,6 +167,7 @@ FocusScope {
                 anchors.margins: root.inset
                 clip: true
                 model: root.rows
+                readonly property real stagger: Math.min(26, 110 / Math.max(1, count - 1))
                 onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
 
                 delegate: StyledRect {
@@ -128,11 +176,17 @@ FocusScope {
                     required property int index
                     required property var modelData
                     readonly property bool selected: index === items.currentIndex
+                    readonly property real elapsed: root.revealTime - index * items.stagger
+
+                    function reveal(delay: real): real {
+                        const t = Math.max(0, Math.min(1, (elapsed - delay) / 96));
+                        return t * t * (3 - 2 * t);
+                    }
 
                     width: items.width
                     height: root.rowHeight
                     radius: Tokens.rounding.small
-                    color: selected ? Colours.palette.m3tertiaryContainer : "transparent"
+                    color: selected ? Qt.alpha(Colours.palette.m3tertiaryContainer, reveal(0)) : "transparent"
 
                     Accessible.role: Accessible.MenuItem
                     Accessible.name: modelData.label
@@ -151,6 +205,8 @@ FocusScope {
                         anchors.verticalCenter: parent.verticalCenter
                         text: row.modelData.icon
                         color: row.selected ? Colours.palette.m3onTertiaryContainer : Colours.palette.m3onSurfaceVariant
+                        opacity: row.reveal(0)
+                        transform: Translate { x: -8 * (1 - icon.opacity) }
                     }
 
                     StyledText {
@@ -162,9 +218,13 @@ FocusScope {
                         text: row.modelData.shortcut
                         font: Tokens.font.body.small
                         color: row.selected ? Colours.palette.m3onTertiaryContainer : Colours.palette.m3onSurfaceVariant
+                        opacity: row.reveal(36)
+                        transform: Translate { x: -8 * (1 - hint.opacity) }
                     }
 
                     StyledText {
+                        id: label
+
                         anchors.left: icon.right
                         anchors.leftMargin: Tokens.spacing.medium
                         anchors.right: hint.left
@@ -174,6 +234,8 @@ FocusScope {
                         elide: Text.ElideRight
                         font: Tokens.font.body.medium
                         color: row.selected ? Colours.palette.m3onTertiaryContainer : Colours.palette.m3onSurface
+                        opacity: row.reveal(18)
+                        transform: Translate { x: -8 * (1 - label.opacity) }
                     }
                 }
             }
