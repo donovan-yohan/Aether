@@ -45,6 +45,11 @@ Singleton {
     property alias nexusOpacity: adapter.nexusOpacity        // 0.2..1 how solid its background is
     // Caelestia bar + screen frame colour: "" = the colour scheme's, else "#rrggbb" (keeps the scheme's transparency)
     property alias barColour: adapter.barColour
+    property alias dashboardHoverInset: adapter.dashboardHoverInset
+    property alias dashboardHoverDelayMs: adapter.dashboardHoverDelayMs
+    property alias sidebarHoverInset: adapter.sidebarHoverInset
+    property alias sidebarHoverDelayMs: adapter.sidebarHoverDelayMs
+    readonly property bool dashboardHoverTracking: mixBar === "caelestia" && (dashboardHoverInset > 0 || dashboardHoverDelayMs > 0)
     property alias nexusBackdrop: adapter.nexusBackdrop      // "blur" | "acrylic" | "mica" | "tabbed" | "none"
     property alias configIntroShown: adapter.configIntroShown   // the first-start list of config files was closed
     property bool loaded: false                                  // windows.json was read (or written the first time)
@@ -394,6 +399,10 @@ Singleton {
             property real nexusOpacity: 0.72
             property string nexusBackdrop: "blur"
             property string barColour: ""
+            property int dashboardHoverInset: 16
+            property int dashboardHoverDelayMs: 0
+            property int sidebarHoverInset: 16
+            property int sidebarHoverDelayMs: 0
             property string notifScreens: "active"
             property bool configIntroShown: false
             property string mixBar: "caelestia"

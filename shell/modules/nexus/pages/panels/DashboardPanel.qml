@@ -5,6 +5,7 @@ import QtQuick.Layouts
 import Caelestia.Config
 import Caelestia.I18n
 import qs.modules.nexus.common
+import qs.services
 
 PageBase {
     id: root
@@ -127,6 +128,24 @@ PageBase {
 
         StepperRow {
             first: true
+            label: Tr.tr("Hover distance (px)")
+            subtext: Tr.tr("Extend the hover zone inward from the top edge")
+            value: WinSettings.dashboardHoverInset
+            from: 0
+            to: 200
+            onMoved: v => WinSettings.dashboardHoverInset = v
+        }
+
+        StepperRow {
+            label: Tr.tr("Hover delay (ms)")
+            subtext: Tr.tr("Time the pointer must stay in the hover zone")
+            value: WinSettings.dashboardHoverDelayMs
+            from: 0
+            to: 3000
+            onMoved: v => WinSettings.dashboardHoverDelayMs = v
+        }
+
+        StepperRow {
             last: true
             label: Tr.tr("Drag threshold")
             subtext: Tr.tr("Pixels dragged before the dashboard opens")

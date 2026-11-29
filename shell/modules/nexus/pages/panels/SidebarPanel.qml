@@ -5,6 +5,7 @@ import QtQuick.Layouts
 import Caelestia.Config
 import Caelestia.I18n
 import qs.modules.nexus.common
+import qs.services
 
 PageBase {
     id: root
@@ -32,9 +33,27 @@ PageBase {
 
         ToggleRow {
             text: Tr.tr("Show on hover")
-            subtext: Tr.tr("Reveal when the cursor reaches the screen edge")
+            subtext: Tr.tr("Open panels along the right edge")
             checked: Config.sidebar.showOnHover
             onToggled: GlobalConfig.sidebar.showOnHover = checked
+        }
+
+        StepperRow {
+            label: Tr.tr("Hover distance (px)")
+            subtext: Tr.tr("Extend all three hover zones inward from the edge")
+            value: WinSettings.sidebarHoverInset
+            from: 0
+            to: 200
+            onMoved: v => WinSettings.sidebarHoverInset = v
+        }
+
+        StepperRow {
+            label: Tr.tr("Hover delay (ms)")
+            subtext: Tr.tr("Time the pointer must stay in a right-edge hover zone")
+            value: WinSettings.sidebarHoverDelayMs
+            from: 0
+            to: 3000
+            onMoved: v => WinSettings.sidebarHoverDelayMs = v
         }
 
         StepperRow {

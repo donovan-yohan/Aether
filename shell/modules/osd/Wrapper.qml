@@ -26,6 +26,8 @@ Item {
     property real brightness
 
     function show(): void {
+        if (!WinSettings.alertsOn(root.screen))
+            return;
         screenState.osd = true;
         timer.restart();
     }

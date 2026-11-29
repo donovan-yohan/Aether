@@ -22,6 +22,7 @@ StyledWindow {
     readonly property alias interactionWrapper: interactions
 
     readonly property ScreenState screenState: ShellState.forScreen(screen)
+    required property var edgeCursor
 
     readonly property HyprlandMonitor monitor: Hypr.monitorFor(screen)
     readonly property bool hasSpecialWorkspace: (monitor?.lastIpcObject.specialWorkspace?.name.length ?? 0) > 0
@@ -51,6 +52,10 @@ StyledWindow {
         if (focusGrab.active || panels.popouts.isDetached)
             return 0;
 
+        // A Windows monitor can have visible windows without a Hyprland active workspace.
+        if (ToplevelManager.toplevels.values.some(window => !window.minimized && window.screens.includes(root.screen)))
+            return 0;
+
         if (monitor?.lastIpcObject.specialWorkspace?.name || monitor?.activeWorkspace?.toplevels.values.length > 0)
             return 0;
 
@@ -58,7 +63,7 @@ StyledWindow {
         for (const panel of ["dashboard", "launcher", "session", "sidebar"])
             if (contentItem.Config[panel].enabled)
                 thresholds.push(contentItem.Config[panel].dragThreshold);
-        return Math.max(...thresholds);
+        return Math.max(0, ...thresholds);
     }
 
     onHasFullscreenChanged: {
@@ -258,6 +263,8 @@ StyledWindow {
 
     Interactions {
         id: interactions
+
+        edgeCursor: root.edgeCursor
 
         screen: root.screen
         popouts: panels.popouts
