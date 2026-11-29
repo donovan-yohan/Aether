@@ -25,7 +25,6 @@ use crate::animation::lerp::Lerp;
 use crate::animation::prefix::AnimationPrefix;
 use crate::animation::prefix::new_animation_key;
 use crate::border_manager;
-use crate::com::SetCloak;
 use crate::park;
 use crate::core::ApplicationIdentifier;
 use crate::core::HidingBehaviour;
@@ -511,11 +510,7 @@ impl Window {
                 WindowsApi::show_window_with_mode(self.hwnd, SW_MINIMIZE, inline)
             }
             HidingBehaviour::Cloak if crate::com::cloak_available() => {
-                if inline {
-                    SetCloak(self.hwnd(), 1, 2);
-                } else {
-                    WindowsApi::cloak_window_deferred(self.hwnd, 2);
-                }
+                WindowsApi::cloak_window_with_mode(self.hwnd, 2, inline);
             }
             HidingBehaviour::Cloak => park::park_with_mode(self.hwnd, inline),
         }
@@ -554,11 +549,7 @@ impl Window {
                 if park::is_parked(self.hwnd) {
                     park::unpark_with_mode(self.hwnd, inline);
                 } else if crate::com::cloak_available() {
-                    if inline {
-                        SetCloak(self.hwnd(), 1, 0);
-                    } else {
-                        WindowsApi::cloak_window_deferred(self.hwnd, 0);
-                    }
+                    WindowsApi::cloak_window_with_mode(self.hwnd, 0, inline);
                 }
             }
         }

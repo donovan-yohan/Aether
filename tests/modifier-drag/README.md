@@ -28,6 +28,8 @@ The mailbox tests also hold a resize preview, queue newer samples, and require t
 
 ## Recovery and placement ordering
 
+Run `python3 tests/modifier-drag/cloak-host.py` for the Explorer cloak regression. It compiles the real Window visibility methods and placement submission against a recording Win32 stand-in and the production per-HWND queue. It holds a preceding placement, exercises canvas-to-special hide/restore in both directions, and checks that ordinary requests run synchronously when idle. It does not run Explorer or check foreground activation.
+
 The Windows runner exercises both held-callback regressions through the single-event dispatcher used by the production listener. Each test requires a matching target `WM_WINDOWPOSCHANGED`, keeps it blocked, and checks unrelated WM admission; repark also checks a different HWND's park-ledger read. It then verifies final bounds, unchanged focus, peers, membership and park journal. The unchanged PR head holds the WM lock for both callbacks and the park ledger for repark.
 
 Two more Windows cases pause the admitted recovery **before** Win32 entry. A newer park after a visible rollback and a newer unpark/retile after repark must be accepted without moving the target out of FIFO order. These cases positively observe the old native callback, then read actual bounds, park origin and journal after the production lane drains. A newly parked tile must later restore to the real slot, not the displaced preview. The `placement_lane::tests` exercise the same queue separately, including preceding nonblocking writes and invalidation of a delayed animation callback.

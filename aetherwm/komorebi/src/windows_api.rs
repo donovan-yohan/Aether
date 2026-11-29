@@ -934,8 +934,10 @@ impl WindowsApi {
         });
     }
 
-    pub(crate) fn cloak_window_deferred(hwnd: isize, flags: i32) {
-        let _ = submit_placement(hwnd, false, None, move || {
+    pub(crate) fn cloak_window_with_mode(hwnd: isize, flags: i32, inline: bool) {
+        // An inline visibility intent cannot overtake an admitted canvas slide
+        // cloak/uncloak. Like other placement writes, it runs inline only if idle.
+        let _ = submit_placement(hwnd, inline, None, move || {
             crate::com::SetCloak(HWND(as_ptr!(hwnd)), 1, flags);
             Ok(())
         });
