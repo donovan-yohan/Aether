@@ -55,20 +55,12 @@ GridLayout {
         }
     }
 
-    Rect {
+    CalendarCard {
         Layout.row: 1
         Layout.column: 1
         Layout.columnSpan: 3
         Layout.fillWidth: true
-        Layout.preferredHeight: calendar.implicitHeight
-
-        radius: Tokens.rounding.extraLarge
-
-        Calendar {
-            id: calendar
-
-            screenState: root.screenState
-        }
+        screenState: root.screenState
     }
 
     Rect {

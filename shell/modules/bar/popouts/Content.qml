@@ -6,6 +6,7 @@ import Quickshell
 import Quickshell.Services.SystemTray
 import Caelestia.Config
 import qs.components
+import qs.modules.dashboard.dash as Dashboard
 import qs.services
 
 Item {
@@ -33,6 +34,59 @@ Item {
             name: "activewindow"
             sourceComponent: ActiveWindow {
                 popouts: root.popouts
+            }
+        }
+
+        Popout {
+            id: hintPopout
+
+            name: "apphint"
+            // Do not paint the outgoing hint into the next popout's interactive region.
+            visible: hintPopout.shouldBeActive
+            sourceComponent: Column {
+                spacing: Tokens.spacing.extraSmall
+
+                StyledText {
+                    width: Math.min(implicitWidth, 320)
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    text: root.popouts.appHint?.title ?? ""
+                    font: Tokens.font.body.builders.small.weight(Font.DemiBold).build()
+                    color: Colours.palette.m3onSurface
+                }
+                StyledText {
+                    width: Math.min(implicitWidth, 320)
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    visible: text.length > 0
+                    text: root.popouts.appHint?.detail ?? ""
+                    font: Tokens.font.body.small
+                    color: Colours.palette.m3onSurfaceVariant
+                }
+            }
+        }
+
+        Popout {
+            id: calendarPopout
+
+            name: "calendar"
+            readonly property bool openNow: root.popouts.hasCurrent && shouldBeActive
+            sourceComponent: calendarComponent
+
+            onOpenNowChanged: {
+                if (calendarPopout.openNow && calendarPopout.item) {
+                    // Recreate the local month state even if this loader survived the exit fade.
+                    calendarPopout.sourceComponent = null;
+                    calendarPopout.sourceComponent = calendarComponent;
+                }
+            }
+
+            Component {
+                id: calendarComponent
+
+                Dashboard.CalendarCard {
+                    implicitWidth: 336
+                }
             }
         }
 

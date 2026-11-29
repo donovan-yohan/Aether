@@ -69,7 +69,9 @@ Region {
 
     R {
         panel: root.panels.popoutsWrapper
-        width: panel.width * (1 - root.panels.popoutsWrapper.offsetScale)
+        // App hints are visual only; clicks should still reach the window behind them.
+        width: root.panels.popouts.currentName === "apphint" && !root.panels.popouts.isDetached ? 0
+                                                                                              : panel.width * (1 - root.panels.popoutsWrapper.offsetScale)
     }
 
     component R: Region {

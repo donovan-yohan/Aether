@@ -8,7 +8,6 @@ pragma ComponentBehavior: Bound
 // Everything about it is set in ~/.config/caelestia/taskbar.json (written with all options the first time, reloaded
 // live on save) - see `defaults` below for every option and what it does.
 import QtQuick
-import QtQuick.Controls
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
@@ -21,6 +20,50 @@ import qs.utils
 
 StyledRect {
     id: root
+
+    property Item hintAnchor
+    readonly property var hintContent: hintAnchor?.hintContent ?? null
+    readonly property bool hintVisible: visible && !!hintAnchor && hintDelay.readyAnchor === hintAnchor && !!hintContent
+
+    signal hintRequested(Item anchor, var content)
+
+    function publishHint(): void {
+        if (hintVisible)
+            hintRequested(hintAnchor, hintContent);
+        else
+            hintRequested(null, null);
+    }
+
+    function formatHint(window): var {
+        const mode = opt("tooltip");
+        if (mode === "none")
+            return null;
+        const title = mode === "app" ? window.appId : window.title || window.appId;
+        if (!title)
+            return null;
+        const place = mode === "titleAndPlace" ? placeOf(window) : null;
+        return {
+            title,
+            detail: place?.workspace > 0 ? `workspace ${place.workspace}${place.monitor ? " on " + place.monitor.name : ""}` : ""
+        };
+    }
+
+    onHintAnchorChanged: {
+        hintDelay.stop();
+        hintDelay.readyAnchor = null;
+        if (hintAnchor)
+            hintDelay.start();
+    }
+    onHintVisibleChanged: publishHint()
+    onHintContentChanged: if (hintVisible) publishHint()
+
+    Timer {
+        id: hintDelay
+
+        property Item readyAnchor
+        interval: 400
+        onTriggered: readyAnchor = root.hintAnchor
+    }
 
     // ------------------------------------------------------------ settings (taskbar.json)
     readonly property var defaults: ({
@@ -333,6 +376,8 @@ StyledRect {
                 Item {
                     id: cell
 
+                    readonly property var hintContent: root.hintAnchor === cell ? root.formatHint(app.modelData) : null
+
                     anchors.bottom: parent.bottom
                     width: parent.width
                     height: root.iconSize + Tokens.padding.small
@@ -408,6 +453,13 @@ StyledRect {
 
                     HoverHandler {
                         id: hover
+
+                        onHoveredChanged: {
+                            if (hovered)
+                                root.hintAnchor = cell;
+                            else if (root.hintAnchor === cell)
+                                root.hintAnchor = null;
+                        }
                     }
 
                     TapHandler {
@@ -429,21 +481,6 @@ StyledRect {
                             else if (action === "minimise")
                                 app.modelData.minimized = true;
                         }
-                    }
-
-                    ToolTip.visible: hover.hovered && root.opt("tooltip") !== "none"
-                    ToolTip.delay: 400
-                    ToolTip.text: {
-                        const t = root.opt("tooltip");
-                        const name = app.modelData.title || app.modelData.appId;
-                        if (t === "app")
-                            return app.modelData.appId;
-                        if (t === "titleAndPlace") {
-                            const p = root.placeOf(app.modelData);
-                            const where = p.workspace > 0 ? `\nworkspace ${p.workspace}${p.monitor ? " on " + p.monitor.name : ""}` : "";
-                            return name + where;
-                        }
-                        return name;
                     }
                 }
             }

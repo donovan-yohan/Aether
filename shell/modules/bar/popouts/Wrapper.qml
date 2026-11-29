@@ -27,6 +27,7 @@ Item {
 
     property alias currentName: popoutState.currentName
     property alias hasCurrent: popoutState.hasCurrent
+    property alias appHint: popoutState.appHint
     property real currentCenter
 
     property string detachedMode
@@ -53,7 +54,6 @@ Item {
             detachedMode = "any";
         }
         setAnims(false);
-        focus = true;
     }
 
     function close(): void {
@@ -64,8 +64,12 @@ Item {
     implicitWidth: nonAnimWidth
     implicitHeight: nonAnimHeight
 
-    focus: hasCurrent
-    Keys.onEscapePressed: {
+    focus: isDetached || (hasCurrent && currentName !== "apphint")
+    Keys.onEscapePressed: event => {
+        if (root.currentName === "apphint" && !root.isDetached) {
+            event.accepted = false;
+            return;
+        }
         // Forward escape to password popout if active, otherwise close
         if (currentName === "wirelesspassword" && content.item) {
             const passwordPopout = (content.item as Content)?.children.find(c => c.name === "wirelesspassword");

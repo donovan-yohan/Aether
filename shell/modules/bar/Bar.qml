@@ -18,6 +18,43 @@ ColumnLayout {
     required property BarPopouts.Wrapper popouts
     required property bool fullscreen
     readonly property int vPadding: Tokens.padding.large
+    property Item appHintAnchor
+
+    readonly property real appHintCenter: {
+        const anchor = appHintAnchor;
+        if (!anchor)
+            return 0;
+
+        // mapToItem does not subscribe to ancestor geometry by itself.
+        for (let item = anchor; item && item !== root; item = item.parent) {
+            void item.x;
+            void item.y;
+            void item.width;
+            void item.height;
+            void item.scale;
+        }
+        return anchor.mapToItem(root, 0, anchor.height / 2).y;
+    }
+
+    function updateAppHint(anchor: Item, content: var): void {
+        if (!anchor || !content) {
+            if (popouts.currentName === "apphint") {
+                // Let the outgoing hint fade at its last position.
+                popouts.currentCenter = popouts.currentCenter;
+                popouts.hasCurrent = false;
+            }
+            appHintAnchor = null;
+            return;
+        }
+        if (fullscreen || popouts.isDetached)
+            return;
+
+        appHintAnchor = anchor;
+        popouts.appHint = content;
+        popouts.currentCenter = Qt.binding(() => root.appHintCenter);
+        popouts.currentName = "apphint";
+        popouts.hasCurrent = true;
+    }
 
     function closeTray(): void {
         if (!Config.bar.tray.compact)
@@ -44,7 +81,14 @@ ColumnLayout {
         const id = ch.entryId;
         const top = ch.y;
 
-        if (id === "statusIcons" && Config.bar.popouts.statusIcons) {
+        if (id !== "clock" && popouts.currentName === "calendar")
+            popouts.hasCurrent = false;
+
+        if (id === "clock") {
+            popouts.currentName = "calendar";
+            popouts.currentCenter = top + ch.height / 2;
+            popouts.hasCurrent = true;
+        } else if (id === "statusIcons" && Config.bar.popouts.statusIcons) {
             const items = (ch.item as StatusIcons).items;
             const icon = items.childAt(items.width / 2, mapToItem(items, 0, y).y);
             if (icon) {
@@ -142,6 +186,7 @@ ColumnLayout {
                 delegate: EntryWrapper {
                     RunningApps {
                         objectName: "taskbarApps"
+                        onHintRequested: (anchor, content) => root.updateAppHint(anchor, content)
                     }
                 }
             }
