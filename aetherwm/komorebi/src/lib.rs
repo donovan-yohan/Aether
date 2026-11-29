@@ -10,6 +10,7 @@ pub mod core;
 pub mod focus_manager;
 pub mod hypr;
 pub mod lockable_sequence;
+mod modifier_drag_route;
 pub mod monitor;
 pub mod monitor_reconciliator;
 pub mod niri;
@@ -230,7 +231,20 @@ lazy_static! {
             home
         })
     };
-    pub static ref DATA_DIR: PathBuf = dirs::data_local_dir().expect("there is no local data directory").join("aetherwm"); // AetherWM: its own folder, so an official komorebi never shares its socket
+    pub static ref DATA_DIR: PathBuf = {
+        #[cfg(test)]
+        {
+            // Tests using the native consumer persist recovery state even with a custom socket.
+            let root = std::env::temp_dir().join(format!("awm-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir(&root).expect("create isolated AetherWM unit-test data directory");
+            root
+        }
+        #[cfg(not(test))]
+        {
+            // Keep the AetherWM socket separate from an official komorebi install.
+            dirs::data_local_dir().expect("there is no local data directory").join("aetherwm")
+        }
+    };
     pub static ref AHK_EXE: String = {
         let mut ahk: String = String::from("autohotkey.exe");
 

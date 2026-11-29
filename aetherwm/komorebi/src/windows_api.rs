@@ -505,6 +505,17 @@ impl WindowsApi {
         Self::position_window_with(hwnd, layout, top, true)
     }
 
+    /// Move the raw outer origin without resizing or rebuilding the non-client frame.
+    /// Waits for the native move; only the dedicated modifier-move worker may call this.
+    pub(crate) fn move_window_synchronously(hwnd: isize, x: i32, y: i32) -> eyre::Result<()> {
+        let flags = SetWindowPosition::NO_ACTIVATE
+            | SetWindowPosition::NO_SEND_CHANGING
+            | SetWindowPosition::NO_SIZE
+            | SetWindowPosition::NO_Z_ORDER;
+        let position = Rect { left: x, top: y, ..Rect::default() };
+        Self::set_window_pos(HWND(as_ptr!(hwnd)), &position, HWND_TOP, flags.bits())
+    }
+
     fn position_window_with(
         hwnd: isize,
         layout: &Rect,
@@ -775,6 +786,13 @@ impl WindowsApi {
         }
 
         bail!("could not find next window")
+    }
+
+    /// GetWindowRect and SetWindowPos both use the outer origin, including the invisible resize frame.
+    pub(crate) fn window_outer_origin(hwnd: isize) -> eyre::Result<POINT> {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(HWND(as_ptr!(hwnd)), &mut rect) }.process()?;
+        Ok(POINT { x: rect.left, y: rect.top })
     }
 
     pub fn window_rect(hwnd: isize) -> eyre::Result<Rect> {

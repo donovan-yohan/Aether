@@ -44,9 +44,9 @@ fn save(parked: &HashMap<isize, (i32, i32)>) {
     }
 }
 
-fn move_to(hwnd: isize, x: i32, y: i32) {
+fn move_to(hwnd: isize, x: i32, y: i32) -> windows::core::Result<()> {
     unsafe {
-        let _ = SetWindowPos(
+        SetWindowPos(
             HWND(hwnd as _),
             None,
             x,
@@ -54,7 +54,7 @@ fn move_to(hwnd: isize, x: i32, y: i32) {
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        )
     }
 }
 
@@ -76,7 +76,22 @@ pub fn park(hwnd: isize) {
         parked.insert(hwnd, (rect.left, rect.top));
         save(&parked);
     }
-    move_to(hwnd, PARK_X, PARK_Y);
+    let _ = move_to(hwnd, PARK_X, PARK_Y);
+}
+
+/// Reassert an existing park without creating an entry or replacing its restore point.
+/// Run after the drag worker's last native write, under the WM's event lock.
+pub(crate) fn repark_if_parked(hwnd: isize) -> windows::core::Result<bool> {
+    let parked = PARKED.lock();
+    if !parked.contains_key(&hwnd) {
+        return Ok(false);
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as _), &mut rect)? };
+    if (rect.left, rect.top) != (PARK_X, PARK_Y) {
+        move_to(hwnd, PARK_X, PARK_Y)?;
+    }
+    Ok(true)
 }
 
 pub fn unpark(hwnd: isize) {
@@ -84,7 +99,7 @@ pub fn unpark(hwnd: isize) {
     if let Some((x, y)) = parked.remove(&hwnd) {
         save(&parked);
         drop(parked);
-        move_to(hwnd, x, y);
+        let _ = move_to(hwnd, x, y);
     }
 }
 
@@ -105,7 +120,7 @@ pub fn restore_left_over() {
             && rect.left <= PARK_X / 2
             && rect.top <= PARK_Y / 2
         {
-            move_to(hwnd, x, y);
+            let _ = move_to(hwnd, x, y);
         }
     }
     let _ = std::fs::remove_file(file());
@@ -114,6 +129,21 @@ pub fn restore_left_over() {
 /// Where a parked window was before it was parked (its top-left corner)
 pub fn original(hwnd: isize) -> Option<(i32, i32)> {
     PARKED.lock().get(&hwnd).copied()
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_park(hwnd: isize, origin: (i32, i32)) -> windows::core::Result<impl Drop> {
+    struct Entry(isize);
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            PARKED.lock().remove(&self.0);
+        }
+    }
+    assert!(PARKED.lock().insert(hwnd, origin).is_none());
+    let entry = Entry(hwnd);
+    // Exercise the real native park geometry without touching the user's park journal.
+    move_to(hwnd, PARK_X, PARK_Y)?;
+    Ok(entry)
 }
 
 /// Aether canvas: the place a parked window goes back to (it slid away before being parked)

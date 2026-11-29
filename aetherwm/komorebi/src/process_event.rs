@@ -27,6 +27,8 @@ use crate::border_manager;
 use crate::border_manager::BORDER_OFFSET;
 use crate::border_manager::BORDER_WIDTH;
 use crate::current_virtual_desktop;
+use crate::hypr::binds::ModifierDragCompletion;
+use crate::modifier_drag_route::{ModifierRelease, Point, unique_monitor_index};
 use crate::notify_subscribers;
 use crate::splash;
 use crate::splash::mdm_enrollment;
@@ -36,6 +38,7 @@ use crate::transparency_manager;
 use crate::window::RuleDebug;
 use crate::window::should_act;
 use crate::window_manager::WindowManager;
+use crate::window_manager_event::ModifierDragKind;
 use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api::WindowsApi;
 use crate::winevent::WinEvent;
@@ -67,17 +70,15 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
 
     std::thread::spawn(move || {
         tracing::info!("listening");
-        loop {
-            if let Ok(event) = receiver.recv() {
-                let mut guard = wm.lock();
-                match guard.process_event(event) {
-                    Ok(()) => {}
-                    Err(error) => {
-                        if cfg!(debug_assertions) {
-                            tracing::error!("{:?}", error)
-                        } else {
-                            tracing::error!("{}", error)
-                        }
+        while let Ok(event) = receiver.recv() {
+            let mut guard = wm.lock();
+            match guard.process_event(event) {
+                Ok(()) => {}
+                Err(error) => {
+                    if cfg!(debug_assertions) {
+                        tracing::error!("{:?}", error)
+                    } else {
+                        tracing::error!("{}", error)
                     }
                 }
             }
@@ -85,13 +86,49 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
     });
 }
 
+struct ModifierSource {
+    location: (usize, usize, isize),
+    ordinary_tile: Option<usize>,
+}
+
 impl WindowManager {
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     #[tracing::instrument(skip(self, event), fields(event = event.title(), winevent = event.winevent(), hwnd = event.hwnd()))]
     pub fn process_event(&mut self, event: WindowManagerEvent) -> eyre::Result<()> {
+        let modifier_drag_completion = match event {
+            WindowManagerEvent::ModifierDragEnd(window, _, kind) => {
+                let completion = ModifierDragCompletion(window.hwnd, kind);
+                let (ModifierDragKind::Move { owner } | ModifierDragKind::Resize { owner }) = kind;
+                if WindowsApi::window_thread_process_id(window.hwnd) != owner {
+                    return Ok(());
+                }
+                Some(completion)
+            }
+            _ => None,
+        };
+        // A workspace switch may have parked this HWND before an already-admitted
+        // preview/final placement returned. Both gestures reach here only after their
+        // last native write, including a cancelled/failed release. Repair before any
+        // pause, desktop, rule, or route refusal; never create a new park entry.
+        if let WindowManagerEvent::ModifierDragEnd(window, ..) = event
+            && crate::park::repark_if_parked(window.hwnd)?
+        {
+            return Ok(());
+        }
         if self.is_paused {
             tracing::trace!("ignoring while paused");
             return Ok(());
+        }
+
+        if let WindowManagerEvent::ModifierDragEnd(window, release, _) = event {
+            let Some(target) = self.resolve_modifier_release(release) else {
+                return self.restore_modifier_preview(window);
+            };
+            // Reject before workspace rules or desktop reconciliation can write. Recheck
+            // after them for surviving releases, immediately before touching drop state.
+            if self.modifier_drop_source(window, target).is_none() {
+                return Ok(());
+            }
         }
 
         if let WindowManagerEvent::Show(_, window) = event
@@ -129,6 +166,10 @@ impl WindowManager {
         // All event handlers below this point should only be processed if the event is
         // related to a window that should be managed by the WindowManager.
         if !should_manage {
+            if let WindowManagerEvent::ModifierDragEnd(window, ..) = event {
+                return self.restore_modifier_preview(window);
+            }
+
             // Aether: a minimized window no longer passes should_manage, so its minimize event was dropped here
             // (unless transparency was on) and its tile stayed empty: let it through for managed windows
             let mut transparency_override = matches!(event, WindowManagerEvent::Minimize(_, _))
@@ -671,7 +712,7 @@ impl WindowManager {
                 *pending_move_op = Option::from((monitor_idx, workspace_idx, window.hwnd));
             }
             WindowManagerEvent::MoveResizeEnd(_, window)
-            | WindowManagerEvent::ModifierDragEnd(window, _) => {
+            | WindowManagerEvent::ModifierDragEnd(window, ..) => {
                 // We need this because if the event ends on a different monitor,
                 // that monitor will already have been focused and updated in the state
                 let modifier_drag = matches!(event, WindowManagerEvent::ModifierDragEnd(..));
@@ -698,9 +739,21 @@ impl WindowManager {
                     let point = WindowsApi::cursor_pos()?;
                     Ok((point.x, point.y))
                 })?;
-                let target_monitor_idx = self
-                    .monitor_idx_from_point(drop_point)
-                    .ok_or_eyre("cannot get monitor idx from drop position")?;
+                let (target_monitor_idx, modifier_origin, modifier_tile) =
+                    if let WindowManagerEvent::ModifierDragEnd(window, release, _) = event {
+                        // Recheck immediately before any drop-specific focus/layout writes.
+                        let Some(target) = self.resolve_modifier_release(release) else {
+                            return self.restore_modifier_preview(window);
+                        };
+                        let Some(source) = self.modifier_drop_source(window, target) else {
+                            return Ok(());
+                        };
+                        let origin = (source.location.0 != target).then_some(source.location);
+                        (target, origin, source.ordinary_tile)
+                    } else {
+                        (self.monitor_idx_from_point(drop_point)
+                            .ok_or_eyre("cannot get monitor idx from drop position")?, None, None)
+                    };
                 if modifier_drag && self.focused_monitor_idx() != target_monitor_idx {
                     self.focus_monitor(target_monitor_idx)?;
                 }
@@ -711,42 +764,49 @@ impl WindowManager {
                     self.window_management_behaviour(focused_monitor_idx, focused_workspace_idx);
 
                 let workspace = self.focused_workspace_mut()?;
-                let focused_container_idx = Self::mouse_layout_index(workspace, window.hwnd);
-                let new_position = WindowsApi::window_rect(window.hwnd)?;
-                let old_position = *workspace
-                    .latest_layout
-                    .get(focused_container_idx)
-                    // If the move was to another monitor with an empty workspace, the
-                    // workspace here will refer to that empty workspace, which won't
-                    // have any latest layout set. We fall back to a Default for Rect
-                    // which allows us to make a reasonable guess that the drag has taken
-                    // place across a monitor boundary to an empty workspace
-                    .unwrap_or(&Rect::default());
+                // The legacy title-bar fallback must never be used for a modifier release.
+                let focused_container_idx = if modifier_drag {
+                    modifier_tile
+                } else {
+                    Some(Self::mouse_layout_index(workspace, window.hwnd))
+                };
+                let resize = if modifier_origin.is_some() {
+                    None
+                } else {
+                    Self::mouse_resize_delta(event, || {
+                        let new_position = WindowsApi::window_rect(window.hwnd)?;
+                        let old_position = focused_container_idx
+                            .and_then(|index| workspace.latest_layout.get(index))
+                            .copied()
+                            .unwrap_or_default();
+                        Ok(Rect {
+                            left: new_position.left - old_position.left,
+                            top: new_position.top - old_position.top,
+                            right: new_position.right - old_position.right,
+                            bottom: new_position.bottom - old_position.bottom,
+                        })
+                    })?
+                };
 
-                let drag_origin =
-                    self.cross_monitor_drag_origin(pending, window.hwnd, target_monitor_idx);
+                let drag_origin = if modifier_drag {
+                    modifier_origin
+                } else {
+                    self.cross_monitor_drag_origin(pending, window.hwnd, target_monitor_idx)
+                };
                 let moved_across_monitors = drag_origin.is_some();
 
                 let workspace = self.focused_workspace_mut()?;
-                if (workspace.tile && workspace.contains_managed_window(window.hwnd))
-                    || moved_across_monitors
-                {
-                    let resize = Rect {
-                        left: new_position.left - old_position.left,
-                        top: new_position.top - old_position.top,
-                        right: new_position.right - old_position.right,
-                        bottom: new_position.bottom - old_position.bottom,
-                    };
-
-                    // If we have moved across the monitors, use that override, otherwise determine
-                    // if a move has taken place by ruling out a resize
-                    let right_bottom_constant = 0;
-
-                    let is_move = moved_across_monitors
-                        || resize.right.abs() == right_bottom_constant
-                            && resize.bottom.abs() == right_bottom_constant;
-
-                    if is_move {
+                let in_layout = if modifier_drag {
+                    modifier_tile.is_some()
+                } else {
+                    workspace.tile && workspace.contains_managed_window(window.hwnd)
+                };
+                if in_layout || moved_across_monitors {
+                    // Only legacy native/resize events infer motion from the rectangle.
+                    let resize = resize.filter(|delta| {
+                        !moved_across_monitors && (delta.right != 0 || delta.bottom != 0)
+                    });
+                    if resize.is_none() {
                         tracing::info!("moving with mouse");
 
                         if let Some(origin) = drag_origin {
@@ -767,17 +827,22 @@ impl WindowManager {
                             )?;
 
                             // Retile both displays so the source doesn't keep a ghost tile.
-                            self.focus_monitor(origin_monitor_idx)?;
-                            self.focused_monitor_mut()
-                                .ok_or_eyre("there is no source monitor")?
-                                .focus_workspace(origin_workspace_idx)?;
-                            self.update_focused_workspace(false, false)?;
+                            if modifier_drag {
+                                self.update_focused_workspace_by_monitor_idx(origin_monitor_idx)?;
+                                self.update_focused_workspace_by_monitor_idx(target_monitor_idx)?;
+                            } else {
+                                self.focus_monitor(origin_monitor_idx)?;
+                                self.focused_monitor_mut()
+                                    .ok_or_eyre("there is no source monitor")?
+                                    .focus_workspace(origin_workspace_idx)?;
+                                self.update_focused_workspace(false, false)?;
 
-                            self.focus_monitor(target_monitor_idx)?;
-                            self.focused_monitor_mut()
-                                .ok_or_eyre("there is no target monitor")?
-                                .focus_workspace(target_workspace_idx)?;
-                            self.update_focused_workspace(false, false)?;
+                                self.focus_monitor(target_monitor_idx)?;
+                                self.focused_monitor_mut()
+                                    .ok_or_eyre("there is no target monitor")?
+                                    .focus_workspace(target_workspace_idx)?;
+                                self.update_focused_workspace(false, false)?;
+                            }
                             window.focus(self.mouse_follows_focus)?;
                         } else if window_management_behaviour.float_override {
                             workspace.floating_windows_mut().push_back(window);
@@ -787,8 +852,9 @@ impl WindowManager {
                                 WindowContainerBehaviour::Create => {
                                     match workspace.container_idx_from_point(drop_point) {
                                         Some(target_idx) => {
-                                            workspace
-                                                .swap_containers(focused_container_idx, target_idx);
+                                            if let Some(source_idx) = focused_container_idx {
+                                                workspace.swap_containers(source_idx, target_idx);
+                                            }
                                             self.update_focused_workspace(false, false)?;
                                         }
                                         None => {
@@ -822,7 +888,7 @@ impl WindowManager {
                                 }
                             }
                         }
-                    } else {
+                    } else if let Some(resize) = resize {
                         tracing::info!("resizing with mouse");
                         let mut ops = vec![];
 
@@ -878,6 +944,7 @@ impl WindowManager {
             | WindowManagerEvent::Cloak(..)
             | WindowManagerEvent::TitleUpdate(..) => {}
         };
+        drop(modifier_drag_completion);
 
         // If we unmanaged a window, it shouldn't be immediately hidden behind managed windows
         if let WindowManagerEvent::Unmanage(mut window) = event {
@@ -914,13 +981,99 @@ impl WindowManager {
         Ok(())
     }
 
+    pub(crate) fn modifier_release_for_monitor(&mut self, point: Point, monitor: isize) -> ModifierRelease {
+        let index = unique_monitor_index(self.monitors().iter().map(|m| m.id), monitor);
+        match index.and_then(|index| self.monitors_mut().get_mut(index)?.focused_workspace_mut()) {
+            Some(workspace) => ModifierRelease::capture(point, monitor, &mut workspace.drag_route_identity),
+            None => ModifierRelease::cancelled(point),
+        }
+    }
+
+    fn resolve_modifier_release(&self, release: ModifierRelease) -> Option<usize> {
+        if !release.has_target() {
+            return None;
+        }
+        let (x, y) = release.point;
+        let monitor = WindowsApi::monitor_from_point(windows::Win32::Foundation::POINT { x, y });
+        let index = unique_monitor_index(self.monitors().iter().map(|m| m.id), monitor)?;
+        let workspace = self.monitors().get(index)?.focused_workspace()?;
+        release.matches(monitor, &workspace.drag_route_identity).then_some(index)
+    }
+
+    fn visible_modifier_source(&self, hwnd: isize) -> Option<(usize, usize, isize)> {
+        self.monitors().iter().enumerate().find_map(|(idx, monitor)| {
+            monitor.focused_workspace()?.contains_window(hwnd)
+                .then_some((idx, monitor.focused_workspace_idx(), hwnd))
+        })
+    }
+
+    fn modifier_drop_source(&self, window: Window, target: usize) -> Option<ModifierSource> {
+        let location = self.visible_modifier_source(window.hwnd)?;
+        let workspace = &self.monitors()[location.0].workspaces()[location.1];
+        let ordinary_tile = Self::ordinary_modifier_tile(workspace, window);
+        // Same-monitor floating (and unmanaged) gestures keep their physical placement.
+        // A managed float can also transfer its own membership, but has no tile to swap.
+        (ordinary_tile.is_some() || (location.0 != target && workspace.floating_windows().contains(&window)))
+            .then_some(ModifierSource { location, ordinary_tile })
+    }
+
+    fn restore_modifier_preview(&self, window: Window) -> eyre::Result<()> {
+        if self.virtual_desktop_id.as_ref().is_some_and(|expected| {
+            current_virtual_desktop().is_some_and(|actual| &actual != expected)
+        }) || !window.is_visible() || WindowsApi::is_iconic(window.hwnd) {
+            return Ok(());
+        }
+        let Some((monitor, _, _)) = self.visible_modifier_source(window.hwnd) else {
+            return Ok(());
+        };
+        let Some(workspace) = self.monitors().get(monitor).and_then(|m| m.focused_workspace()) else {
+            return Ok(());
+        };
+        if let Some(index) = Self::ordinary_modifier_tile(workspace, window)
+            && let Some(rect) = workspace.latest_layout.get(index)
+        {
+            // The preview moved one tile, not the layout. Restore its current visible
+            // slot without loading a workspace, changing focus/Z-order, or reflowing peers.
+            // Don't leave a posted rollback that can execute after a new workspace park.
+            WindowsApi::position_window(window.hwnd, rect, false, false)?;
+        }
+        Ok(())
+    }
+
+    fn ordinary_modifier_tile(workspace: &crate::workspace::Workspace, window: Window) -> Option<usize> {
+        if !workspace.tile
+            || workspace.layer != WorkspaceLayer::Tiling
+            || workspace.monocle_container.is_some()
+            || workspace.maximized_window.is_some()
+            || window.is_maximized()
+        {
+            return None;
+        }
+        let index = workspace.container_idx_for_window(window.hwnd)?;
+        (workspace.containers().get(index)?.focused_window() == Some(&window)).then_some(index)
+    }
+
     fn mouse_drop_point(
         event: WindowManagerEvent,
         current_point: impl FnOnce() -> eyre::Result<(i32, i32)>,
     ) -> eyre::Result<(i32, i32)> {
         match event {
-            WindowManagerEvent::ModifierDragEnd(_, point) => Ok(point),
+            WindowManagerEvent::ModifierDragEnd(_, release, _) => Ok(release.point),
             _ => current_point(),
+        }
+    }
+
+    fn mouse_resize_delta(
+        event: WindowManagerEvent,
+        live_delta: impl FnOnce() -> eyre::Result<Rect>,
+    ) -> eyre::Result<Option<Rect>> {
+        match event {
+            WindowManagerEvent::ModifierDragEnd(_, _, ModifierDragKind::Move { .. }) => {
+                // A later change to native bounds does not turn a queued
+                // translation into a resize.
+                Ok(None)
+            }
+            _ => live_delta().map(Some),
         }
     }
 
@@ -936,8 +1089,7 @@ impl WindowManager {
         hwnd: isize,
         target_monitor_idx: usize,
     ) -> Option<(usize, usize, isize)> {
-        // Modifier drags reposition the HWND directly and have no native start event.
-        // Its tracked workspace is still the source even after focus follows the drop.
+        // Native title-bar drags may acquire monitor focus before the end event.
         let known = self.known_hwnds.get(&hwnd).map(|&(m, w)| (m, w, hwnd));
         known.into_iter().chain(pending).find(|&(m, w, handle)| {
             handle == hwnd
@@ -1070,11 +1222,18 @@ mod tests {
     use super::*;
     use crate::monitor::Monitor;
     use crate::workspace::Workspace;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
+
+    unsafe extern "system" fn fixture_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
 
     #[test]
     fn modifier_drop_uses_mouse_up_point_after_cursor_moves_to_another_monitor() -> eyre::Result<()> {
         let dragged = Window::from(101);
-        let event = WindowManagerEvent::ModifierDragEnd(dragged, (-25, 10));
+        let release = ModifierRelease::cancelled((-25, 10));
+        let event = WindowManagerEvent::ModifierDragEnd(dragged, release, ModifierDragKind::Move { owner: (1, 2) });
         let monitors = [
             Rect { left: -100, top: 0, right: 100, bottom: 100 },
             Rect { left: 0, top: 0, right: 100, bottom: 100 },
@@ -1097,6 +1256,410 @@ mod tests {
         let live = WindowManager::mouse_drop_point(native, || Ok((25, 10)))?;
         assert_eq!(monitors.iter().position(|rect| rect.contains_point(live)), Some(1));
         assert!(matches!(event.subscriber_event(), WindowManagerEvent::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, w) if w == dragged));
+        Ok(())
+    }
+
+    #[test]
+    fn modifier_move_applies_swap_after_intervening_native_resize() -> eyre::Result<()> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        struct TestSocket(std::path::PathBuf);
+        impl Drop for TestSocket {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let module = WindowsApi::module_handle_w()?;
+        let name = w!("AetherModifierMoveApplyFixture");
+        WindowsApi::register_class_w(&WNDCLASSW {
+            hInstance: module.into(),
+            lpszClassName: name,
+            lpfnWndProc: Some(fixture_wndproc),
+            ..Default::default()
+        })?;
+        let create = || {
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0), name, name, WS_OVERLAPPEDWINDOW,
+                    30, 40, 420, 300, None, None, Some(module.into()), None,
+                )
+            }.map(TestWindow)
+        };
+        let dragged = create()?;
+        let peer_window = create()?;
+        let window = Window::from(dragged.0.0 as isize);
+        let peer = Window::from(peer_window.0.0 as isize);
+        let point = (750, 100);
+        let monitor = WindowsApi::monitor_from_point(POINT { x: point.0, y: point.1 });
+        let socket = TestSocket(std::env::temp_dir().join(format!("aether-{}.sock", uuid::Uuid::new_v4())));
+        let mut wm = WindowManager::new(crossbeam_channel::unbounded().1, Some(socket.0.clone()))?;
+        wm.virtual_desktop_id = None;
+        let before = WindowsApi::window_rect(window.hwnd)?;
+        let area = Rect { left: 0, top: 0, right: 1000, bottom: 800 };
+        wm.monitors_mut().push_back(Monitor::new(
+            monitor, area, area, "fixture".to_owned(), String::new(), String::new(), None,
+        ));
+        let ws = wm.focused_workspace_mut()?;
+        ws.new_container_for_window(window);
+        ws.new_container_for_window(peer);
+        ws.focus_container(1);
+        ws.latest_layout = vec![before, Rect { left: 650, top: 0, right: 300, bottom: 300 }];
+        assert_eq!(ws.container_idx_from_point(point), Some(1));
+        wm.known_hwnds.insert(window.hwnd, (0, 0));
+        wm.known_hwnds.insert(peer.hwnd, (0, 0));
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let release = wm.modifier_release_for_monitor(point, monitor);
+        let event = WindowManagerEvent::ModifierDragEnd(
+            window, release, ModifierDragKind::Move { owner: WindowsApi::window_thread_process_id(window.hwnd) },
+        );
+        tx.send(event)?;
+        unsafe {
+            SetWindowPos(dragged.0, None, 0, 0, 510, 350,
+                SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOZORDER.0 | SWP_NOACTIVATE.0))?;
+        }
+        let changed = WindowsApi::window_rect(window.hwnd)?;
+        assert_ne!((before.right, before.bottom), (changed.right, changed.bottom));
+        assert!(window.should_manage(Some(event), &mut RuleDebug::default())?);
+        wm.process_event(rx.try_recv()?)?;
+        let landed = wm.focused_workspace()?.container_idx_for_window(window.hwnd);
+        let peer_landed = wm.focused_workspace()?.container_idx_for_window(peer.hwnd);
+        assert_eq!((landed, peer_landed), (Some(1), Some(0)), "the queued move did not apply its tile swap");
+
+        let second_peer_window = create()?;
+        let second_peer = Window::from(second_peer_window.0.0 as isize);
+        let mut second_container = crate::container::Container::default();
+        second_container.add_window(second_peer);
+        wm.focused_workspace_mut()?.add_container_to_back(second_container);
+        for maximize in [false, true] {
+            let release = wm.modifier_release_for_monitor(point, monitor);
+            let event = WindowManagerEvent::ModifierDragEnd(
+                window, release, ModifierDragKind::Move { owner: WindowsApi::window_thread_process_id(window.hwnd) },
+            );
+            assert!(release.has_target());
+            assert!(window.should_manage(Some(event), &mut RuleDebug::default())?);
+            tx.send(event)?;
+            let ws = wm.focused_workspace_mut()?;
+            let grabbed = ws.container_idx_for_window(window.hwnd).unwrap();
+            let container = ws.remove_container(grabbed).unwrap();
+            if maximize {
+                ws.maximized_window = Some(window);
+            } else {
+                ws.monocle_container = Some(container.clone());
+            }
+            ws.latest_layout = vec![before, Rect { left: 650, top: 0, right: 300, bottom: 300 }];
+            ws.focus_container(0);
+            assert_eq!(ws.container_idx_from_point(point), Some(1));
+            let foreground = WindowsApi::foreground_window().ok();
+            wm.process_event(rx.try_recv()?)?;
+            let ws = wm.focused_workspace_mut()?;
+            assert_eq!((ws.container_idx_for_window(peer.hwnd), ws.container_idx_for_window(second_peer.hwnd)), (Some(0), Some(1)));
+            assert_eq!(ws.focused_container_idx(), 0);
+            assert_eq!(WindowsApi::foreground_window().ok(), foreground);
+            assert!(ws.contains_managed_window(window.hwnd));
+            ws.monocle_container = None;
+            ws.maximized_window = None;
+            ws.add_container_to_back(container);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn modifier_release_routes_through_real_consumer_after_destination_changes() -> eyre::Result<()> {
+        use crate::hypr::binds::capture_modifier_release;
+        use eyre::WrapErr;
+        use std::time::Duration;
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowRect, ShowWindow, SW_SHOWNOACTIVATE,
+            WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        struct TestSocket(std::path::PathBuf);
+        impl Drop for TestSocket {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        struct DpiScope(DPI_AWARENESS_CONTEXT);
+        impl Drop for DpiScope {
+            fn drop(&mut self) {
+                unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
+
+        #[derive(Debug, Copy, Clone)]
+        enum Change {
+            None,
+            Navigate,
+            Reserve,
+            Reuse,
+            Revisit,
+            Shift,
+            CacheRestore,
+            MonitorReplaced,
+            Contention,
+            ParkSource,
+        }
+
+        // The desktop WM ignores this class. Admit it only in this test process
+        // so the live WM cannot tile the fixture's windows concurrently.
+        use crate::core::ApplicationIdentifier;
+        use crate::core::config_generation::{IdWithIdentifier, MatchingRule, MatchingStrategy};
+        let rule = MatchingRule::Simple(IdWithIdentifier {
+            kind: ApplicationIdentifier::Class,
+            id: "OPContainerClass".to_string(),
+            matching_strategy: Some(MatchingStrategy::Equals),
+        });
+        struct ScopedIgnore(Option<(usize, MatchingRule)>);
+        impl Drop for ScopedIgnore {
+            fn drop(&mut self) {
+                if let Some((index, rule)) = self.0.take() {
+                    crate::IGNORE_IDENTIFIERS.lock().insert(index, rule);
+                }
+            }
+        }
+        let _local_only = {
+            let mut ignored = crate::IGNORE_IDENTIFIERS.lock();
+            let index = ignored.iter().position(|entry| *entry == rule)
+                .ok_or_eyre("missing fixture class from the default WM ignore rules")?;
+            ScopedIgnore(Some((index, ignored.remove(index))))
+        };
+        // main sets PerMonitorV2 for the manager; the test executable does not run main.
+        let previous_dpi = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if previous_dpi.0.is_null() {
+            return Err(std::io::Error::last_os_error()).wrap_err("setting fixture thread to WM DPI awareness");
+        }
+        let _dpi = DpiScope(previous_dpi);
+        let module = WindowsApi::module_handle_w()?;
+        let name = w!("OPContainerClass");
+        let title = w!("AetherModifierReleaseRouteFixture");
+        WindowsApi::register_class_w(&WNDCLASSW {
+            hInstance: module.into(),
+            lpszClassName: name,
+            lpfnWndProc: Some(fixture_wndproc),
+            ..Default::default()
+        })?;
+        let create = |x| -> eyre::Result<TestWindow> {
+            let window = TestWindow(unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), name, title, WS_OVERLAPPEDWINDOW,
+                    x, 70, 350, 280, None, None, Some(module.into()), None)?
+            });
+            let _ = unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
+            Ok(window)
+        };
+
+        let drop_point = POINT { x: 730, y: 180 };
+        let target_id = WindowsApi::monitor_from_point(drop_point);
+        assert_ne!(target_id, 0);
+        // Only this fixture's destination needs a native HMONITOR; this gives a
+        // deterministic two-monitor layout even on a single-display test machine.
+        let source_id = -11;
+        assert_ne!(source_id, target_id);
+        let source_area = Rect { left: 0, top: 0, right: 600, bottom: 700 };
+        let target_area = Rect { left: 600, top: 0, right: 650, bottom: 700 };
+
+        for moving in [true, false] {
+            for change in [Change::None, Change::Navigate, Change::Reserve, Change::Reuse,
+                Change::Revisit, Change::Shift, Change::CacheRestore, Change::MonitorReplaced, Change::Contention, Change::ParkSource]
+            {
+                let dragged = create(20)?;
+                let peer_window = create(240)?;
+                let window = Window::from(dragged.0.0 as isize);
+                let peer = Window::from(peer_window.0.0 as isize);
+                let owner = WindowsApi::window_thread_process_id(window.hwnd);
+                let kind = if moving { ModifierDragKind::Move { owner } } else { ModifierDragKind::Resize { owner } };
+                let case = format!("{kind:?} / {change:?}");
+                let slot = Rect { left: 30, top: 110, right: 340, bottom: 260 };
+                WindowsApi::position_window_without_waiting(window.hwnd, &slot, false)?;
+                let tiled = WindowsApi::window_rect(window.hwnd)?;
+                let peer_before = WindowsApi::window_rect(peer.hwnd)?;
+
+                let socket = TestSocket(std::env::temp_dir().join(format!("aether-{}.sock", uuid::Uuid::new_v4())));
+                let mut wm = WindowManager::new(crossbeam_channel::unbounded().1, Some(socket.0.clone()))?;
+                wm.virtual_desktop_id = None;
+                wm.mouse_follows_focus = false;
+                for (id, area) in [(source_id, source_area), (target_id, target_area)] {
+                    wm.monitors_mut().push_back(Monitor::new(
+                        id, area, area, id.to_string(), String::new(), String::new(), None,
+                    ));
+                }
+                let source = wm.focused_workspace_mut()?;
+                for tile in [window, peer] {
+                    let mut container = crate::container::Container::default();
+                    container.add_window(tile);
+                    source.add_container_to_back(container);
+                }
+                source.focus_container(1);
+                source.latest_layout = vec![slot, peer_before];
+                assert_eq!(source.container_idx_for_window(window.hwnd), Some(0), "{case}");
+                assert_eq!(source.focused_container_idx(), 1, "{case}");
+                wm.known_hwnds.insert(window.hwnd, (0, 0));
+                wm.known_hwnds.insert(peer.hwnd, (0, 0));
+
+                // A is a tail slot in Reuse; otherwise A is slot 0. Reserve selects
+                // a newly allocated workspace without launching a process.
+                let a = usize::from(matches!(change, Change::Reuse | Change::Shift));
+                wm.monitors_mut()[1].focus_workspace(a)?;
+                if matches!(change, Change::Navigate | Change::Revisit) {
+                    wm.monitors_mut()[1].ensure_workspace_count(2);
+                }
+                assert!(wm.monitors()[1].workspaces()[a].is_empty(), "{case}");
+
+                if moving {
+                    WindowsApi::move_window_synchronously(window.hwnd, drop_point.x, drop_point.y)?;
+                } else {
+                    let preview = Rect { right: slot.right + 91, bottom: slot.bottom + 32, ..slot };
+                    WindowsApi::position_window_without_waiting(window.hwnd, &preview, false)?;
+                }
+                assert_ne!(WindowsApi::window_rect(window.hwnd)?, tiled, "{case}: missing preview");
+
+                let wm = Arc::new(Mutex::new(wm));
+                let release = if matches!(change, Change::Contention) {
+                    let guard = wm.lock();
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    let worker_wm = Arc::clone(&wm);
+                    let producer = std::thread::spawn(move || tx.send(capture_modifier_release(&worker_wm, drop_point)));
+                    let result = rx.recv_timeout(Duration::from_secs(3));
+                    drop(guard);
+                    producer.join().unwrap()?;
+                    let release = result?;
+                    assert!(!release.has_target(), "{case}: contention granted a route");
+                    release
+                } else {
+                    let release = capture_modifier_release(&wm, drop_point);
+                    assert!(release.has_target(), "{case}: release was not captured");
+                    release
+                };
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                let event = WindowManagerEvent::ModifierDragEnd(window, release, kind);
+                assert!(window.should_manage(Some(event), &mut RuleDebug::default())?, "{case}");
+                tx.send(event)?; // Barrier: mutate the actual WM before the queued event is consumed.
+
+                let mut wm = wm.lock();
+                if matches!(change, Change::ParkSource) {
+                    let bounds = || -> eyre::Result<RECT> {
+                        let mut rect = RECT::default();
+                        unsafe { GetWindowRect(dragged.0, &mut rect)? };
+                        Ok(rect)
+                    };
+                    let original = bounds()?;
+                    let _park_guard = crate::park::fixture_park(window.hwnd, (original.left, original.top))?;
+                    let parked = bounds()?;
+                    wm.monitors_mut()[0].focus_workspace(1)?;
+                    // Reproduce the last already-admitted native write after parking.
+                    if moving {
+                        WindowsApi::move_window_synchronously(window.hwnd, drop_point.x, drop_point.y)?;
+                    } else {
+                        WindowsApi::position_window(window.hwnd, &slot, false, false)?;
+                    }
+                    let late = bounds()?;
+                    assert_ne!((late.left, late.top), (parked.left, parked.top), "{case}: no late native write");
+                    let foreground = WindowsApi::foreground_window().ok();
+                    wm.process_event(rx.try_recv()?).wrap_err_with(|| case.clone())?;
+                    let after = bounds()?;
+                    assert_eq!((after.left, after.top), (parked.left, parked.top));
+                    assert_eq!((after.right - after.left, after.bottom - after.top), (late.right - late.left, late.bottom - late.top));
+                    assert_eq!(crate::park::original(window.hwnd), Some((original.left, original.top)));
+                    assert_eq!((wm.focused_monitor_idx(), wm.monitors()[0].focused_workspace_idx()), (0, 1));
+                    assert!(wm.monitors()[0].workspaces()[0].contains_window(window.hwnd));
+                    assert!(!wm.monitors()[1].workspaces()[a].contains_window(window.hwnd));
+                    assert_eq!(WindowsApi::foreground_window().ok(), foreground);
+                    assert_eq!(WindowsApi::window_rect(peer.hwnd)?, peer_before);
+                    continue;
+                }
+                match change {
+                    Change::Navigate => wm.monitors_mut()[1].focus_workspace(1)?,
+                    Change::Reserve => {
+                        let monitor = &mut wm.monitors_mut()[1];
+                        let reserve = monitor.new_workspace_idx();
+                        monitor.ensure_workspace_count(reserve + 1);
+                        wm.focus_monitor(1)?;
+                        wm.monitors_mut()[1].focus_workspace(reserve)?;
+                    }
+                    Change::Reuse => {
+                        let monitor = &mut wm.monitors_mut()[1];
+                        monitor.focus_workspace(0)?;
+                        assert!(monitor.workspaces_mut().pop_back().is_some());
+                        monitor.focus_workspace(a)?;
+                    }
+                    Change::Revisit => {
+                        wm.monitors_mut()[1].focus_workspace(1)?;
+                        wm.monitors_mut()[1].focus_workspace(a)?;
+                    }
+                    Change::Shift => {
+                        let monitor = &mut wm.monitors_mut()[1];
+                        assert!(monitor.remove_workspace_by_idx(0).is_some());
+                        monitor.focus_workspace(0)?;
+                    }
+                    Change::CacheRestore => {
+                        let copy = wm.monitors()[1].clone();
+                        wm.monitors_mut()[1] = copy;
+                    }
+                    Change::MonitorReplaced => {
+                        // Put the exact same workspace on a different monitor, with
+                        // the release point now resolving to the old HMONITOR.
+                        wm.monitors_mut()[0].id = target_id;
+                        wm.monitors_mut()[1].id = source_id;
+                    }
+                    Change::None | Change::Contention => {}
+                    Change::ParkSource => unreachable!(),
+                }
+                let focus_before = (wm.focused_monitor_idx(), wm.monitors()[1].focused_workspace_idx());
+                let foreground_before = WindowsApi::foreground_window().ok();
+                wm.process_event(rx.try_recv()?).wrap_err_with(|| case.clone())?;
+                let accepted = matches!(change, Change::None | Change::Revisit | Change::Shift);
+                if accepted {
+                    // The real consumer writes recovery HWNDs; prove the sink is in the
+                    // unit-test data directory and that it saw both fixture windows.
+                    let path = crate::DATA_DIR.join("komorebi.hwnd.json");
+                    assert_eq!(path.parent().and_then(std::path::Path::parent), Some(std::env::temp_dir().as_path()));
+                    let mut saved: Vec<isize> = serde_json::from_slice(&std::fs::read(path)?)?;
+                    saved.sort_unstable();
+                    let mut expected = [window.hwnd, peer.hwnd];
+                    expected.sort_unstable();
+                    assert_eq!(saved, expected, "{case}: isolated recovery state");
+                }
+                let source = wm.monitors()[0].focused_workspace().unwrap();
+                assert!(source.contains_window(peer.hwnd), "{case}: moved the focused peer");
+                assert_eq!(source.contains_window(window.hwnd), !accepted, "{case}: source membership");
+                let dest = &wm.monitors()[1];
+                let current_slot_of_a = if matches!(change, Change::Shift) { 0 } else { a };
+                assert_eq!(dest.workspaces()[current_slot_of_a].contains_window(window.hwnd), accepted, "{case}: captured destination membership");
+                if !accepted {
+                    assert!(dest.workspaces().iter().all(|ws| !ws.contains_window(window.hwnd)), "{case}: retargeted the queued release");
+                    assert_eq!((wm.focused_monitor_idx(), dest.focused_workspace_idx()), focus_before, "{case}: changed WM focus");
+                    assert_eq!(source.focused_container_idx(), 1, "{case}: selected the grabbed tile");
+                    assert_eq!(WindowsApi::foreground_window().ok(), foreground_before, "{case}: changed native foreground");
+                    assert_eq!(WindowsApi::window_rect(window.hwnd)?, tiled, "{case}: did not restore the visible tile");
+                    assert_eq!(WindowsApi::window_rect(peer.hwnd)?, peer_before, "{case}: reflowed the peer");
+                }
+            }
+        }
         Ok(())
     }
 
