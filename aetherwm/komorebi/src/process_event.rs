@@ -71,19 +71,30 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
     std::thread::spawn(move || {
         tracing::info!("listening");
         while let Ok(event) = receiver.recv() {
-            let mut guard = wm.lock();
-            match guard.process_event(event) {
-                Ok(()) => {}
-                Err(error) => {
-                    if cfg!(debug_assertions) {
-                        tracing::error!("{:?}", error)
-                    } else {
-                        tracing::error!("{}", error)
-                    }
-                }
-            }
+            dispatch_event(&wm, event);
         }
     });
+}
+
+fn dispatch_event(wm: &Mutex<WindowManager>, event: WindowManagerEvent) {
+    let mut guard = wm.lock();
+    match guard.process_event(event) {
+        Ok(()) => {}
+        Err(error) => {
+            if cfg!(debug_assertions) {
+                tracing::error!("{:?}", error)
+            } else {
+                tracing::error!("{}", error)
+            }
+        }
+    }
+}
+
+// Test-only admission edge, after the actual event has selected and submitted
+// recovery, but before the writer calls Win32.
+#[cfg(test)]
+pub(crate) fn before_modifier_recovery(hwnd: isize) {
+    tests::hold_before_native_recovery(hwnd);
 }
 
 struct ModifierSource {
@@ -95,7 +106,7 @@ impl WindowManager {
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     #[tracing::instrument(skip(self, event), fields(event = event.title(), winevent = event.winevent(), hwnd = event.hwnd()))]
     pub fn process_event(&mut self, event: WindowManagerEvent) -> eyre::Result<()> {
-        let modifier_drag_completion = match event {
+        let mut modifier_drag_completion = match event {
             WindowManagerEvent::ModifierDragEnd(window, _, kind) => {
                 let completion = ModifierDragCompletion(window.hwnd, kind);
                 let (ModifierDragKind::Move { owner } | ModifierDragKind::Resize { owner }) = kind;
@@ -111,7 +122,7 @@ impl WindowManager {
         // last native write, including a cancelled/failed release. Repair before any
         // pause, desktop, rule, or route refusal; never create a new park entry.
         if let WindowManagerEvent::ModifierDragEnd(window, ..) = event
-            && crate::park::repark_if_parked(window.hwnd)?
+            && crate::park::repark_if_parked(window.hwnd, &mut modifier_drag_completion)?
         {
             return Ok(());
         }
@@ -122,7 +133,8 @@ impl WindowManager {
 
         if let WindowManagerEvent::ModifierDragEnd(window, release, _) = event {
             let Some(target) = self.resolve_modifier_release(release) else {
-                return self.restore_modifier_preview(window);
+                return self
+                    .restore_modifier_preview(window, modifier_drag_completion.take().unwrap());
             };
             // Reject before workspace rules or desktop reconciliation can write. Recheck
             // after them for surviving releases, immediately before touching drop state.
@@ -167,7 +179,8 @@ impl WindowManager {
         // related to a window that should be managed by the WindowManager.
         if !should_manage {
             if let WindowManagerEvent::ModifierDragEnd(window, ..) = event {
-                return self.restore_modifier_preview(window);
+                return self
+                    .restore_modifier_preview(window, modifier_drag_completion.take().unwrap());
             }
 
             // Aether: a minimized window no longer passes should_manage, so its minimize event was dropped here
@@ -743,7 +756,10 @@ impl WindowManager {
                     if let WindowManagerEvent::ModifierDragEnd(window, release, _) = event {
                         // Recheck immediately before any drop-specific focus/layout writes.
                         let Some(target) = self.resolve_modifier_release(release) else {
-                            return self.restore_modifier_preview(window);
+                            return self.restore_modifier_preview(
+                                window,
+                                modifier_drag_completion.take().unwrap(),
+                            );
                         };
                         let Some(source) = self.modifier_drop_source(window, target) else {
                             return Ok(());
@@ -1038,7 +1054,11 @@ impl WindowManager {
             .then_some(ModifierSource { location, ordinary_tile })
     }
 
-    fn restore_modifier_preview(&self, window: Window) -> eyre::Result<()> {
+    fn restore_modifier_preview(
+        &self,
+        window: Window,
+        completion: ModifierDragCompletion,
+    ) -> eyre::Result<()> {
         if self.virtual_desktop_id.as_ref().is_some_and(|expected| {
             current_virtual_desktop().is_some_and(|actual| &actual != expected)
         }) || !window.is_visible() || WindowsApi::is_iconic(window.hwnd) {
@@ -1056,7 +1076,7 @@ impl WindowManager {
             // The preview moved one tile, not the layout. Restore its current visible
             // slot without loading a workspace, changing focus/Z-order, or reflowing peers.
             // Don't leave a posted rollback that can execute after a new workspace park.
-            WindowsApi::position_window(window.hwnd, rect, false, false)?;
+            crate::park::recover_visible_preview(window.hwnd, *rect, completion)?;
         }
         Ok(())
     }
@@ -1244,10 +1264,62 @@ mod tests {
     use crate::monitor::Monitor;
     use crate::workspace::Workspace;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        SetThreadDpiAwarenessContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_WINDOWPOSCHANGED, WNDCLASSW};
+    use windows::core::{PCWSTR, w};
 
-    unsafe extern "system" fn fixture_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe extern "system" fn fixture_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_WINDOWPOSCHANGED {
+            // lParam refers to a WINDOWPOS for the duration of this message.
+            unsafe { release_liveness::hold_recovery(hwnd, lp) };
+        }
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    fn route_fixture_class() -> eyre::Result<(windows::Win32::Foundation::HINSTANCE, PCWSTR)> {
+        static REGISTERED: Mutex<bool> = Mutex::new(false);
+        let module = WindowsApi::module_handle_w()?.into();
+        let name = w!("OPContainerClass");
+        let mut registered = REGISTERED.lock();
+        if !*registered {
+            WindowsApi::register_class_w(&WNDCLASSW {
+                hInstance: module,
+                lpszClassName: name,
+                lpfnWndProc: Some(fixture_wndproc),
+                ..Default::default()
+            })?;
+            *registered = true;
+        }
+        Ok((module, name))
+    }
+
+    struct DpiScope(DPI_AWARENESS_CONTEXT);
+
+    impl DpiScope {
+        fn per_monitor_v2() -> eyre::Result<Self> {
+            use eyre::WrapErr;
+            let previous =
+                unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            if previous.0.is_null() {
+                return Err(std::io::Error::last_os_error())
+                    .wrap_err("setting fixture thread to WM DPI awareness");
+            }
+            Ok(Self(previous))
+        }
+    }
+
+    impl Drop for DpiScope {
+        fn drop(&mut self) {
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
     }
 
     #[test]
@@ -1278,6 +1350,32 @@ mod tests {
         assert_eq!(monitors.iter().position(|rect| rect.contains_point(live)), Some(1));
         assert!(matches!(event.subscriber_event(), WindowManagerEvent::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, w) if w == dragged));
         Ok(())
+    }
+
+    // Some existing fixtures own their test HWND on the calling thread. Pump
+    // native sends while awaiting a real same-lane barrier, never a timed sleep
+    // used as a substitute for settlement.
+    fn fixture_settled(hwnd: isize) -> eyre::Result<()> {
+        use std::sync::mpsc::TryRecvError;
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+        let settled = crate::placement_lane::settled(hwnd);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut msg = MSG::default();
+        loop {
+            match settled.try_recv() {
+                Ok(()) => return Ok(()),
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                    std::thread::yield_now();
+                }
+                _ => return Err(eyre::eyre!("placement did not settle for {hwnd}")),
+            }
+        }
     }
 
     #[test]
@@ -1443,13 +1541,9 @@ mod tests {
         use eyre::WrapErr;
         use std::time::Duration;
         use windows::Win32::Foundation::{POINT, RECT};
-        use windows::Win32::UI::HiDpi::{
-            DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-            SetThreadDpiAwarenessContext,
-        };
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetWindowRect, ShowWindow, SW_SHOWNOACTIVATE,
-            WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
         };
         use windows::core::w;
 
@@ -1463,13 +1557,6 @@ mod tests {
         impl Drop for TestSocket {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
-            }
-        }
-
-        struct DpiScope(DPI_AWARENESS_CONTEXT);
-        impl Drop for DpiScope {
-            fn drop(&mut self) {
-                unsafe { SetThreadDpiAwarenessContext(self.0) };
             }
         }
 
@@ -1511,24 +1598,25 @@ mod tests {
             ScopedIgnore(Some((index, ignored.remove(index))))
         };
         // main sets PerMonitorV2 for the manager; the test executable does not run main.
-        let previous_dpi = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        if previous_dpi.0.is_null() {
-            return Err(std::io::Error::last_os_error()).wrap_err("setting fixture thread to WM DPI awareness");
-        }
-        let _dpi = DpiScope(previous_dpi);
-        let module = WindowsApi::module_handle_w()?;
-        let name = w!("OPContainerClass");
+        let _dpi = DpiScope::per_monitor_v2()?;
+        let (module, name) = route_fixture_class()?;
         let title = w!("AetherModifierReleaseRouteFixture");
-        WindowsApi::register_class_w(&WNDCLASSW {
-            hInstance: module.into(),
-            lpszClassName: name,
-            lpfnWndProc: Some(fixture_wndproc),
-            ..Default::default()
-        })?;
         let create = |x| -> eyre::Result<TestWindow> {
             let window = TestWindow(unsafe {
-                CreateWindowExW(WINDOW_EX_STYLE(0), name, title, WS_OVERLAPPEDWINDOW,
-                    x, 70, 350, 280, None, None, Some(module.into()), None)?
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    name,
+                    title,
+                    WS_OVERLAPPEDWINDOW,
+                    x,
+                    70,
+                    350,
+                    280,
+                    None,
+                    None,
+                    Some(module),
+                    None,
+                )?
             });
             let _ = unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
             Ok(window)
@@ -1556,7 +1644,7 @@ mod tests {
                 let kind = if moving { ModifierDragKind::Move { owner } } else { ModifierDragKind::Resize { owner } };
                 let case = format!("{kind:?} / {change:?}");
                 let slot = Rect { left: 30, top: 110, right: 340, bottom: 260 };
-                WindowsApi::position_window_without_waiting(window.hwnd, &slot, false)?;
+                WindowsApi::position_window(window.hwnd, &slot, false, false)?;
                 let tiled = WindowsApi::window_rect(window.hwnd)?;
                 let peer_before = WindowsApi::window_rect(peer.hwnd)?;
 
@@ -1595,7 +1683,7 @@ mod tests {
                     WindowsApi::move_window_synchronously(window.hwnd, drop_point.x, drop_point.y)?;
                 } else {
                     let preview = Rect { right: slot.right + 91, bottom: slot.bottom + 32, ..slot };
-                    WindowsApi::position_window_without_waiting(window.hwnd, &preview, false)?;
+                    WindowsApi::resize_modifier_preview(window.hwnd, owner, &preview)?;
                 }
                 assert_ne!(WindowsApi::window_rect(window.hwnd)?, tiled, "{case}: missing preview");
 
@@ -1642,6 +1730,7 @@ mod tests {
                     assert_ne!((late.left, late.top), (parked.left, parked.top), "{case}: no late native write");
                     let foreground = WindowsApi::foreground_window().ok();
                     wm.process_event(rx.try_recv()?).wrap_err_with(|| case.clone())?;
+                    fixture_settled(window.hwnd)?;
                     let after = bounds()?;
                     assert_eq!((after.left, after.top), (parked.left, parked.top));
                     assert_eq!((after.right - after.left, after.bottom - after.top), (late.right - late.left, late.bottom - late.top));
@@ -1693,6 +1782,7 @@ mod tests {
                 let focus_before = (wm.focused_monitor_idx(), wm.monitors()[1].focused_workspace_idx());
                 let foreground_before = WindowsApi::foreground_window().ok();
                 wm.process_event(rx.try_recv()?).wrap_err_with(|| case.clone())?;
+                fixture_settled(window.hwnd)?;
                 let accepted = matches!(change, Change::None | Change::Revisit | Change::Shift);
                 if accepted {
                     // The real consumer writes recovery HWNDs; prove the sink is in the
@@ -1722,6 +1812,628 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    pub(super) use release_liveness::hold_before_native_recovery;
+
+    mod release_liveness {
+        use super::*;
+        use crate::hypr::binds::capture_modifier_release;
+        use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+        use eyre::WrapErr;
+        use std::thread;
+        use std::time::Duration;
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowRect, MSG, PM_REMOVE,
+            PeekMessageW, SW_SHOWNOACTIVATE, SWP_NOMOVE, ShowWindow, WINDOW_EX_STYLE, WINDOWPOS,
+            WS_OVERLAPPEDWINDOW,
+        };
+
+        const WAIT: Duration = Duration::from_secs(5);
+        const PARK_READ_WAIT: Duration = Duration::from_secs(1);
+        const CALLBACK_WATCHDOG: Duration = Duration::from_secs(15);
+
+        struct RecoveryGate {
+            hwnd: isize,
+            origin: Point,
+            entered: Sender<()>,
+            resume: Receiver<()>,
+            resumed: Sender<bool>,
+        }
+
+        type GateSlot = Arc<Mutex<Option<RecoveryGate>>>;
+
+        static PRE_NATIVE: Mutex<Option<RecoveryGate>> = Mutex::new(None);
+
+        pub(in crate::process_event) fn hold_before_native_recovery(hwnd: isize) {
+            let gate = {
+                let mut guard = PRE_NATIVE.lock();
+                if guard.as_ref().is_some_and(|gate| gate.hwnd == hwnd) {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(gate) = gate {
+                hold(gate);
+            }
+        }
+
+        fn hold(gate: RecoveryGate) {
+            let _ = gate.entered.try_send(());
+            let resumed = gate.resume.recv_timeout(CALLBACK_WATCHDOG).is_ok();
+            let _ = gate.resumed.try_send(resumed);
+        }
+
+        thread_local! {
+            static WNDPROC_GATE: GateSlot = Arc::default();
+        }
+
+        // Only the fixture window's owner thread has this slot armed. Never hold
+        // the gate-slot lock across the wait in the native callback.
+        pub(super) unsafe fn hold_recovery(hwnd: HWND, param: LPARAM) {
+            let gate = WNDPROC_GATE.with(|slot| {
+                let mut gate = slot.lock();
+                let armed = gate.as_ref()?;
+                if armed.hwnd != hwnd.0 as isize || param.0 == 0 {
+                    return None;
+                }
+                let pos = unsafe { &*(param.0 as *const WINDOWPOS) };
+                if pos.flags.contains(SWP_NOMOVE) || armed.origin != (pos.x, pos.y) {
+                    return None;
+                }
+                gate.take()
+            });
+            if let Some(gate) = gate {
+                hold(gate);
+            }
+        }
+
+        struct FixtureWindow(HWND);
+
+        impl Drop for FixtureWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        struct FixtureSocket(std::path::PathBuf);
+
+        impl Drop for FixtureSocket {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        fn pump_fixture_windows(
+            ready: Sender<(isize, isize, GateSlot)>,
+            stop: Receiver<()>,
+        ) -> eyre::Result<()> {
+            let _dpi = DpiScope::per_monitor_v2()?;
+            let (module, name) = route_fixture_class()?;
+            let title = w!("AetherModifierReleaseLivenessFixture");
+            let create = |x| -> eyre::Result<_> {
+                let window = FixtureWindow(unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        name,
+                        title,
+                        WS_OVERLAPPEDWINDOW,
+                        x,
+                        70,
+                        350,
+                        280,
+                        None,
+                        None,
+                        Some(module),
+                        None,
+                    )?
+                });
+                let _ = unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
+                Ok(window)
+            };
+            let target = create(20)?;
+            let peer = create(410)?;
+            let gate = WNDPROC_GATE.with(Arc::clone);
+            ready.send((target.0.0 as isize, peer.0.0 as isize, gate))?;
+            let mut msg = MSG::default();
+            // PeekMessage dispatches incoming synchronous cross-thread sends,
+            // even when no queued message is returned.
+            while stop.recv_timeout(Duration::from_millis(1)) == Err(RecvTimeoutError::Timeout) {
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            }
+            Ok(())
+        }
+
+        fn raw_bounds(hwnd: isize) -> eyre::Result<RECT> {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(HWND(hwnd as _), &mut rect)? };
+            Ok(rect)
+        }
+
+        fn park_journal() -> std::io::Result<Option<Vec<u8>>> {
+            match std::fs::read(crate::DATA_DIR.join("aether-parked.json")) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Recovery {
+            Repark,
+            RefusedRoute,
+        }
+
+        struct HeldProgress {
+            arrived: bool,
+            resumed: bool,
+            wm_admitted: bool,
+            park_read_in_hold: Option<bool>,
+        }
+
+        fn dispatch_with_held_recovery(
+            wm: &Mutex<WindowManager>,
+            event: WindowManagerEvent,
+            gate: GateSlot,
+            origin: Point,
+            park_probe_hwnd: Option<isize>,
+        ) -> eyre::Result<HeldProgress> {
+            let hwnd = event.hwnd();
+            let (entered, entry) = bounded(1);
+            let (resume, hold) = bounded(1);
+            let (resumed, exit) = bounded(1);
+            *gate.lock() = Some(RecoveryGate {
+                hwnd,
+                origin,
+                entered,
+                resume: hold,
+                resumed,
+            });
+
+            thread::scope(move |scope| {
+                let dispatch = scope.spawn(move || -> eyre::Result<()> {
+                    let _dpi = DpiScope::per_monitor_v2()?;
+                    dispatch_event(wm, event);
+                    Ok(())
+                });
+                let arrived = entry.recv_timeout(WAIT).is_ok();
+                // Probe only inside the acknowledged hold. Use the real command
+                // admission mutex, without executing a command that writes HWNDs.
+                let wm_admitted = arrived && wm.try_lock_for(PARK_READ_WAIT).is_some();
+                let reader = park_probe_hwnd.filter(|_| arrived).map(|probe| {
+                    let (started, start) = bounded(1);
+                    let (result, read) = bounded(1);
+                    let reader = scope.spawn(move || {
+                        let _ = started.try_send(());
+                        let origin = crate::park::original(probe);
+                        let _ = result.try_send(origin);
+                        origin
+                    });
+                    let scheduled = start.recv_timeout(WAIT);
+                    let read_in_hold =
+                        scheduled.is_ok() && read.recv_timeout(PARK_READ_WAIT).is_ok();
+                    (reader, scheduled, read_in_hold)
+                });
+
+                // No assertions while the WndProc is held. Even missing arrival
+                // takes the same unstall/join path, then fails the positive gate.
+                let _ = resume.try_send(());
+                let dispatch_result = dispatch.join().expect("dispatch worker panicked");
+                drop(gate.lock().take());
+                dispatch_result?;
+                let resumed = arrived && exit.recv_timeout(WAIT) == Ok(true);
+                fixture_settled(hwnd)?;
+                let park_read_in_hold = if let Some((reader, scheduled, ready)) = reader {
+                    assert_eq!(reader.join().expect("park reader panicked"), None);
+                    scheduled.wrap_err("independent park reader was not scheduled")?;
+                    Some(ready)
+                } else {
+                    None
+                };
+                Ok(HeldProgress {
+                    arrived,
+                    resumed,
+                    wm_admitted,
+                    park_read_in_hold,
+                })
+            })
+        }
+
+        fn dispatch_with_newer_placement(
+            wm: &Mutex<WindowManager>,
+            event: WindowManagerEvent,
+            gate: GateSlot,
+            recovery: Recovery,
+            restore_raw: RECT,
+            displaced: RECT,
+            later: Rect,
+        ) -> eyre::Result<HeldProgress> {
+            let hwnd = event.hwnd();
+            let arms = |origin| {
+                let (entered, entry) = bounded(1);
+                let (resume, hold) = bounded(1);
+                let (resumed, exit) = bounded(1);
+                (
+                    RecoveryGate {
+                        hwnd,
+                        origin,
+                        entered,
+                        resume: hold,
+                        resumed,
+                    },
+                    entry,
+                    resume,
+                    exit,
+                )
+            };
+            let (native, callback, resume_callback, callback_end) =
+                arms((restore_raw.left, restore_raw.top));
+            let (pre, entry, resume, pre_end) = arms((0, 0));
+            *gate.lock() = Some(native);
+            *PRE_NATIVE.lock() = Some(pre);
+            let (admitted, unchanged, newer_accepted, arrived, resumed, wm_admitted) =
+                thread::scope(|scope| -> eyre::Result<_> {
+                    let dispatch = scope.spawn(move || -> eyre::Result<()> {
+                        let _dpi = DpiScope::per_monitor_v2()?;
+                        dispatch_event(wm, event);
+                        Ok(())
+                    });
+                    // If this times out on a regression, fall through the same cleanup.
+                    let admitted = entry.recv_timeout(WAIT).is_ok();
+                    let newer = (|| -> eyre::Result<bool> {
+                        let Some(mut wm) =
+                            admitted.then(|| wm.try_lock_for(PARK_READ_WAIT)).flatten()
+                        else {
+                            return Ok(false);
+                        };
+                        match recovery {
+                            Recovery::RefusedRoute => {
+                                wm.monitors_mut()[0].focus_workspace(1)?;
+                                crate::park::park(hwnd);
+                                Ok(crate::park::is_parked(hwnd))
+                            }
+                            Recovery::Repark => {
+                                wm.monitors_mut()[0].focus_workspace(0)?;
+                                crate::park::unpark(hwnd);
+                                wm.monitors_mut()[0]
+                                    .focused_workspace_mut()
+                                    .unwrap()
+                                    .latest_layout[0] = later;
+                                // The same placement path used by Workspace::update, not a native test writer.
+                                event.window().set_position(&later, false)?;
+                                Ok(!crate::park::is_parked(hwnd))
+                            }
+                        }
+                    })();
+                    let unchanged = raw_bounds(hwnd).is_ok_and(|bounds| bounds == displaced);
+                    let _ = resume.try_send(());
+                    let arrived = callback.recv_timeout(WAIT).is_ok();
+                    let wm_admitted = arrived && wm.try_lock_for(PARK_READ_WAIT).is_some();
+                    let _ = resume_callback.try_send(());
+                    dispatch.join().expect("dispatcher panicked")?;
+                    let pre_resumed = admitted && pre_end.recv_timeout(WAIT) == Ok(true);
+                    let resumed = arrived && callback_end.recv_timeout(WAIT) == Ok(true);
+                    fixture_settled(hwnd)?;
+                    Ok((
+                        admitted && pre_resumed,
+                        unchanged,
+                        newer?,
+                        arrived,
+                        resumed,
+                        wm_admitted,
+                    ))
+                })?;
+            drop(PRE_NATIVE.lock().take());
+            drop(gate.lock().take());
+            assert!(
+                admitted && newer_accepted,
+                "new authority was not admitted while recovery was held before native entry"
+            );
+            assert!(unchanged, "a newer same-HWND placement overtook recovery");
+            Ok(HeldProgress {
+                arrived,
+                resumed,
+                wm_admitted,
+                park_read_in_hold: None,
+            })
+        }
+
+        fn run_release(
+            recovery: Recovery,
+            newer_placement: bool,
+            hwnd: isize,
+            peer: isize,
+            gate: GateSlot,
+        ) -> eyre::Result<HeldProgress> {
+            let _dpi = DpiScope::per_monitor_v2()?;
+            let journal_before = park_journal()?;
+            let slot = Rect {
+                left: 30,
+                top: 110,
+                right: 340,
+                bottom: 260,
+            };
+            WindowsApi::position_window(hwnd, &slot, false, false)?;
+            let tiled = raw_bounds(hwnd)?;
+            let peer_before = raw_bounds(peer)?;
+            let owner = WindowsApi::window_thread_process_id(hwnd);
+            assert_ne!(owner.0, 0, "missing target owner thread");
+            let window = Window::from(hwnd);
+            assert!(window.is_visible() && !WindowsApi::is_iconic(hwnd));
+
+            let point = POINT { x: 730, y: 180 };
+            let target_id = WindowsApi::monitor_from_point(point);
+            let area = Rect {
+                left: 0,
+                top: 0,
+                right: 1000,
+                bottom: 700,
+            };
+            let socket = FixtureSocket(
+                std::env::temp_dir().join(format!("aether-{}.sock", uuid::Uuid::new_v4())),
+            );
+            let mut wm =
+                WindowManager::new(crossbeam_channel::unbounded().1, Some(socket.0.clone()))?;
+            wm.virtual_desktop_id = None;
+            wm.mouse_follows_focus = false;
+            assert_ne!(target_id, 0);
+            assert_ne!(target_id, -11);
+            for id in [-11, target_id] {
+                wm.monitors_mut().push_back(Monitor::new(
+                    id,
+                    area,
+                    area,
+                    id.to_string(),
+                    String::new(),
+                    String::new(),
+                    None,
+                ));
+            }
+            let source = wm.focused_workspace_mut()?;
+            for tile in [window, Window::from(peer)] {
+                let mut container = crate::container::Container::default();
+                container.add_window(tile);
+                source.add_container_to_back(container);
+            }
+            source.focus_container(1);
+            source.latest_layout = vec![slot, WindowsApi::window_rect(peer)?];
+            wm.known_hwnds.insert(hwnd, (0, 0));
+            wm.known_hwnds.insert(peer, (0, 0));
+            let wm = Arc::new(Mutex::new(wm));
+
+            let park_origin = (recovery == Recovery::Repark).then_some((tiled.left, tiled.top));
+            let (release, parked_entry, settled_bounds) =
+                thread::scope(|scope| -> eyre::Result<_> {
+                    let (admitted, admitted_preview) = bounded(1);
+                    let (drain, pending) = bounded(1);
+                    let preview = scope.spawn(move || -> eyre::Result<()> {
+                        let _dpi = DpiScope::per_monitor_v2()?;
+                        // Fixture-controlled admission of one immutable preview, held
+                        // before the shipping native move (not a second mailbox test).
+                        admitted.send(())?;
+                        pending.recv()?;
+                        WindowsApi::move_window_synchronously(hwnd, point.x, point.y)
+                    });
+                    admitted_preview
+                        .recv_timeout(WAIT)
+                        .wrap_err("preview worker did not accept the sample")?;
+                    let release = capture_modifier_release(&wm, point);
+                    assert!(release.has_target());
+                    assert_eq!(wm.lock().resolve_modifier_release(release), Some(1));
+                    let parked_entry = if let Some(origin) = park_origin {
+                        wm.lock().monitors_mut()[0].focus_workspace(1)?;
+                        Some(crate::park::fixture_park(hwnd, origin)?)
+                    } else {
+                        wm.lock().monitors_mut()[1].focus_workspace(1)?;
+                        assert_eq!(wm.lock().resolve_modifier_release(release), None);
+                        None
+                    };
+                    let settled_bounds = raw_bounds(hwnd)?;
+                    drain.send(())?;
+                    preview.join().expect("preview worker panicked")?;
+                    Ok((release, parked_entry, settled_bounds))
+                })?;
+            let displaced = raw_bounds(hwnd)?;
+            assert_eq!((displaced.left, displaced.top), (point.x, point.y));
+            assert_ne!(displaced, settled_bounds, "no drained preview displacement");
+            if parked_entry.is_some() {
+                assert_ne!(
+                    settled_bounds, tiled,
+                    "fixture did not move the HWND to park"
+                );
+            } else {
+                assert_eq!(settled_bounds, tiled);
+            }
+
+            let foreground_before = WindowsApi::foreground_window().ok();
+            let event = WindowManagerEvent::ModifierDragEnd(
+                window,
+                release,
+                ModifierDragKind::Move { owner },
+            );
+            let later = Rect {
+                left: 145,
+                top: 165,
+                right: 390,
+                bottom: 320,
+            };
+            let progress = if newer_placement {
+                dispatch_with_newer_placement(
+                    &wm,
+                    event,
+                    gate,
+                    recovery,
+                    settled_bounds,
+                    displaced,
+                    later,
+                )?
+            } else {
+                dispatch_with_held_recovery(
+                    &wm,
+                    event,
+                    gate,
+                    (settled_bounds.left, settled_bounds.top),
+                    parked_entry.is_some().then_some(peer),
+                )?
+            };
+
+            if newer_placement {
+                let after = raw_bounds(hwnd)?;
+                let parked = recovery == Recovery::RefusedRoute;
+                let journal: Vec<(isize, i32, i32)> = serde_json::from_slice(
+                    &park_journal()?.expect("new authority must write the isolated journal"),
+                )?;
+                if parked {
+                    assert_eq!(crate::park::original(hwnd), Some((tiled.left, tiled.top)));
+                    assert_eq!((after.left, after.top), (-24000, -24000));
+                    assert_eq!(
+                        (after.right - after.left, after.bottom - after.top),
+                        (tiled.right - tiled.left, tiled.bottom - tiled.top)
+                    );
+                    assert!(journal.contains(&(hwnd, tiled.left, tiled.top)));
+                    crate::park::unpark(hwnd);
+                    fixture_settled(hwnd)?;
+                    assert_eq!(
+                        raw_bounds(hwnd)?,
+                        tiled,
+                        "new park captured the displaced preview instead of the restored slot"
+                    );
+                } else {
+                    assert_eq!(
+                        WindowsApi::window_rect(hwnd)?,
+                        later,
+                        "new unpark/retile lost to older repark"
+                    );
+                    assert_eq!(crate::park::original(hwnd), None);
+                    assert!(!journal.iter().any(|entry| entry.0 == hwnd));
+                }
+                assert_eq!(raw_bounds(peer)?, peer_before);
+                assert_eq!(WindowsApi::foreground_window().ok(), foreground_before);
+                let wm = wm.lock();
+                assert_eq!(wm.focused_monitor_idx(), 0);
+                assert_eq!(
+                    wm.monitors()[0].focused_workspace_idx(),
+                    usize::from(parked)
+                );
+                let source = &wm.monitors()[0].workspaces()[0];
+                assert_eq!(source.container_idx_for_window(hwnd), Some(0));
+                assert_eq!(source.focused_container_idx(), 1);
+                return Ok(progress);
+            }
+
+            // The dispatcher and reader are joined; verify authority before
+            // reporting a liveness miss on the retained production behavior.
+            let after = raw_bounds(hwnd)?;
+            if parked_entry.is_some() {
+                assert_eq!(
+                    (after.left, after.top),
+                    (settled_bounds.left, settled_bounds.top),
+                    "repark origin"
+                );
+                assert_eq!(
+                    (after.right - after.left, after.bottom - after.top),
+                    (
+                        displaced.right - displaced.left,
+                        displaced.bottom - displaced.top
+                    ),
+                    "repark preserved the drained size"
+                );
+            } else {
+                assert_eq!(after, settled_bounds, "rollback bounds");
+            }
+            assert_eq!(raw_bounds(peer)?, peer_before, "peer bounds");
+            assert_eq!(
+                crate::park::original(hwnd),
+                park_origin,
+                "park restore origin"
+            );
+            assert_eq!(park_journal()?, journal_before, "durable park journal");
+            assert_eq!(
+                WindowsApi::foreground_window().ok(),
+                foreground_before,
+                "native focus"
+            );
+            let wm = wm.lock();
+            assert_eq!(wm.focused_monitor_idx(), 0);
+            assert_eq!(
+                wm.monitors()[0].focused_workspace_idx(),
+                usize::from(parked_entry.is_some())
+            );
+            assert_eq!(
+                wm.monitors()[1].focused_workspace_idx(),
+                usize::from(parked_entry.is_none())
+            );
+            let source = &wm.monitors()[0].workspaces()[0];
+            assert_eq!(source.container_idx_for_window(hwnd), Some(0));
+            assert_eq!(source.container_idx_for_window(peer), Some(1));
+            assert_eq!(source.focused_container_idx(), 1);
+            assert!(
+                wm.monitors()[1]
+                    .workspaces()
+                    .iter()
+                    .all(|ws| !ws.contains_window(hwnd))
+            );
+            Ok(progress)
+        }
+
+        fn assert_release_liveness(recovery: Recovery, newer_placement: bool) -> eyre::Result<()> {
+            let progress = thread::scope(|scope| -> eyre::Result<_> {
+                let (ready, windows) = bounded(1);
+                let (stop, stopping) = bounded(1);
+                let ui = scope.spawn(move || pump_fixture_windows(ready, stopping));
+                let result = windows
+                    .recv_timeout(WAIT)
+                    .wrap_err("creating native fixture windows")
+                    .and_then(|(target, peer, gate)| {
+                        run_release(recovery, newer_placement, target, peer, gate)
+                    });
+                drop(stop);
+                ui.join().expect("fixture window thread panicked")?;
+                result
+            })?;
+            // A prevention variant needs its own positively consumed release and
+            // native pump barrier proving zero recovery writes. Silence here is
+            // failed fixture coverage, never evidence of prevention.
+            assert!(
+                progress.arrived,
+                "{recovery:?}: missing target WM_WINDOWPOSCHANGED recovery callback"
+            );
+            assert!(
+                progress.resumed,
+                "{recovery:?}: callback did not stay held until explicit resume"
+            );
+            assert!(
+                progress.wm_admitted && progress.park_read_in_hold.unwrap_or(true),
+                "{recovery:?}: blocked by held target WndProc: WM command admitted={}, independent park read completed={:?}",
+                progress.wm_admitted,
+                progress.park_read_in_hold
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn modifier_release_repark_keeps_wm_and_park_reader_live() -> eyre::Result<()> {
+            assert_release_liveness(Recovery::Repark, false)
+        }
+
+        #[test]
+        fn modifier_release_refused_route_rollback_keeps_wm_live() -> eyre::Result<()> {
+            assert_release_liveness(Recovery::RefusedRoute, false)
+        }
+
+        #[test]
+        fn newer_park_orders_after_admitted_route_rollback() -> eyre::Result<()> {
+            assert_release_liveness(Recovery::RefusedRoute, true)
+        }
+
+        #[test]
+        fn newer_unpark_and_layout_order_after_admitted_repark() -> eyre::Result<()> {
+            assert_release_liveness(Recovery::Repark, true)
+        }
     }
 
     #[test]

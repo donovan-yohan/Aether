@@ -3,3 +3,6 @@
 mod drag_motion;
 #[path = "../../aetherwm/komorebi/src/modifier_drag_route.rs"]
 mod modifier_drag_route;
+
+#[path = "../../aetherwm/komorebi/src/placement_lane.rs"]
+mod placement_lane;

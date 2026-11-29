@@ -16,6 +16,7 @@ pub mod monitor_reconciliator;
 pub mod niri;
 pub mod dwindle_tree;
 pub mod park;
+mod placement_lane;
 pub mod overview;
 pub mod progman;
 pub mod process_command;

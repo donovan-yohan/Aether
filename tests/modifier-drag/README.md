@@ -1,6 +1,6 @@
 # Modifier drag destination checks
 
-Run the production route identity and native drag mailbox tests on the host from the repository root:
+Run the production route identity, drag mailbox, and placement-lane tests on the host from the repository root:
 
 ```sh
 (
@@ -25,3 +25,17 @@ Use the interactive desktop and an existing WM that ignores `OPContainerClass` (
 This is not a physical two-display hook/gesture run. For that, verify both real modifier buttons on a tiled nonfocused window, interpose target-workspace navigation or a launcher reservation between button-up and apply, then inspect native foreground, tile geometry, and membership on both displays.
 
 The mailbox tests also hold a resize preview, queue newer samples, and require the last sample to drain before release publication. A denied placement cancels at the original button-up point. The Windows consumer matrix includes a source workspace that parks the grabbed HWND before a late native placement (move and resize); it checks the park coordinates and unchanged restore point, focus, peers and membership. The same-monitor consumer test also queues a real tile drop, removes that tile into monocle or maximized state, and checks that the ordinary peers do not swap.
+
+## Recovery and placement ordering
+
+The Windows runner exercises both held-callback regressions through the single-event dispatcher used by the production listener. Each test requires a matching target `WM_WINDOWPOSCHANGED`, keeps it blocked, and checks unrelated WM admission; repark also checks a different HWND's park-ledger read. It then verifies final bounds, unchanged focus, peers, membership and park journal. The unchanged PR head holds the WM lock for both callbacks and the park ledger for repark.
+
+Two more Windows cases pause the admitted recovery **before** Win32 entry. A newer park after a visible rollback and a newer unpark/retile after repark must be accepted without moving the target out of FIFO order. These cases positively observe the old native callback, then read actual bounds, park origin and journal after the production lane drains. A newly parked tile must later restore to the real slot, not the displaced preview. The `placement_lane::tests` exercise the same queue separately, including preceding nonblocking writes and invalidation of a delayed animation callback.
+
+For a narrowly scoped console replay of the native cases, use the runner above; its `process_event::tests` filter includes all four recovery cases, and it keeps the original route, move, resize and mailbox checks. The runner needs an interactive desktop and a short existing writable temp parent. For example, when `C:\t` already exists:
+
+```powershell
+powershell -NoProfile -File tests/modifier-drag/run-windows.ps1 -TempRoot C:\t
+```
+
+The per-HWND order is for cooperating AetherWM writers only. An independent process (including InfiniteDesk when its canvas lease is active), the HWND owner, or system-driven placement is not serialized by this queue. An entered synchronous Win32 call is not cancellable; its target remains occupied until native return, without taking the placement registry, WM or park map through the callback.

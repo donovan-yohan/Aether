@@ -42,7 +42,6 @@ use windows::Win32::UI::WindowsAndMessaging::GetAncestor;
 use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
 use windows::Win32::UI::WindowsAndMessaging::HC_ACTION;
 use windows::Win32::UI::WindowsAndMessaging::InternalGetWindowText;
-use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
 use windows::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::LLKHF_INJECTED;
 use windows::Win32::UI::WindowsAndMessaging::LLKHF_UP;
@@ -180,15 +179,18 @@ fn drag_owner_is_current(drag: DragMotion) -> bool {
 }
 
 fn position_modifier_drag(drag: DragMotion, point: (i32, i32)) -> bool {
-    if !drag_owner_is_current(drag) || unsafe { IsHungAppWindow(HWND(drag.hwnd as _)).as_bool() } {
+    if !drag_owner_is_current(drag) {
         return false;
     }
     let (dx, dy) = drag.delta_at(point);
     match drag.geometry {
-        DragGeometry::Move { outer_origin: (x, y) } => {
-            WindowsApi::move_window_synchronously(drag.hwnd, x + dx, y + dy).is_ok()
-        }
-        DragGeometry::Resize { origin: (x, y), size: (width, height) } => {
+        DragGeometry::Move {
+            outer_origin: (x, y),
+        } => WindowsApi::move_modifier_preview(drag.hwnd, drag.owner, x + dx, y + dy).is_ok(),
+        DragGeometry::Resize {
+            origin: (x, y),
+            size: (width, height),
+        } => {
             let rect = Rect {
                 left: x,
                 top: y,
@@ -197,7 +199,7 @@ fn position_modifier_drag(drag: DragMotion, point: (i32, i32)) -> bool {
             };
             // No async Win32 post: the WM must see this placement completed before
             // it can reassert a hidden workspace's park or apply a layout resize.
-            WindowsApi::position_window(drag.hwnd, &rect, false, false).is_ok()
+            WindowsApi::resize_modifier_preview(drag.hwnd, drag.owner, &rect).is_ok()
         }
     }
 }
@@ -218,8 +220,8 @@ static OTHER_KEY: AtomicBool = AtomicBool::new(false);
 /// buttons whose press we consumed: their release is consumed too
 static EATEN_BUTTONS: AtomicU8 = AtomicU8::new(0);
 
-/// Keep a published drag owned until the WM finishes processing it, including
-/// every early return. The hook never waits for this acknowledgement.
+/// Keep a published drag owned through WM apply or its transferred native
+/// recovery turn. The hook never waits for this acknowledgement.
 pub(crate) struct ModifierDragCompletion(pub(crate) isize, pub(crate) ModifierDragKind);
 
 impl Drop for ModifierDragCompletion {

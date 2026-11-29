@@ -11,10 +11,15 @@
 //! time it starts.
 
 use crate::DATA_DIR;
+use crate::WindowsApi;
+use crate::hypr::binds::ModifierDragCompletion;
+use crate::windows_api::ModifierRecovery;
+use color_eyre::eyre;
 
 use lazy_static::lazy_static;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -28,17 +33,23 @@ use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
 const PARK_X: i32 = -24000;
 const PARK_Y: i32 = -24000;
 
+pub(crate) type ParkOrigin = Arc<Mutex<Option<(i32, i32)>>>;
+
 lazy_static! {
-    /// window -> its top-left corner before it was parked
-    static ref PARKED: Mutex<HashMap<isize, (i32, i32)>> = Mutex::new(HashMap::new());
+    // Reserve the ledger entry at admission. Its original coordinates are
+    // sampled at native turn, after all prior placements (including rollback).
+    static ref PARKED: Mutex<HashMap<isize, ParkOrigin>> = Mutex::new(HashMap::new());
 }
 
 fn file() -> std::path::PathBuf {
     DATA_DIR.join("aether-parked.json")
 }
 
-fn save(parked: &HashMap<isize, (i32, i32)>) {
-    let list: Vec<(isize, i32, i32)> = parked.iter().map(|(h, (x, y))| (*h, *x, *y)).collect();
+fn save(parked: &HashMap<isize, ParkOrigin>) {
+    let list: Vec<(isize, i32, i32)> = parked
+        .iter()
+        .filter_map(|(hwnd, origin)| (*origin.lock()).map(|(x, y)| (*hwnd, x, y)))
+        .collect();
     if let Ok(json) = serde_json::to_string(&list) {
         let _ = std::fs::write(file(), json);
     }
@@ -63,44 +74,113 @@ pub fn is_parked(hwnd: isize) -> bool {
 }
 
 pub fn park(hwnd: isize) {
+    park_with_mode(hwnd, true);
+}
+
+pub(crate) fn park_with_mode(hwnd: isize, inline: bool) {
     let mut parked = PARKED.lock();
-    if !parked.contains_key(&hwnd) {
-        let mut rect = RECT::default();
-        if unsafe { GetWindowRect(HWND(hwnd as _), &mut rect) }.is_err() {
-            return;
-        }
-        // already off-screen (eg. parked by a run that did not restore it): keep the old place
-        if rect.left <= PARK_X / 2 && rect.top <= PARK_Y / 2 {
-            return;
-        }
-        parked.insert(hwnd, (rect.left, rect.top));
-        save(&parked);
-    }
-    let _ = move_to(hwnd, PARK_X, PARK_Y);
+    let origin = Arc::clone(parked.entry(hwnd).or_default());
+    let provisional = Arc::clone(&origin);
+    // Keep the existing synchronous path when idle, but reserve under the
+    // ledger lock so unpark/recovery cannot slip between state and admission.
+    let run = WindowsApi::reserve_park_placement(
+        hwnd,
+        inline,
+        move || {
+            let mut parked = PARKED.lock();
+            if !parked
+                .get(&hwnd)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &origin))
+            {
+                // Unpark revoked this intent before we changed native geometry.
+                return None;
+            }
+            if origin.lock().is_none() {
+                let mut rect = RECT::default();
+                if unsafe { GetWindowRect(HWND(hwnd as _), &mut rect) }.is_err()
+                    || rect.left <= PARK_X / 2 && rect.top <= PARK_Y / 2
+                {
+                    // No current window, or already off-screen without an owned restore point.
+                    parked.remove(&hwnd);
+                    return None;
+                }
+                *origin.lock() = Some((rect.left, rect.top));
+                save(&parked);
+            }
+            Some((PARK_X, PARK_Y))
+        },
+        move || {
+            // A queued HWND may disappear before native validation. Do not leave a
+            // phantom parked entry, but retain a restore point captured before an
+            // attempted write (the write need not have been atomic on failure).
+            let mut parked = PARKED.lock();
+            if parked
+                .get(&hwnd)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &provisional))
+                && provisional.lock().is_none()
+            {
+                parked.remove(&hwnd);
+            }
+        },
+    );
+    drop(parked);
+    run();
 }
 
 /// Reassert an existing park without creating an entry or replacing its restore point.
-/// Run after the drag worker's last native write, under the WM's event lock.
-pub(crate) fn repark_if_parked(hwnd: isize) -> windows::core::Result<bool> {
+/// Admit at the ledger boundary; settle natively on this HWND's placement writer.
+pub(crate) fn repark_if_parked(
+    hwnd: isize,
+    completion: &mut Option<ModifierDragCompletion>,
+) -> eyre::Result<bool> {
     let parked = PARKED.lock();
-    if !parked.contains_key(&hwnd) {
+    let Some(origin) = parked.get(&hwnd) else {
         return Ok(false);
-    }
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(HWND(hwnd as _), &mut rect)? };
-    if (rect.left, rect.top) != (PARK_X, PARK_Y) {
-        move_to(hwnd, PARK_X, PARK_Y)?;
-    }
+    };
+    WindowsApi::defer_modifier_repair(
+        hwnd,
+        ModifierRecovery::Park {
+            x: PARK_X,
+            y: PARK_Y,
+            origin: Arc::clone(origin),
+        },
+        completion.take().unwrap(),
+    )?;
     Ok(true)
 }
 
 pub fn unpark(hwnd: isize) {
+    unpark_with_mode(hwnd, true);
+}
+
+pub(crate) fn unpark_with_mode(hwnd: isize, inline: bool) {
     let mut parked = PARKED.lock();
-    if let Some((x, y)) = parked.remove(&hwnd) {
+    if let Some(origin) = parked.remove(&hwnd) {
         save(&parked);
+        let run = WindowsApi::reserve_park_placement(hwnd, inline, move || *origin.lock(), || {});
         drop(parked);
-        let _ = move_to(hwnd, x, y);
+        run();
     }
+}
+
+/// A stack callback can park between the event's first ledger read and rollback
+/// admission, without the WM lock. Select and admit under the same ledger lock.
+pub(crate) fn recover_visible_preview(
+    hwnd: isize,
+    layout: crate::core::Rect,
+    completion: ModifierDragCompletion,
+) -> eyre::Result<()> {
+    let parked = PARKED.lock();
+    let recovery = if let Some(origin) = parked.get(&hwnd) {
+        ModifierRecovery::Park {
+            x: PARK_X,
+            y: PARK_Y,
+            origin: Arc::clone(origin),
+        }
+    } else {
+        ModifierRecovery::Layout(layout)
+    };
+    WindowsApi::defer_modifier_repair(hwnd, recovery, completion)
 }
 
 /// Brings back windows a previous run left parked (it crashed or was killed)
@@ -128,7 +208,7 @@ pub fn restore_left_over() {
 
 /// Where a parked window was before it was parked (its top-left corner)
 pub fn original(hwnd: isize) -> Option<(i32, i32)> {
-    PARKED.lock().get(&hwnd).copied()
+    PARKED.lock().get(&hwnd).and_then(|origin| *origin.lock())
 }
 
 #[cfg(test)]
@@ -139,7 +219,12 @@ pub(crate) fn fixture_park(hwnd: isize, origin: (i32, i32)) -> windows::core::Re
             PARKED.lock().remove(&self.0);
         }
     }
-    assert!(PARKED.lock().insert(hwnd, origin).is_none());
+    assert!(
+        PARKED
+            .lock()
+            .insert(hwnd, Arc::new(Mutex::new(Some(origin))))
+            .is_none()
+    );
     let entry = Entry(hwnd);
     // Exercise the real native park geometry without touching the user's park journal.
     move_to(hwnd, PARK_X, PARK_Y)?;
@@ -148,9 +233,9 @@ pub(crate) fn fixture_park(hwnd: isize, origin: (i32, i32)) -> windows::core::Re
 
 /// Aether canvas: the place a parked window goes back to (it slid away before being parked)
 pub fn set_original(hwnd: isize, x: i32, y: i32) {
-    let mut parked = PARKED.lock();
-    if let Some(place) = parked.get_mut(&hwnd) {
-        *place = (x, y);
+    let parked = PARKED.lock();
+    if let Some(place) = parked.get(&hwnd) {
+        *place.lock() = Some((x, y));
         save(&parked);
     }
 }

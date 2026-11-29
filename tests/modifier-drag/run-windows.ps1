@@ -23,7 +23,7 @@ try {
     Push-Location -LiteralPath $wmRepo
     try {
         foreach ($suite in 'process_event::tests', 'hypr::binds::tests::modifier_',
-                'hypr::binds::drag_motion::tests', 'modifier_drag_route::tests') {
+                'hypr::binds::drag_motion::tests', 'modifier_drag_route::tests', 'placement_lane::tests') {
             & cargo test --locked -p komorebi --lib $suite -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { throw "Drag test suite '$suite' failed." }
         }

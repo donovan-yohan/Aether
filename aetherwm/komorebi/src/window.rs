@@ -55,7 +55,6 @@ use std::fmt::Formatter;
 use std::fmt::Write as _;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::Duration;
 use strum::Display;
 use strum::EnumString;
@@ -162,10 +161,12 @@ impl Serialize for Window {
 
 struct MovementRenderDispatcher {
     hwnd: isize,
+    placement: crate::windows_api::WindowPlacementAnimation,
     start_rect: Rect,
     target_rect: Rect,
     top: bool,
     style: AnimationStyle,
+    maximize_after: bool,
 }
 
 impl MovementRenderDispatcher {
@@ -177,13 +178,16 @@ impl MovementRenderDispatcher {
         target_rect: Rect,
         top: bool,
         style: AnimationStyle,
+        maximize_after: bool,
     ) -> Self {
         Self {
             hwnd,
+            placement: WindowsApi::animate_placement(hwnd),
             start_rect,
             target_rect,
             top,
             style,
+            maximize_after,
         }
     }
 }
@@ -208,7 +212,7 @@ impl RenderDispatcher for MovementRenderDispatcher {
         // Same call as the final placement in post_render: MoveWindow let apps with a minimum
         // size (e.g. Happ) grow back over their neighbours on every frame and then snap at the
         // end, and it skipped the shadow adjustment so every window jumped by its shadow width
-        WindowsApi::position_window(self.hwnd, &new_rect, false, false)?;
+        WindowsApi::place_animation(self.hwnd, &new_rect, false, &self.placement, true)?;
         WindowsApi::invalidate_rect(self.hwnd, None, false);
 
         Ok(())
@@ -217,7 +221,13 @@ impl RenderDispatcher for MovementRenderDispatcher {
     fn post_render(&self) -> eyre::Result<()> {
         // we don't add the async_window_pos flag here because animations
         // are always run on a separate thread
-        WindowsApi::position_window(self.hwnd, &self.target_rect, self.top, false)?;
+        WindowsApi::finish_movement_placement(
+            self.hwnd,
+            &self.target_rect,
+            self.top,
+            &self.placement,
+            self.maximize_after,
+        )?;
         if ANIMATION_MANAGER
             .lock()
             .count_in_progress(MovementRenderDispatcher::PREFIX)
@@ -380,44 +390,11 @@ impl Window {
 
         let is_maximized = &new_rect == target_area;
         if is_maximized {
-            windows_api::WindowsApi::unmaximize_window(self.hwnd);
-            let animation_enabled = ANIMATION_ENABLED_PER_ANIMATION.lock();
-            let move_enabled = animation_enabled
-                .get(&MovementRenderDispatcher::PREFIX)
-                .is_some_and(|v| *v);
-            drop(animation_enabled);
-
-            if move_enabled || ANIMATION_ENABLED_GLOBAL.load(Ordering::SeqCst) {
-                let anim_count = ANIMATION_MANAGER
-                    .lock()
-                    .count_in_progress(MovementRenderDispatcher::PREFIX);
-                self.set_position(&new_rect, true)?;
-                let hwnd = self.hwnd;
-                // Wait for the animation to finish before maximizing the window again, otherwise
-                // we would be maximizing the window on the current monitor anyway
-                thread::spawn(move || {
-                    let mut new_anim_count = ANIMATION_MANAGER
-                        .lock()
-                        .count_in_progress(MovementRenderDispatcher::PREFIX);
-                    let mut max_wait = 2000; // Max waiting time. No one will be using an animation longer than 2s, right? RIGHT??? WHY?
-                    while new_anim_count > anim_count && max_wait > 0 {
-                        thread::sleep(Duration::from_millis(10));
-                        new_anim_count = ANIMATION_MANAGER
-                            .lock()
-                            .count_in_progress(MovementRenderDispatcher::PREFIX);
-                        max_wait -= 1;
-                    }
-                    windows_api::WindowsApi::maximize_window(hwnd);
-                });
-            } else {
-                self.set_position(&new_rect, true)?;
-                windows_api::WindowsApi::maximize_window(self.hwnd);
-            }
-        } else {
-            self.set_position(&new_rect, true)?;
+            WindowsApi::unmaximize_window(self.hwnd);
         }
-
-        Ok(())
+        // Restore maximized state at this transfer's final placement, not from
+        // an independent timer watching unrelated animations.
+        self.set_position_with_finish(&new_rect, true, is_maximized)
     }
 
     pub fn center(&mut self, work_area: &Rect, resize: bool) -> eyre::Result<()> {
@@ -448,10 +425,25 @@ impl Window {
     }
 
     pub fn set_position(&self, layout: &Rect, top: bool) -> eyre::Result<()> {
+        self.set_position_with_finish(layout, top, false)
+    }
+
+    fn set_position_with_finish(
+        &self,
+        layout: &Rect,
+        top: bool,
+        maximize_after: bool,
+    ) -> eyre::Result<()> {
         let window_rect = WindowsApi::window_rect(self.hwnd)?;
 
         if window_rect.eq(layout) {
-            return Ok(());
+            // The matching sample is not authoritative while an old write
+            // may still settle. Recheck equality at this command's native turn.
+            return if maximize_after {
+                WindowsApi::finish_direct_placement(self.hwnd, layout, top, true, true)
+            } else {
+                WindowsApi::position_window_when_changed(self.hwnd, layout, top)
+            };
         }
 
         let animation_enabled = ANIMATION_ENABLED_PER_ANIMATION.lock();
@@ -472,12 +464,18 @@ impl Window {
                 .get(&MovementRenderDispatcher::PREFIX)
                 .unwrap_or(&ANIMATION_STYLE_GLOBAL.lock());
 
-            let render_dispatcher =
-                MovementRenderDispatcher::new(self.hwnd, window_rect, *layout, top, style);
+            let render_dispatcher = MovementRenderDispatcher::new(
+                self.hwnd,
+                window_rect,
+                *layout,
+                top,
+                style,
+                maximize_after,
+            );
 
             AnimationEngine::animate(render_dispatcher, duration)
         } else {
-            WindowsApi::position_window(self.hwnd, layout, top, true)
+            WindowsApi::finish_direct_placement(self.hwnd, layout, top, true, maximize_after)
         }
     }
 
@@ -494,6 +492,11 @@ impl Window {
     }
 
     pub fn hide_with_border(self, hide_border: bool) {
+        self.hide_with_mode(hide_border, true);
+    }
+
+    pub(crate) fn hide_with_mode(self, hide_border: bool, inline: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_MINIMIZE};
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
         if !programmatically_hidden_hwnds.contains(&self.hwnd) {
             programmatically_hidden_hwnds.push(self.hwnd);
@@ -503,10 +506,18 @@ impl Window {
 
         #[allow(deprecated)]
         match *hiding_behaviour {
-            HidingBehaviour::Hide => WindowsApi::hide_window(self.hwnd),
-            HidingBehaviour::Minimize => WindowsApi::minimize_window(self.hwnd),
-            HidingBehaviour::Cloak if crate::com::cloak_available() => SetCloak(self.hwnd(), 1, 2),
-            HidingBehaviour::Cloak => park::park(self.hwnd),
+            HidingBehaviour::Hide => WindowsApi::show_window_with_mode(self.hwnd, SW_HIDE, inline),
+            HidingBehaviour::Minimize => {
+                WindowsApi::show_window_with_mode(self.hwnd, SW_MINIMIZE, inline)
+            }
+            HidingBehaviour::Cloak if crate::com::cloak_available() => {
+                if inline {
+                    SetCloak(self.hwnd(), 1, 2);
+                } else {
+                    WindowsApi::cloak_window_deferred(self.hwnd, 2);
+                }
+            }
+            HidingBehaviour::Cloak => park::park_with_mode(self.hwnd, inline),
         }
         if hide_border {
             border_manager::hide_border(self.hwnd);
@@ -518,6 +529,11 @@ impl Window {
     }
 
     pub fn restore_with_border(self, restore_border: bool) {
+        self.restore_with_mode(restore_border, true);
+    }
+
+    pub(crate) fn restore_with_mode(self, restore_border: bool, inline: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
         if let Some(idx) = programmatically_hidden_hwnds
             .iter()
@@ -531,14 +547,18 @@ impl Window {
         #[allow(deprecated)]
         match *hiding_behaviour {
             HidingBehaviour::Hide | HidingBehaviour::Minimize => {
-                WindowsApi::restore_window(self.hwnd);
+                WindowsApi::show_window_with_mode(self.hwnd, SW_SHOWNOACTIVATE, inline);
             }
             HidingBehaviour::Cloak => {
                 // Aether: a parked window (no Explorer to cloak with) goes back where it was
                 if park::is_parked(self.hwnd) {
-                    park::unpark(self.hwnd);
+                    park::unpark_with_mode(self.hwnd, inline);
                 } else if crate::com::cloak_available() {
-                    SetCloak(self.hwnd(), 1, 0);
+                    if inline {
+                        SetCloak(self.hwnd(), 1, 0);
+                    } else {
+                        WindowsApi::cloak_window_deferred(self.hwnd, 0);
+                    }
                 }
             }
         }

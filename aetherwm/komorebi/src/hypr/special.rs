@@ -93,6 +93,7 @@ pub(super) fn move_window(wm: &mut WindowManager, hwnd: isize, name: &str, silen
     for special in SPECIALS.lock().values_mut() {
         special.hwnds.retain(|h| *h != hwnd);
     }
+    canvas_release(hwnd);
     SPECIAL_HWNDS.lock().insert(hwnd);
     untile(wm, hwnd);
 
@@ -240,7 +241,7 @@ fn ensure_desk(canvas: &mut Canvas) {
 
 static SLIDE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// where each canvas window really sits while a slide moves it - a slide started mid-slide knows its home
-static SLIDE_HOME: LazyLock<Mutex<std::collections::HashMap<isize, Rect>>> =
+static SLIDE_HOME: LazyLock<Mutex<std::collections::HashMap<isize, (Rect, u64)>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// slides windows by the focused monitor's width (or height for vertical workspace animations) like the workspace
@@ -259,16 +260,20 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
     let span = if vertical { area.bottom } else { area.right } + 40;
     // forward (to a higher workspace index): the old view leaves to the left / top, the new one comes from the right / bottom
     let sign = if forward { -1 } else { 1 };
+    let canvas = CANVAS.lock();
+    if canvas.shown != into {
+        return; // an older request reached preparation after the scene changed
+    }
     let generation = SLIDE_GEN.fetch_add(1, O::SeqCst) + 1;
-
     let mut homes = SLIDE_HOME.lock();
     // (window, its home, its displacement now - None while it is hidden / parked)
     let rects: Vec<(isize, Rect, Option<i32>)> = hwnds
         .iter()
+        .filter(|h| canvas.hwnds.contains(h))
         .filter_map(|h| {
             let now = WindowsApi::window_rect(*h).ok()?;
             let home = match homes.get(h) {
-                Some(r) => *r,
+                Some((rect, _)) => *rect,
                 None => {
                     let mut r = now;
                     // parked off-screen (no Explorer to cloak with): its real place is the one it goes back to
@@ -279,13 +284,14 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
                     r
                 }
             };
-            homes.insert(*h, home);
+            homes.insert(*h, (home, generation));
             let shown = !crate::park::is_parked(*h) && now.left > -20000 && !crate::HIDDEN_HWNDS.lock().contains(h);
             let current = shown.then(|| if vertical { now.top - home.top } else { now.left - home.left });
             Some((*h, home, current))
         })
         .collect();
     drop(homes);
+    drop(canvas);
     let taking_over = rects.iter().any(|(_, _, c)| c.is_some_and(|d| d != 0));
     let duration = if taking_over { (duration * 6 / 10).max(80) } else { duration };
     let to = if into { 0 } else { sign * span };
@@ -297,12 +303,25 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
             let moved = if vertical { Rect { top: home.top + d, ..*home } } else { Rect { left: home.left + d, ..*home } };
             let _ = WindowsApi::position_window_without_waiting(h, &moved, false);
         };
+        // Pin each geometry admission to its canvas membership, not just the
+        // loop's last observed global clock. Release revokes under this lock
+        // before the HWND can enter ordinary tiling again.
+        let owns = |canvas: &Canvas, h| {
+            canvas.shown == into
+                && canvas.hwnds.contains(&h)
+                && SLIDE_GEN.load(O::SeqCst) == generation
+                && SLIDE_HOME
+                    .lock()
+                    .get(&h)
+                    .is_some_and(|(_, owner)| *owner == generation)
+        };
         if into {
             for (h, home, current) in &rects {
-                if current.is_none() {
+                let canvas = CANVAS.lock();
+                if current.is_none() && owns(&canvas, *h) {
                     crate::park::forget(*h);
                     place(*h, home, from_of(None));
-                    Window::from(*h).restore();
+                    Window::from(*h).restore_with_mode(true, false);
                 }
             }
         }
@@ -313,8 +332,11 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
             let t = (start.elapsed().as_millis() as f64 / duration as f64).min(1.0);
             let e = 1.0 - (1.0 - t).powi(3); // ease out cubic
             for (h, home, current) in &rects {
-                let from = from_of(*current);
-                place(*h, home, from + ((to - from) as f64 * e) as i32);
+                let canvas = CANVAS.lock();
+                if owns(&canvas, *h) {
+                    let from = from_of(*current);
+                    place(*h, home, from + ((to - from) as f64 * e) as i32);
+                }
             }
             if t >= 1.0 {
                 break;
@@ -326,19 +348,26 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
         }
         if !into {
             for (h, home, _) in &rects {
-                Window::from(*h).hide();
-                if crate::park::is_parked(*h) {
-                    crate::park::set_original(*h, home.left, home.top);
-                } else {
-                    let _ = WindowsApi::position_window_without_waiting(*h, home, false);
+                let canvas = CANVAS.lock();
+                if owns(&canvas, *h) {
+                    Window::from(*h).hide_with_mode(true, false);
+                    if crate::park::is_parked(*h) {
+                        crate::park::set_original(*h, home.left, home.top);
+                    } else {
+                        let _ = WindowsApi::position_window_without_waiting(*h, home, false);
+                    }
                 }
             }
         } else if let Some((last, _, _)) = rects.last() {
-            let _ = WindowsApi::raise_and_focus_window(*last);
+            if owns(&CANVAS.lock(), *last) {
+                let _ = WindowsApi::raise_and_focus_window(*last);
+            }
         }
         let mut homes = SLIDE_HOME.lock();
         for (h, _, _) in &rects {
-            homes.remove(h);
+            if homes.get(h).is_some_and(|(_, owner)| *owner == generation) {
+                homes.remove(h);
+            }
         }
     });
 }
@@ -354,6 +383,7 @@ pub fn canvas_push(wm: &Arc<Mutex<WindowManager>>) {
     mark(hwnd, true);
     let mut canvas = CANVAS.lock();
     canvas.hwnds.retain(|h| *h != hwnd && WindowsApi::is_window(*h));
+    SLIDE_HOME.lock().remove(&hwnd);
     canvas.hwnds.push(hwnd);
     ensure_desk(&mut canvas);
     if !canvas.shown {
@@ -432,6 +462,7 @@ fn canvas_release(hwnd: isize) {
     let mut canvas = CANVAS.lock();
     if let Some(pos) = canvas.hwnds.iter().position(|h| *h == hwnd) {
         canvas.hwnds.remove(pos);
+        SLIDE_HOME.lock().remove(&hwnd);
         mark(hwnd, false);
     }
 }

@@ -60,10 +60,13 @@ use windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS;
 use windows::Win32::System::Threading::PROCESS_NAME_WIN32;
 use windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
 use windows::Win32::System::Threading::QueryFullProcessImageNameW;
+use windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT;
 use windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
 use windows::Win32::UI::HiDpi::GetDpiForMonitor;
+use windows::Win32::UI::HiDpi::GetThreadDpiAwarenessContext;
 use windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI;
 use windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext;
+use windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Input::KeyboardAndMouse::INPUT;
 use windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0;
@@ -134,7 +137,6 @@ use windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes;
 use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
 use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
 use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
-use windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync;
 use windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
 use windows::Win32::UI::WindowsAndMessaging::WINDOW_LONG_PTR_INDEX;
 use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
@@ -165,6 +167,7 @@ use crate::WindowManager;
 use crate::container::Container;
 use crate::monitor;
 use crate::monitor::Monitor;
+use crate::placement_lane;
 use crate::ring::Ring;
 use crate::set_window_position::SetWindowPosition;
 use crate::windows_callbacks;
@@ -245,6 +248,74 @@ impl<T> ProcessWindowsCrateResult<T> for WindowsCrateResult<T> {
 }
 
 pub struct WindowsApi;
+
+pub(crate) enum ModifierRecovery {
+    Park {
+        x: i32,
+        y: i32,
+        origin: crate::park::ParkOrigin,
+    },
+    Layout(Rect),
+}
+
+#[derive(Clone)]
+pub(crate) struct WindowPlacementAnimation {
+    owner: (u32, u32),
+    ticket: placement_lane::Animation,
+}
+
+// The native writer may run on a different thread (including a different DPI
+// context). Capture these inputs when admitting the work, not on the writer.
+fn native_placement(
+    hwnd: isize,
+    owner: (u32, u32),
+    write: impl FnOnce() -> eyre::Result<()> + Send + 'static,
+) -> impl FnOnce() -> eyre::Result<()> + Send + 'static {
+    let dpi = unsafe { GetThreadDpiAwarenessContext() }.0 as isize;
+    move || {
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT(dpi as _)) };
+        let result = if owner.0 == 0 || WindowsApi::window_thread_process_id(hwnd) != owner {
+            Err(eyre::eyre!("placement target changed: {hwnd}"))
+        } else {
+            write()
+        };
+        if !previous.0.is_null() {
+            unsafe { SetThreadDpiAwarenessContext(previous) };
+        }
+        result
+    }
+}
+
+fn submit_placement(
+    hwnd: isize,
+    inline: bool,
+    animation: Option<&WindowPlacementAnimation>,
+    write: impl FnOnce() -> eyre::Result<()> + Send + 'static,
+) -> eyre::Result<()> {
+    let owner = animation.map_or_else(|| WindowsApi::window_thread_process_id(hwnd), |a| a.owner);
+    enqueue_placement(hwnd, owner, inline, animation, write)
+}
+
+fn enqueue_placement(
+    hwnd: isize,
+    owner: (u32, u32),
+    inline: bool,
+    animation: Option<&WindowPlacementAnimation>,
+    write: impl FnOnce() -> eyre::Result<()> + Send + 'static,
+) -> eyre::Result<()> {
+    placement_lane::dispatch(
+        hwnd,
+        inline,
+        animation.map(|a| &a.ticket),
+        native_placement(hwnd, owner, write),
+        move |result| {
+            if let Err(error) = result {
+                tracing::debug!(hwnd, %error, "deferred native placement failed");
+            }
+        },
+    )
+    .unwrap_or(Ok(()))
+}
 
 impl WindowsApi {
     pub fn enum_display_monitors(
@@ -483,45 +554,221 @@ impl WindowsApi {
         top: bool,
         with_async_window_pos: bool,
     ) -> eyre::Result<()> {
-        // By default SetWindowPos waits for target window's WindowProc thread
-        // to process the message, so we have to use ASYNC_WINDOW_POS to avoid
-        // blocking our thread in case the target window is not responding.
+        Self::finish_direct_placement(hwnd, layout, top, with_async_window_pos, false)
+    }
+
+    pub(crate) fn position_window_when_changed(
+        hwnd: isize,
+        layout: &Rect,
+        top: bool,
+    ) -> eyre::Result<()> {
+        let layout = *layout;
+        let inline = matches!(
+            WINDOW_HANDLING_BEHAVIOUR.load(),
+            WindowHandlingBehaviour::Sync
+        );
+        submit_placement(hwnd, inline, None, move || {
+            if Self::window_rect(hwnd)? != layout {
+                Self::position_window_now(hwnd, &layout, top)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finish_direct_placement(
+        hwnd: isize,
+        layout: &Rect,
+        top: bool,
+        with_async_window_pos: bool,
+        maximize_after: bool,
+    ) -> eyre::Result<()> {
+        // Preserve nonblocking admission for Async callers without posting a
+        // native geometry request that the next same-HWND action cannot drain.
         let async_window_pos = with_async_window_pos
             && matches!(
                 WINDOW_HANDLING_BEHAVIOUR.load(),
                 WindowHandlingBehaviour::Async
             );
 
-        Self::position_window_with(hwnd, layout, top, async_window_pos)
+        let layout = *layout;
+        submit_placement(hwnd, !async_window_pos, None, move || {
+            Self::layout_then_maximize(hwnd, &layout, top, maximize_after)
+        })
     }
 
-    /// Like position_window, but never waits for the window to process the move. Used while
-    /// an animation overlay hides the real windows, which then don't have to be waited on.
+    /// Nonblocking admission. The writer uses synchronous Win32 placement so a
+    /// subsequent same-HWND write never races an already-posted geometry request.
     pub fn position_window_without_waiting(
         hwnd: isize,
         layout: &Rect,
         top: bool,
     ) -> eyre::Result<()> {
-        Self::position_window_with(hwnd, layout, top, true)
+        let layout = *layout;
+        submit_placement(hwnd, false, None, move || {
+            Self::position_window_now(hwnd, &layout, top)
+        })
     }
 
-    /// Move the raw outer origin without resizing or rebuilding the non-client frame.
-    /// Waits for the native move; only the dedicated modifier-move worker may call this.
+    pub(crate) fn animate_placement(hwnd: isize) -> WindowPlacementAnimation {
+        WindowPlacementAnimation {
+            owner: Self::window_thread_process_id(hwnd),
+            ticket: placement_lane::animate(hwnd),
+        }
+    }
+
+    pub(crate) fn place_animation(
+        hwnd: isize,
+        layout: &Rect,
+        top: bool,
+        animation: &WindowPlacementAnimation,
+        inline: bool,
+    ) -> eyre::Result<()> {
+        if inline {
+            Self::finish_movement_placement(hwnd, layout, top, animation, false)
+        } else {
+            let layout = *layout;
+            submit_placement(hwnd, false, Some(animation), move || {
+                Self::position_window_now(hwnd, &layout, top)
+            })
+        }
+    }
+
+    // Only MovementRenderDispatcher uses this wait, on its dedicated animation
+    // thread. Do not accumulate frames while a recovery writer is stalled.
+    pub(crate) fn finish_movement_placement(
+        hwnd: isize,
+        layout: &Rect,
+        top: bool,
+        animation: &WindowPlacementAnimation,
+        maximize_after: bool,
+    ) -> eyre::Result<()> {
+        let layout = *layout;
+        let write = native_placement(hwnd, animation.owner, move || {
+            Self::layout_then_maximize(hwnd, &layout, top, maximize_after)
+        });
+        placement_lane::wait_for(hwnd, Some(&animation.ticket), write).unwrap_or(Ok(()))
+    }
+
+    fn layout_then_maximize(
+        hwnd: isize,
+        layout: &Rect,
+        top: bool,
+        maximize_after: bool,
+    ) -> eyre::Result<()> {
+        Self::position_window_now(hwnd, layout, top)?;
+        if maximize_after {
+            unsafe {
+                let _ = ShowWindow(HWND(as_ptr!(hwnd)), SW_MAXIMIZE);
+            }
+        }
+        Ok(())
+    }
+
+    /// Translate the raw outer origin without resizing the window or recalculating
+    /// its non-client frame. Only the dedicated preview worker may await this turn.
+    pub(crate) fn move_modifier_preview(
+        hwnd: isize,
+        owner: (u32, u32),
+        x: i32,
+        y: i32,
+    ) -> eyre::Result<()> {
+        placement_lane::wait(
+            hwnd,
+            native_placement(hwnd, owner, move || {
+                Self::move_outer_origin_now(hwnd, x, y, true)
+            }),
+        )
+    }
+
+    pub(crate) fn resize_modifier_preview(
+        hwnd: isize,
+        owner: (u32, u32),
+        rect: &Rect,
+    ) -> eyre::Result<()> {
+        let rect = *rect;
+        placement_lane::wait(
+            hwnd,
+            native_placement(hwnd, owner, move || {
+                Self::position_window_now(hwnd, &rect, false)
+            }),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn move_window_synchronously(hwnd: isize, x: i32, y: i32) -> eyre::Result<()> {
-        let flags = SetWindowPosition::NO_ACTIVATE
-            | SetWindowPosition::NO_SEND_CHANGING
+        Self::move_modifier_preview(hwnd, Self::window_thread_process_id(hwnd), x, y)
+    }
+
+    pub(crate) fn reserve_park_placement(
+        hwnd: isize,
+        inline: bool,
+        origin: impl FnOnce() -> Option<(i32, i32)> + Send + 'static,
+        on_error: impl FnOnce() + Send + 'static,
+    ) -> impl FnOnce() {
+        let owner = Self::window_thread_process_id(hwnd);
+        let write = native_placement(hwnd, owner, move || {
+            if let Some((x, y)) = origin() {
+                Self::move_outer_origin_now(hwnd, x, y, false)?;
+            }
+            Ok(())
+        });
+        placement_lane::reserve(hwnd, inline, move || {
+            if let Err(error) = write() {
+                on_error();
+                tracing::debug!(hwnd, %error, "park placement failed");
+            }
+        })
+    }
+
+    pub(crate) fn defer_modifier_repair(
+        hwnd: isize,
+        recovery: ModifierRecovery,
+        completion: crate::hypr::binds::ModifierDragCompletion,
+    ) -> eyre::Result<()> {
+        use crate::window_manager_event::ModifierDragKind;
+        let (ModifierDragKind::Move { owner } | ModifierDragKind::Resize { owner }) = completion.1;
+        enqueue_placement(hwnd, owner, false, None, move || {
+            let _completion = completion;
+            #[cfg(test)]
+            crate::process_event::before_modifier_recovery(hwnd);
+            match recovery {
+                ModifierRecovery::Park { x, y, origin } => {
+                    // A newer unpark can revoke a not-yet-applied park. If it
+                    // never captured an origin, neither writer may strand it.
+                    if origin.lock().is_none() {
+                        return Ok(());
+                    }
+                    let mut rect = RECT::default();
+                    unsafe {
+                        GetWindowRect(HWND(as_ptr!(hwnd)), &mut rect)?;
+                    }
+                    if (rect.left, rect.top) != (x, y) {
+                        Self::move_outer_origin_now(hwnd, x, y, false)?;
+                    }
+                    Ok(())
+                }
+                ModifierRecovery::Layout(layout) => Self::position_window_now(hwnd, &layout, false),
+            }
+        })
+    }
+
+    fn move_outer_origin_now(
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        no_send_changing: bool,
+    ) -> eyre::Result<()> {
+        let mut flags = SetWindowPosition::NO_ACTIVATE
             | SetWindowPosition::NO_SIZE
             | SetWindowPosition::NO_Z_ORDER;
+        if no_send_changing {
+            flags |= SetWindowPosition::NO_SEND_CHANGING;
+        }
         let position = Rect { left: x, top: y, ..Rect::default() };
         Self::set_window_pos(HWND(as_ptr!(hwnd)), &position, HWND_TOP, flags.bits())
     }
 
-    fn position_window_with(
-        hwnd: isize,
-        layout: &Rect,
-        top: bool,
-        async_window_pos: bool,
-    ) -> eyre::Result<()> {
+    fn position_window_now(hwnd: isize, layout: &Rect, top: bool) -> eyre::Result<()> {
         let hwnd = HWND(as_ptr!(hwnd));
 
         let mut flags = SetWindowPosition::NO_ACTIVATE
@@ -532,10 +779,6 @@ impl WindowsApi {
         // If the request is to place the window on top, then HWND_TOP will take
         // effect, otherwise pass NO_Z_ORDER that will cause set_window_pos to
         // ignore the z-order paramter.
-
-        if async_window_pos {
-            flags |= SetWindowPosition::ASYNC_WINDOW_POS;
-        }
 
         if !top {
             flags |= SetWindowPosition::NO_Z_ORDER;
@@ -655,34 +898,47 @@ impl WindowsApi {
 
     /// move_windows calls MoveWindow, but cannot be called with async window pos, so it might hang
     pub fn move_window(hwnd: isize, layout: &Rect, repaint: bool) -> eyre::Result<()> {
-        let hwnd = HWND(as_ptr!(hwnd));
-
-        let shadow_rect = Self::shadow_rect(hwnd).unwrap_or_default();
-        let rect = Rect {
-            left: layout.left + shadow_rect.left,
-            top: layout.top + shadow_rect.top,
-            right: layout.right + shadow_rect.right,
-            bottom: layout.bottom + shadow_rect.bottom,
-        };
-        unsafe { MoveWindow(hwnd, rect.left, rect.top, rect.right, rect.bottom, repaint) }.process()
+        let layout = *layout;
+        submit_placement(hwnd, true, None, move || {
+            let hwnd = HWND(as_ptr!(hwnd));
+            let shadow_rect = Self::shadow_rect(hwnd).unwrap_or_default();
+            let rect = Rect {
+                left: layout.left + shadow_rect.left,
+                top: layout.top + shadow_rect.top,
+                right: layout.right + shadow_rect.right,
+                bottom: layout.bottom + shadow_rect.bottom,
+            };
+            unsafe { MoveWindow(hwnd, rect.left, rect.top, rect.right, rect.bottom, repaint) }
+                .process()
+        })
     }
 
     pub fn show_window(hwnd: isize, command: SHOW_WINDOW_CMD) {
-        // BOOL is returned but does not signify whether or not the operation was succesful
-        // https://docs.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow
-        // TODO: error handling
-        if matches!(
-            WINDOW_HANDLING_BEHAVIOUR.load(),
-            WindowHandlingBehaviour::Async
-        ) {
-            unsafe {
-                let _ = ShowWindowAsync(HWND(as_ptr!(hwnd)), command);
-            };
-        } else {
+        // Restore/minimize/maximize can change the raw rectangle. They must not
+        // be left in a native async queue ahead of (or behind) recovery.
+        Self::show_window_with_mode(hwnd, command, true);
+    }
+
+    pub(crate) fn show_window_with_mode(hwnd: isize, command: SHOW_WINDOW_CMD, may_inline: bool) {
+        let inline = may_inline
+            && matches!(
+                WINDOW_HANDLING_BEHAVIOUR.load(),
+                WindowHandlingBehaviour::Sync
+            );
+        let _ = submit_placement(hwnd, inline, None, move || {
+            // BOOL reports the prior visibility, not operation success.
             unsafe {
                 let _ = ShowWindow(HWND(as_ptr!(hwnd)), command);
-            };
-        }
+            }
+            Ok(())
+        });
+    }
+
+    pub(crate) fn cloak_window_deferred(hwnd: isize, flags: i32) {
+        let _ = submit_placement(hwnd, false, None, move || {
+            crate::com::SetCloak(HWND(as_ptr!(hwnd)), 1, flags);
+            Ok(())
+        });
     }
 
     pub fn minimize_window(hwnd: isize) {

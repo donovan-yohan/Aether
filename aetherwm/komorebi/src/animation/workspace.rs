@@ -907,7 +907,9 @@ pub fn windows_moving(workspace: &Workspace, moves: &[(isize, Rect, bool)]) -> b
     // animation is running, its windows haven't been placed yet, so any change (even back to
     // where the windows really are) has to go through it.
     let changed = moves.iter().any(|(hwnd, target, _)| {
-        shown(*hwnd) && WindowsApi::window_rect(*hwnd).is_ok_and(|rect| rect != *target)
+        shown(*hwnd)
+            && (crate::placement_lane::is_pending(*hwnd)
+                || WindowsApi::window_rect(*hwnd).is_ok_and(|rect| rect != *target))
     });
     if !changed && !COVERED_MONITORS.lock().contains(&hmonitor) {
         tracing::info!("overlay skipped: nothing on screen changed");
@@ -923,7 +925,8 @@ pub fn windows_moving(workspace: &Workspace, moves: &[(isize, Rect, bool)]) -> b
     for (hwnd, layout, top) in moves {
         if !managed.contains(hwnd)
             && !WindowsApi::is_iconic(*hwnd)
-            && WindowsApi::window_rect(*hwnd).is_ok_and(|rect| rect != *layout)
+            && (crate::placement_lane::is_pending(*hwnd)
+                || WindowsApi::window_rect(*hwnd).is_ok_and(|rect| rect != *layout))
         {
             let _ = WindowsApi::position_window_without_waiting(*hwnd, layout, *top);
         }
@@ -945,6 +948,7 @@ pub fn windows_moving(workspace: &Workspace, moves: &[(isize, Rect, bool)]) -> b
                 hwnd,
                 frame: frame_rect(hwnd).or_else(|| raw_window_rect(hwnd))?,
                 layout,
+                placement: layout.map(|_| WindowsApi::animate_placement(hwnd)),
                 managed,
             })
         })
@@ -1108,6 +1112,7 @@ struct WindowMove {
     frame: RECT,
     /// Where komorebi lays the window out, and whether it is raised, if it is being placed
     layout: Option<(Rect, bool)>,
+    placement: Option<crate::windows_api::WindowPlacementAnimation>,
     /// Managed by the workspace, as opposed to some other window over the work area
     managed: bool,
 }
@@ -1148,6 +1153,7 @@ struct Thumbnail {
     target: Option<RECT>,
     /// Window animations: where the real window still has to be placed (layout, raise)
     layout: Option<(Rect, bool)>,
+    placement: Option<crate::windows_api::WindowPlacementAnimation>,
     /// The eight slices of the window's drop shadow, drawn right underneath its backdrop
     shadow: Vec<isize>,
     /// Aether: a new window's opening animation (style, start time): it grows in on its own clock
@@ -2330,6 +2336,7 @@ impl Animation {
                         placed_from: start_rect,
                         target: None,
                         layout: None,
+                        placement: None,
                         shadow: shadow_ids,
                         open: None,
                     });
@@ -2556,13 +2563,14 @@ impl Animation {
                         bottom: layout.top + layout.bottom,
                     }),
                     layout: window.layout,
+                    placement: window.placement.clone(),
                     shadow: shadow_ids,
                     open,
                 });
             } else {
                 unregister_all(&shadow_ids, blur_patch);
-                if let Some((layout, top)) = window.layout {
-                    let _ = WindowsApi::position_window_without_waiting(hwnd, &layout, top);
+                if let (Some((layout, top)), Some(placement)) = (window.layout, &window.placement) {
+                    let _ = WindowsApi::place_animation(hwnd, &layout, top, placement, false);
                 }
             }
         }
@@ -2619,10 +2627,11 @@ impl Animation {
         }
 
         for thumbnail in &mut self.thumbnails {
-            if let Some((layout, top)) = thumbnail.layout.take()
-                && WindowsApi::window_rect(thumbnail.hwnd).is_ok_and(|rect| rect != layout)
+            if let (Some((layout, top)), Some(placement)) =
+                (thumbnail.layout.take(), thumbnail.placement.take())
             {
-                let _ = WindowsApi::position_window_without_waiting(thumbnail.hwnd, &layout, top);
+                let _ =
+                    WindowsApi::place_animation(thumbnail.hwnd, &layout, top, &placement, false);
             }
         }
 
@@ -3036,6 +3045,7 @@ fn attach_ghosts(
                         hwnd,
                         frame: frame_rect(hwnd).or_else(|| raw_window_rect(hwnd))?,
                         layout: None,
+                        placement: None,
                         managed: false,
                     })
                 })
@@ -3198,9 +3208,21 @@ fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = H
 
             // layout updates which only repeat the targets of the running animation (eg. from
             // the focus events that follow a layout change) leave it running undisturbed
-            if let (Job::Windows(command), Some(running)) = (&job, &previous)
+            if let (Job::Windows(command), Some(running)) = (&job, previous.as_mut())
                 && running.has_same_targets(command)
             {
+                // Preserve the old animation clock, but transfer the latest
+                // producer's authority for its identical target.
+                for thumbnail in &mut running.thumbnails {
+                    if let Some(window) = command
+                        .windows
+                        .iter()
+                        .find(|w| w.hwnd == thumbnail.hwnd && w.layout.is_some())
+                    {
+                        thumbnail.layout = window.layout;
+                        thumbnail.placement = window.placement.clone();
+                    }
+                }
                 if let Some(running) = previous.take() {
                     animations.insert(hmonitor, running);
                 }
@@ -3239,7 +3261,6 @@ fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = H
                 Job::Ghost(_) => unreachable!("ghost jobs never start an animation"),
             });
 
-            let mut animation = animation;
             if let Some(mut previous) = previous {
                 // (a windows animation took the previous one's ghosts over in start_windows, under its windows)
                 match &job {
@@ -3257,6 +3278,21 @@ fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = H
                 let _ = unsafe { DwmFlush() };
                 animations.insert(hmonitor, animation);
                 COVERED_MONITORS.lock().insert(hmonitor);
+            } else if let Job::Windows(command) = &job {
+                // No overlay does not cancel the actual layout publication.
+                for window in &command.windows {
+                    if let (Some((layout, top)), Some(placement)) =
+                        (window.layout, &window.placement)
+                    {
+                        let _ = WindowsApi::place_animation(
+                            window.hwnd,
+                            &layout,
+                            top,
+                            placement,
+                            false,
+                        );
+                    }
+                }
             } else if matches!(job, Job::Workspace(_)) {
                 SWITCHING_MONITORS.lock().remove(&hmonitor);
             }
