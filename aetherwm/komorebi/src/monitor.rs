@@ -396,6 +396,16 @@ impl Monitor {
         follow: bool,
         direction: Option<OperationDirection>,
     ) -> eyre::Result<()> {
+        self.move_container_to_workspace_from(target_workspace_idx, follow, direction, None)
+    }
+
+    pub(crate) fn move_container_to_workspace_from(
+        &mut self,
+        target_workspace_idx: usize,
+        follow: bool,
+        direction: Option<OperationDirection>,
+        selected_rule_hwnd: Option<isize>,
+    ) -> eyre::Result<()> {
         let workspace = self
             .focused_workspace_mut()
             .ok_or_eyre("there is no workspace")?;
@@ -404,7 +414,7 @@ impl Monitor {
             bail!("cannot move native maximized window to another monitor or workspace");
         }
 
-        let foreground_hwnd = WindowsApi::foreground_window()?;
+        let foreground_hwnd = selected_rule_hwnd.map_or_else(WindowsApi::foreground_window, Ok)?;
         let floating_window_index = workspace
             .floating_windows()
             .iter()

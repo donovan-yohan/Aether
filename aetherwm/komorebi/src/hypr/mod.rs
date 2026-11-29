@@ -512,16 +512,19 @@ pub fn toggle_true_fullscreen(wm: &Arc<Mutex<WindowManager>>) {
         let in_monocle = wm.focused_workspace().map(|w| w.monocle_container.is_some()).unwrap_or(false);
         (monitor.size, in_monocle)
     };
+    if let Some(message) = fullscreen_message(hwnd, size, in_monocle) {
+        let _ = crate::process_command::run_command(wm, message);
+    }
+}
+
+fn fullscreen_message(hwnd: isize, size: crate::core::Rect, in_monocle: bool) -> Option<crate::core::SocketMessage> {
+    use crate::core::SocketMessage;
     let leaving = FULLSCREEN.lock().remove(&hwnd).is_some();
     if leaving {
-        if in_monocle {
-            let _ = crate::process_command::run_command(wm, crate::core::SocketMessage::ToggleMonocle);
-        }
-        return;
+        return in_monocle.then_some(SocketMessage::ToggleMonocle);
     }
     FULLSCREEN.lock().insert(hwnd, size);
-    let message = if in_monocle { crate::core::SocketMessage::Retile } else { crate::core::SocketMessage::ToggleMonocle };
-    let _ = crate::process_command::run_command(wm, message);
+    Some(if in_monocle { SocketMessage::Retile } else { SocketMessage::ToggleMonocle })
 }
 
 /// dwindle / master options for a (partial) config: hyprland.conf on load, or a `keyword general:layout ...`

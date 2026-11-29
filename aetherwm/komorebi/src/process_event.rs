@@ -670,13 +670,17 @@ impl WindowManager {
                 let pending_move_op = Arc::make_mut(&mut self.pending_move_op);
                 *pending_move_op = Option::from((monitor_idx, workspace_idx, window.hwnd));
             }
-            WindowManagerEvent::MoveResizeEnd(_, window) => {
+            WindowManagerEvent::MoveResizeEnd(_, window)
+            | WindowManagerEvent::ModifierDragEnd(window, _) => {
                 // We need this because if the event ends on a different monitor,
                 // that monitor will already have been focused and updated in the state
-                let pending = *self.pending_move_op;
-                // Always consume the pending move op whenever this event is handled
-                let pending_move_op = Arc::make_mut(&mut self.pending_move_op);
-                *pending_move_op = None;
+                let modifier_drag = matches!(event, WindowManagerEvent::ModifierDragEnd(..));
+                // Modifier drags have no native start event and must not consume a title-bar move.
+                let pending = if modifier_drag {
+                    None
+                } else {
+                    Arc::make_mut(&mut self.pending_move_op).take()
+                };
 
                 // If the window handles don't match then something went wrong and the pending move
                 // is not related to this current move, if so abort this operation.
@@ -690,9 +694,16 @@ impl WindowManager {
                     );
                 }
 
+                let drop_point = Self::mouse_drop_point(event, || {
+                    let point = WindowsApi::cursor_pos()?;
+                    Ok((point.x, point.y))
+                })?;
                 let target_monitor_idx = self
-                    .monitor_idx_from_current_pos()
-                    .ok_or_eyre("cannot get monitor idx from current position")?;
+                    .monitor_idx_from_point(drop_point)
+                    .ok_or_eyre("cannot get monitor idx from drop position")?;
+                if modifier_drag && self.focused_monitor_idx() != target_monitor_idx {
+                    self.focus_monitor(target_monitor_idx)?;
+                }
 
                 let focused_monitor_idx = self.focused_monitor_idx();
                 let focused_workspace_idx = self.focused_workspace_idx().unwrap_or_default();
@@ -700,7 +711,7 @@ impl WindowManager {
                     self.window_management_behaviour(focused_monitor_idx, focused_workspace_idx);
 
                 let workspace = self.focused_workspace_mut()?;
-                let focused_container_idx = workspace.focused_container_idx();
+                let focused_container_idx = Self::mouse_layout_index(workspace, window.hwnd);
                 let new_position = WindowsApi::window_rect(window.hwnd)?;
                 let old_position = *workspace
                     .latest_layout
@@ -712,43 +723,9 @@ impl WindowManager {
                     // place across a monitor boundary to an empty workspace
                     .unwrap_or(&Rect::default());
 
-                // This will be true if we have moved to another monitor
-                let mut moved_across_monitors = false;
-
-                if let Some((m_idx, _)) = self.known_hwnds.get(&window.hwnd)
-                    && *m_idx != target_monitor_idx
-                {
-                    moved_across_monitors = true;
-                }
-
-                if let Some((origin_monitor_idx, origin_workspace_idx, _)) = pending {
-                    // If we didn't move to another monitor with an empty workspace, it is
-                    // still possible that we moved to another monitor with a populated workspace
-                    if !moved_across_monitors {
-                        // So we'll check if the origin monitor index and the target monitor index
-                        // are different, if they are, we can set the override
-                        moved_across_monitors = origin_monitor_idx != target_monitor_idx;
-
-                        if moved_across_monitors {
-                            // Want to make sure that we exclude unmanaged windows from cross-monitor
-                            // moves with a mouse, otherwise the currently focused idx container will
-                            // be moved when we just want to drag an unmanaged window
-                            let origin_workspace = self
-                                .monitors()
-                                .get(origin_monitor_idx)
-                                .ok_or_eyre("cannot get monitor idx")?
-                                .workspaces()
-                                .get(origin_workspace_idx)
-                                .ok_or_eyre("cannot get workspace idx")?;
-
-                            let managed_window = origin_workspace.contains_window(window.hwnd);
-
-                            if !managed_window {
-                                moved_across_monitors = false;
-                            }
-                        }
-                    }
-                }
+                let drag_origin =
+                    self.cross_monitor_drag_origin(pending, window.hwnd, target_monitor_idx);
+                let moved_across_monitors = drag_origin.is_some();
 
                 let workspace = self.focused_workspace_mut()?;
                 if (workspace.tile && workspace.contains_managed_window(window.hwnd))
@@ -772,63 +749,43 @@ impl WindowManager {
                     if is_move {
                         tracing::info!("moving with mouse");
 
-                        if moved_across_monitors {
-                            if let Some((origin_monitor_idx, origin_workspace_idx, w_hwnd)) =
-                                pending
-                            {
-                                let target_workspace_idx = self
-                                    .monitors()
-                                    .get(target_monitor_idx)
-                                    .ok_or_eyre("there is no monitor at this idx")?
-                                    .focused_workspace_idx();
+                        if let Some(origin) = drag_origin {
+                            let (origin_monitor_idx, origin_workspace_idx, _) = origin;
+                            let target_monitor = self
+                                .monitors()
+                                .get(target_monitor_idx)
+                                .ok_or_eyre("there is no monitor at this idx")?;
+                            let target_workspace_idx = target_monitor.focused_workspace_idx();
+                            let target_container_idx = target_monitor
+                                .focused_workspace()
+                                .ok_or_eyre("there is no focused workspace for this monitor")?
+                                .container_idx_from_point(drop_point)
+                                .unwrap_or(0);
+                            self.transfer_window(
+                                origin,
+                                (target_monitor_idx, target_workspace_idx, target_container_idx),
+                            )?;
 
-                                let target_container_idx = self
-                                    .monitors()
-                                    .get(target_monitor_idx)
-                                    .ok_or_eyre("there is no monitor at this idx")?
-                                    .focused_workspace()
-                                    .ok_or_eyre("there is no focused workspace for this monitor")?
-                                    .container_idx_from_current_point()
-                                    // Default to 0 in the case of an empty workspace
-                                    .unwrap_or(0);
+                            // Retile both displays so the source doesn't keep a ghost tile.
+                            self.focus_monitor(origin_monitor_idx)?;
+                            self.focused_monitor_mut()
+                                .ok_or_eyre("there is no source monitor")?
+                                .focus_workspace(origin_workspace_idx)?;
+                            self.update_focused_workspace(false, false)?;
 
-                                let origin = (origin_monitor_idx, origin_workspace_idx, w_hwnd);
-                                let target = (
-                                    target_monitor_idx,
-                                    target_workspace_idx,
-                                    target_container_idx,
-                                );
-                                self.transfer_window(origin, target)?;
-
-                                // We want to make sure both the origin and target monitors are updated,
-                                // so that we don't have ghost tiles until we force an interaction on
-                                // the origin monitor's focused workspace
-                                self.focus_monitor(origin_monitor_idx)?;
-                                let origin_monitor = self
-                                    .monitors_mut()
-                                    .get_mut(origin_monitor_idx)
-                                    .ok_or_eyre("there is no monitor at this idx")?;
-                                origin_monitor.focus_workspace(origin_workspace_idx)?;
-                                self.update_focused_workspace(false, false)?;
-
-                                self.focus_monitor(target_monitor_idx)?;
-                                let target_monitor = self
-                                    .monitors_mut()
-                                    .get_mut(target_monitor_idx)
-                                    .ok_or_eyre("there is no monitor at this idx")?;
-                                target_monitor.focus_workspace(target_workspace_idx)?;
-                                self.update_focused_workspace(false, false)?;
-
-                                // Make sure to give focus to the moved window again
-                                window.focus(self.mouse_follows_focus)?;
-                            }
+                            self.focus_monitor(target_monitor_idx)?;
+                            self.focused_monitor_mut()
+                                .ok_or_eyre("there is no target monitor")?
+                                .focus_workspace(target_workspace_idx)?;
+                            self.update_focused_workspace(false, false)?;
+                            window.focus(self.mouse_follows_focus)?;
                         } else if window_management_behaviour.float_override {
                             workspace.floating_windows_mut().push_back(window);
                             self.update_focused_workspace(false, false)?;
                         } else {
                             match window_management_behaviour.current_behaviour {
                                 WindowContainerBehaviour::Create => {
-                                    match workspace.container_idx_from_current_point() {
+                                    match workspace.container_idx_from_point(drop_point) {
                                         Some(target_idx) => {
                                             workspace
                                                 .swap_containers(focused_container_idx, target_idx);
@@ -843,9 +800,14 @@ impl WindowManager {
                                     }
                                 }
                                 WindowContainerBehaviour::Append => {
-                                    match workspace.container_idx_from_current_point() {
+                                    match workspace.container_idx_from_point(drop_point) {
                                         Some(target_idx) => {
-                                            workspace.move_window_to_container(target_idx)?;
+                                            if let Some(source_idx) = workspace.container_idx_for_window(window.hwnd)
+                                                && source_idx != target_idx
+                                            {
+                                                workspace.focus_container_by_window(window.hwnd)?;
+                                                workspace.move_window_to_container(target_idx)?;
+                                            }
                                             self.update_focused_workspace(false, false)?;
                                         }
                                         None => {
@@ -901,6 +863,9 @@ impl WindowManager {
                             ops.push(resize_op!(resize.bottom, <, OperationDirection::Down));
                         }
 
+                        if !ops.is_empty() && workspace.container_idx_for_window(window.hwnd).is_some() {
+                            workspace.focus_container_by_window(window.hwnd)?;
+                        }
                         for (edge, sizing, delta) in ops {
                             self.resize_window(edge, sizing, delta, true)?;
                         }
@@ -926,7 +891,7 @@ impl WindowManager {
 
         notify_subscribers(
             Notification {
-                event: NotificationEvent::WindowManager(event),
+                event: NotificationEvent::WindowManager(event.subscriber_event()),
                 state: self.as_ref().into(),
             },
             initial_state.has_been_modified(self.as_ref()),
@@ -947,6 +912,42 @@ impl WindowManager {
         }
 
         Ok(())
+    }
+
+    fn mouse_drop_point(
+        event: WindowManagerEvent,
+        current_point: impl FnOnce() -> eyre::Result<(i32, i32)>,
+    ) -> eyre::Result<(i32, i32)> {
+        match event {
+            WindowManagerEvent::ModifierDragEnd(_, point) => Ok(point),
+            _ => current_point(),
+        }
+    }
+
+    fn mouse_layout_index(workspace: &crate::workspace::Workspace, hwnd: isize) -> usize {
+        workspace
+            .container_idx_for_window(hwnd)
+            .unwrap_or_else(|| workspace.focused_container_idx())
+    }
+
+    fn cross_monitor_drag_origin(
+        &self,
+        pending: Option<(usize, usize, isize)>,
+        hwnd: isize,
+        target_monitor_idx: usize,
+    ) -> Option<(usize, usize, isize)> {
+        // Modifier drags reposition the HWND directly and have no native start event.
+        // Its tracked workspace is still the source even after focus follows the drop.
+        let known = self.known_hwnds.get(&hwnd).map(|&(m, w)| (m, w, hwnd));
+        known.into_iter().chain(pending).find(|&(m, w, handle)| {
+            handle == hwnd
+                && m != target_monitor_idx
+                && self
+                    .monitors()
+                    .get(m)
+                    .and_then(|mon| mon.workspaces().get(w))
+                    .is_some_and(|ws| ws.contains_window(hwnd))
+        })
     }
 
     /// Checks if this window is from another unfocused workspace or is an unfocused window on a
@@ -1060,6 +1061,89 @@ impl WindowManager {
             monitor.update_focused_workspace(offset)?;
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitor::Monitor;
+    use crate::workspace::Workspace;
+
+    #[test]
+    fn modifier_drop_uses_mouse_up_point_after_cursor_moves_to_another_monitor() -> eyre::Result<()> {
+        let dragged = Window::from(101);
+        let event = WindowManagerEvent::ModifierDragEnd(dragged, (-25, 10));
+        let monitors = [
+            Rect { left: -100, top: 0, right: 100, bottom: 100 },
+            Rect { left: 0, top: 0, right: 100, bottom: 100 },
+        ];
+        let mut ws = Workspace::default();
+        for hwnd in [102, 103] {
+            let mut container = crate::container::Container::default();
+            container.add_window(Window::from(hwnd));
+            ws.add_container_to_back(container);
+        }
+        ws.latest_layout = vec![
+            Rect { left: -100, top: 0, right: 50, bottom: 100 },
+            Rect { left: -50, top: 0, right: 50, bottom: 100 },
+        ];
+        let point = WindowManager::mouse_drop_point(event, || panic!("modifier drop polled cursor"))?;
+        assert_eq!(monitors.iter().position(|rect| rect.contains_point(point)), Some(0));
+        assert_eq!(ws.container_idx_from_point(point), Some(1));
+
+        let native = WindowManagerEvent::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, dragged);
+        let live = WindowManager::mouse_drop_point(native, || Ok((25, 10)))?;
+        assert_eq!(monitors.iter().position(|rect| rect.contains_point(live)), Some(1));
+        assert!(matches!(event.subscriber_event(), WindowManagerEvent::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, w) if w == dragged));
+        Ok(())
+    }
+
+    #[test]
+    fn hypr_modifier_swap_moves_the_grabbed_tile_not_the_focused_tile() {
+        let mut ws = Workspace::default();
+        for hwnd in [101, 102, 103] {
+            let mut container = crate::container::Container::default();
+            container.add_window(Window::from(hwnd));
+            ws.add_container_to_back(container);
+        }
+        ws.focus_container(1);
+        let source = WindowManager::mouse_layout_index(&ws, 101);
+        ws.swap_containers(source, 2);
+        assert_eq!(ws.container_idx_for_window(101), Some(2));
+        assert_eq!(ws.container_idx_for_window(102), Some(1));
+        assert_eq!(ws.container_idx_for_window(103), Some(0));
+    }
+
+    #[test]
+    fn hypr_modifier_drop_transfers_the_dragged_tile_without_a_native_start() -> eyre::Result<()> {
+        let socket = std::env::temp_dir().join(format!("aether-{}.sock", uuid::Uuid::new_v4()));
+        let mut wm = WindowManager::new(crossbeam_channel::unbounded().1, Some(socket.clone()))?;
+        for id in 1..=2 {
+            wm.monitors_mut().push_back(Monitor::new(
+                id, Rect::default(), Rect::default(), id.to_string(), String::new(), String::new(), None,
+            ));
+        }
+        let dragged = Window::from(101);
+        let unrelated = Window::from(102);
+        wm.focused_workspace_mut()?.new_container_for_window(dragged);
+        wm.focused_workspace_mut()?.new_container_for_window(unrelated);
+        wm.known_hwnds.insert(dragged.hwnd, (0, 0));
+        wm.focus_monitor(1)?;
+
+        let origin = wm.cross_monitor_drag_origin(None, dragged.hwnd, 1);
+        if let Some(origin) = origin {
+            wm.transfer_window(origin, (1, 0, 0))?;
+        }
+        wm.focus_monitor(0)?;
+        let stayed = wm.focused_workspace()?.contains_managed_window(unrelated.hwnd);
+        let left_origin = !wm.focused_workspace()?.contains_window(dragged.hwnd);
+        wm.focus_monitor(1)?;
+        let landed_tiled = wm.focused_workspace()?.contains_managed_window(dragged.hwnd);
+        drop(wm);
+        let _ = std::fs::remove_file(socket);
+        assert!(stayed && left_origin && landed_tiled, "modifier drop left the dragged tile on its original monitor");
         Ok(())
     }
 }

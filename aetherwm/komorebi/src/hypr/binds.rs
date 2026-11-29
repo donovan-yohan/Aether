@@ -67,7 +67,6 @@ use crate::core::Rect;
 use crate::window_manager::WindowManager;
 use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api::WindowsApi;
-use crate::winevent::WinEvent;
 use crate::winevent_listener;
 
 /// dwExtraInfo of the keys we inject ourselves ("HYPR"); the hook lets them pass untouched
@@ -98,7 +97,7 @@ enum Trigger {
 
 enum Job {
     Run(String, String),
-    DragEnd(isize),
+    DragEnd(WindowManagerEvent),
 }
 
 struct Drag {
@@ -293,10 +292,8 @@ pub fn start(wm: Arc<Mutex<WindowManager>>) {
             for job in rx {
                 match job {
                     Job::Run(dispatcher, arg) => run(&wm, &dispatcher, &arg),
-                    Job::DragEnd(hwnd) => {
-                        // komorebi re-tiles / swaps / resizes exactly as after a title-bar drag
-                        let window = Window::from(hwnd);
-                        let _ = winevent_listener::event_tx().send(WindowManagerEvent::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, window));
+                    Job::DragEnd(event) => {
+                        let _ = winevent_listener::event_tx().send(event);
                     }
                 }
             }
@@ -610,10 +607,15 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         _ if button != 0 => {
             if EATEN_BUTTONS.fetch_and(!(1 << button), Ordering::SeqCst) & (1 << button) != 0 {
                 let mut drag = DRAG.lock();
-                if drag.as_ref().is_some_and(|d| d.button == button) {
-                    let hwnd = drag.take().map(|d| d.hwnd).unwrap_or_default();
+                if drag.as_ref().is_some_and(|d| d.button == button)
+                    && let Some(drag) = drag.take()
+                {
                     if let Some(tx) = JOBS.get() {
-                        let _ = tx.send(Job::DragEnd(hwnd));
+                        let event = WindowManagerEvent::ModifierDragEnd(
+                            Window::from(drag.hwnd),
+                            (info.pt.x, info.pt.y),
+                        );
+                        let _ = tx.send(Job::DragEnd(event));
                     }
                 }
                 return LRESULT(1);

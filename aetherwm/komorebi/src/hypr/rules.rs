@@ -19,6 +19,7 @@ use regex::Regex;
 
 use super::conf::HyprConf;
 use super::conf::WindowRule;
+use super::dispatch::Action;
 use crate::Window;
 use crate::core::Rect;
 use crate::core::SocketMessage;
@@ -353,6 +354,133 @@ fn number(value: &str, whole: i32) -> Option<i32> {
     value.parse::<f32>().ok().map(|v| v.round() as i32)
 }
 
+fn tracked_workspace(wm: &WindowManager, hwnd: isize) -> Option<(usize, usize)> {
+    wm.monitors().iter().enumerate().find_map(|(m, monitor)| {
+        monitor.workspaces().iter().position(|ws| ws.contains_window(hwnd)).map(|w| (m, w))
+    })
+}
+
+fn set_window_floating(wm: &Mutex<WindowManager>, hwnd: isize, floating: bool) -> color_eyre::Result<()> {
+    let mut wm = wm.lock();
+    if wm.is_paused || !WindowsApi::is_window(hwnd) {
+        return Ok(());
+    }
+    let Some((m, w)) = tracked_workspace(&wm, hwnd) else { return Ok(()) };
+    let monitor = &mut wm.monitors_mut()[m];
+    let visible = monitor.focused_workspace_idx() == w;
+    // Window::restore uses SW_SHOWNOACTIVATE, uncloaking, or no-activate unparking.
+    if monitor.workspaces_mut()[w]
+        .set_rule_floating(hwnd, floating, visible, Window::restore)
+        .is_none()
+    {
+        return Ok(());
+    }
+    wm.update_known_hwnds();
+    if visible {
+        wm.update_focused_workspace_by_monitor_idx(m)?;
+    }
+    super::ipc::on_state(&crate::state::State::from(&*wm));
+    crate::border_manager::send_notification(Some(hwnd));
+    crate::stackbar_manager::send_notification();
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum RuleSelection {
+    Move,
+    Monocle,
+}
+
+fn with_selected_rule_target(
+    wm: &mut WindowManager,
+    hwnd: isize,
+    foreground: Option<isize>,
+    selection: RuleSelection,
+    dispatch: impl FnOnce(&mut WindowManager) -> color_eyre::Result<()>,
+) -> color_eyre::Result<()> {
+    if wm.is_paused || foreground != Some(hwnd) {
+        return Ok(());
+    }
+    let workspace = wm.focused_workspace()?;
+    if workspace.maximized_window.is_some() {
+        return Ok(());
+    }
+    let selected = if let Some(monocle) = &workspace.monocle_container {
+        matches!(selection, RuleSelection::Monocle)
+            && monocle.focused_window().is_some_and(|w| w.hwnd == hwnd)
+    } else {
+        workspace.focused_container().and_then(|c| c.focused_window()).is_some_and(|w| w.hwnd == hwnd)
+            || (matches!(selection, RuleSelection::Move)
+                && workspace.floating_windows().iter().any(|w| w.hwnd == hwnd))
+    };
+    if selected {
+        dispatch(wm)?;
+    } else {
+        tracing::debug!("hypr: skipping focus-based rule for {hwnd}: not selected in the WM");
+    }
+    Ok(())
+}
+
+fn apply_focus_rule(
+    wm: &Mutex<WindowManager>,
+    hwnd: isize,
+    name: &str,
+    args: &[&str],
+) -> color_eyre::Result<()> {
+    let mut wm = wm.lock();
+    let selection = match name {
+        "fullscreen" | "maximize" => RuleSelection::Monocle,
+        _ => RuleSelection::Move,
+    };
+    let foreground = WindowsApi::foreground_window().ok();
+    with_selected_rule_target(&mut wm, hwnd, foreground, selection, |wm| {
+        match name {
+            "workspace" => {
+                let target = args.first().copied().unwrap_or("");
+                let dispatcher = if args.get(1) == Some(&"silent") {
+                    "movetoworkspacesilent"
+                } else {
+                    "movetoworkspace"
+                };
+                let action = super::ipc::cross_monitor_workspace_message(dispatcher, target)
+                    .map(|message| Action::Wm(vec![message]))
+                    .unwrap_or_else(|| super::dispatch::translate(dispatcher, target));
+                match action {
+                    Action::Wm(messages) => {
+                        for message in messages {
+                            // A relative/silent step can change selection before the next step.
+                            let foreground = WindowsApi::foreground_window().ok();
+                            with_selected_rule_target(wm, hwnd, foreground, selection, |wm| {
+                                wm.process_selected_rule_command(message, hwnd)
+                            })?;
+                        }
+                    }
+                    Action::MoveToSpecial { name, silent } => {
+                        super::special::move_window(wm, hwnd, &name, silent);
+                    }
+                    _ => {}
+                }
+            }
+            "monitor" => {
+                if let Some(n) = args.first().and_then(|n| n.parse::<usize>().ok()) {
+                    wm.process_selected_rule_command(SocketMessage::MoveContainerToMonitorNumber(n), hwnd)?;
+                }
+            }
+            "fullscreen" => {
+                let Some(monitor) = wm.focused_monitor() else { return Ok(()) };
+                let size = monitor.size;
+                let in_monocle = wm.focused_workspace()?.monocle_container.is_some();
+                if let Some(message) = super::fullscreen_message(hwnd, size, in_monocle) {
+                    wm.process_selected_rule_command(message, hwnd)?;
+                }
+            }
+            "maximize" => wm.process_selected_rule_command(SocketMessage::ToggleMonocle, hwnd)?,
+            _ => unreachable!("not a focus-based rule: {name}"),
+        }
+        Ok(())
+    })
+}
+
 fn apply(wm: &Arc<Mutex<WindowManager>>, hwnd: isize) {
     if !WindowsApi::is_window(hwnd) {
         return;
@@ -369,16 +497,17 @@ fn apply(wm: &Arc<Mutex<WindowManager>>, hwnd: isize) {
         return;
     }
 
-    // komorebi's commands act on the focused window: a new window normally is; make sure
-    if WindowsApi::foreground_window().ok() != Some(hwnd) {
-        let _ = WindowsApi::raise_and_focus_window(hwnd);
-        std::thread::sleep(std::time::Duration::from_millis(60));
-    }
-    let floating_now = || {
+    let floating_area = || {
         let wm = wm.lock();
-        wm.focused_workspace().map(|w| w.floating_windows().iter().any(|f| f.hwnd == hwnd)).unwrap_or(false)
+        let (m, w) = tracked_workspace(&wm, hwnd)?;
+        let monitor = &wm.monitors()[m];
+        monitor.workspaces()[w].floating_windows().iter().any(|f| f.hwnd == hwnd)
+            .then_some(monitor.work_area_size)
     };
-    let work_area = || wm.lock().focused_monitor().map(|m| m.work_area_size).unwrap_or_default();
+    let work_area = || {
+        let wm = wm.lock();
+        tracked_workspace(&wm, hwnd).map(|(m, _)| wm.monitors()[m].work_area_size).unwrap_or_default()
+    };
 
     let mut size: Option<(i32, i32)> = None;
     let mut position: Option<(i32, i32)> = None;
@@ -388,30 +517,16 @@ fn apply(wm: &Arc<Mutex<WindowManager>>, hwnd: isize) {
         let name = words.next().unwrap_or("");
         let rest: Vec<&str> = words.collect();
         match name {
-            "float" | "setfloating" => {
-                if !floating_now() {
-                    let _ = crate::process_command::run_command(wm, SocketMessage::ToggleFloat);
+            "float" | "setfloating" | "tile" | "settiled" => {
+                let floating = matches!(name, "float" | "setfloating");
+                if let Err(error) = set_window_floating(wm, hwnd, floating) {
+                    tracing::warn!("hypr: window rule '{name}' failed for {hwnd}: {error}");
                 }
             }
-            "tile" | "settiled" => {
-                if floating_now() {
-                    let _ = crate::process_command::run_command(wm, SocketMessage::ToggleFloat);
+            "workspace" | "monitor" | "fullscreen" | "maximize" => {
+                if let Err(error) = apply_focus_rule(wm, hwnd, name, &rest) {
+                    tracing::warn!("hypr: window rule '{name}' failed for {hwnd}: {error}");
                 }
-            }
-            "workspace" => {
-                let target = rest.first().copied().unwrap_or("");
-                let silent = rest.get(1) == Some(&"silent");
-                let dispatcher = if silent { "movetoworkspacesilent" } else { "movetoworkspace" };
-                super::ipc::run_dispatch(wm, dispatcher, target);
-            }
-            "monitor" => {
-                if let Some(n) = rest.first().and_then(|n| n.parse::<usize>().ok()) {
-                    let _ = crate::process_command::run_command(wm, SocketMessage::MoveContainerToMonitorNumber(n));
-                }
-            }
-            "fullscreen" => super::toggle_true_fullscreen(wm),
-            "maximize" => {
-                let _ = crate::process_command::run_command(wm, SocketMessage::ToggleMonocle);
             }
             "size" => {
                 let area = work_area();
@@ -430,11 +545,8 @@ fn apply(wm: &Arc<Mutex<WindowManager>>, hwnd: isize) {
         }
     }
 
-    // size / move / center: for floating windows (tiled ones get their place from the layout). komorebi places a
-    // window it just floated itself, a moment later - so wait for that, then set ours
-    if (size.is_some() || position.is_some() || center) && floating_now() {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let area = work_area();
+    // Only position the matching window, and only if it is still tracked as floating.
+    if (size.is_some() || position.is_some() || center) && let Some(area) = floating_area() {
         let current = WindowsApi::window_rect(hwnd).unwrap_or_default();
         let (w, h) = size.unwrap_or((current.right, current.bottom));
         let (x, y) = if center {
@@ -486,6 +598,53 @@ pub fn workspace_shown(id: i64, empty: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_then_focused_rule_does_not_dispatch_on_the_unrelated_selected_tile() -> color_eyre::Result<()> {
+        let socket = std::env::temp_dir().join(format!("aether-rule-{}.sock", uuid::Uuid::new_v4()));
+        let wm = Mutex::new(WindowManager::new(crossbeam_channel::unbounded().1, Some(socket.clone()))?);
+        let target = Window::from(101);
+        let unrelated = Window::from(102);
+        let (dispatches, unrelated_stayed) = (|| -> color_eyre::Result<_> {
+            let mut wm = wm.lock();
+            wm.monitors_mut().push_back(crate::monitor::Monitor::new(
+                1, Rect::default(), Rect::default(), "test".into(), String::new(), String::new(), None,
+            ));
+            let ws = wm.focused_workspace_mut()?;
+            ws.new_container_for_window(unrelated);
+            ws.floating_windows_mut().push_back(target);
+            let mut dispatches = 0;
+            with_selected_rule_target(&mut wm, target.hwnd, Some(target.hwnd), RuleSelection::Move, |_| {
+                dispatches += 1;
+                Ok(())
+            })?;
+            let ws = wm.focused_workspace_mut()?;
+            assert_eq!(ws.set_rule_floating(target.hwnd, false, false, |_| {}), Some(target));
+            for selection in [RuleSelection::Move, RuleSelection::Monocle] {
+                with_selected_rule_target(&mut wm, target.hwnd, Some(target.hwnd), selection, |_| {
+                    dispatches += 1;
+                    Ok(())
+                })?;
+                assert_eq!(dispatches, 1, "the foreground HWND is not the WM-selected tile");
+            }
+            let ws = wm.focused_workspace_mut()?;
+            let unrelated_stayed = ws.focused_container().unwrap().focused_window() == Some(&unrelated);
+            ws.focus_container(ws.container_idx_for_window(target.hwnd).unwrap());
+            for foreground in [Some(unrelated.hwnd), Some(target.hwnd)] {
+                with_selected_rule_target(&mut wm, target.hwnd, foreground, RuleSelection::Move, |_| {
+                    dispatches += 1;
+                    Ok(())
+                })?;
+                assert_eq!(dispatches, if foreground == Some(target.hwnd) { 2 } else { 1 });
+            }
+            Ok((dispatches, unrelated_stayed))
+        })()?;
+        drop(wm);
+        let _ = std::fs::remove_file(socket);
+        assert_eq!(dispatches, 2);
+        assert!(unrelated_stayed);
+        Ok(())
+    }
 
     #[test]
     fn matching() {

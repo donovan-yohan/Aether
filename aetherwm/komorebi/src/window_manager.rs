@@ -1618,7 +1618,21 @@ impl WindowManager {
         follow: bool,
         move_direction: Option<OperationDirection>,
     ) -> eyre::Result<()> {
+        self.move_container_to_monitor_from(monitor_idx, workspace_idx, follow, move_direction, None)
+    }
+
+    pub(crate) fn move_container_to_monitor_from(
+        &mut self,
+        monitor_idx: usize,
+        workspace_idx: Option<usize>,
+        follow: bool,
+        move_direction: Option<OperationDirection>,
+        selected_rule_hwnd: Option<isize>,
+    ) -> eyre::Result<()> {
         self.handle_unmanaged_window_behaviour()?;
+        if selected_rule_hwnd.is_some() && self.monitors().get(monitor_idx).is_none() {
+            bail!("there is no target monitor");
+        }
 
         tracing::info!("moving container");
 
@@ -1627,7 +1641,7 @@ impl WindowManager {
         if focused_monitor_idx == monitor_idx
             && let Some(workspace_idx) = workspace_idx
         {
-            return self.move_container_to_workspace(workspace_idx, follow, None);
+            return self.move_container_to_workspace_from(workspace_idx, follow, None, selected_rule_hwnd);
         }
 
         let offset = self.work_area_offset;
@@ -1647,7 +1661,7 @@ impl WindowManager {
             bail!("cannot move native maximized window to another monitor or workspace");
         }
 
-        let foreground_hwnd = WindowsApi::foreground_window()?;
+        let foreground_hwnd = selected_rule_hwnd.map_or_else(WindowsApi::foreground_window, Ok)?;
         let floating_window_index = workspace
             .floating_windows()
             .iter()
@@ -1752,6 +1766,16 @@ impl WindowManager {
         follow: bool,
         direction: Option<OperationDirection>,
     ) -> eyre::Result<()> {
+        self.move_container_to_workspace_from(idx, follow, direction, None)
+    }
+
+    pub(crate) fn move_container_to_workspace_from(
+        &mut self,
+        idx: usize,
+        follow: bool,
+        direction: Option<OperationDirection>,
+        selected_rule_hwnd: Option<isize>,
+    ) -> eyre::Result<()> {
         self.handle_unmanaged_window_behaviour()?;
 
         tracing::info!("moving container");
@@ -1761,7 +1785,7 @@ impl WindowManager {
             .focused_monitor_mut()
             .ok_or_eyre("there is no monitor")?;
 
-        monitor.move_container_to_workspace(idx, follow, direction)?;
+        monitor.move_container_to_workspace_from(idx, follow, direction, selected_rule_hwnd)?;
         monitor.load_focused_workspace(mouse_follows_focus)?;
 
         self.update_focused_workspace(mouse_follows_focus, true)?;
@@ -3754,7 +3778,12 @@ impl WindowManager {
     }
 
     pub fn monitor_idx_from_current_pos(&mut self) -> Option<usize> {
-        let hmonitor = WindowsApi::monitor_from_point(WindowsApi::cursor_pos().ok()?);
+        let point = WindowsApi::cursor_pos().ok()?;
+        self.monitor_idx_from_point((point.x, point.y))
+    }
+
+    pub(crate) fn monitor_idx_from_point(&mut self, (x, y): (i32, i32)) -> Option<usize> {
+        let hmonitor = WindowsApi::monitor_from_point(windows::Win32::Foundation::POINT { x, y });
 
         for (i, monitor) in self.monitors().iter().enumerate() {
             if monitor.id == hmonitor {

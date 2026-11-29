@@ -783,19 +783,25 @@ pub fn handle_request(request: &str) -> String {
     }
 }
 
-/// dispatchers from the IPC: workspace ids 11+ name a monitor (1-10 stay "on the focused monitor")
-pub fn run_dispatch(wm: &Arc<Mutex<WindowManager>>, dispatcher: &str, arg: &str) {
+/// Workspace ids 11+ name a monitor (1-10 stay on the focused monitor).
+pub(super) fn cross_monitor_workspace_message(dispatcher: &str, arg: &str) -> Option<crate::core::SocketMessage> {
     if matches!(dispatcher, "workspace" | "movetoworkspace" | "movetoworkspacesilent")
         && let Ok(id) = arg.split(',').next().unwrap_or("").trim().parse::<i64>()
         && id > IDS_PER_MONITOR as i64
         && let Some((m, w)) = workspace_of(id)
     {
         use crate::core::SocketMessage;
-        let message = match dispatcher {
+        return Some(match dispatcher {
             "workspace" => SocketMessage::FocusMonitorWorkspaceNumber(m, w),
             "movetoworkspace" => SocketMessage::MoveContainerToMonitorWorkspaceNumber(m, w),
             _ => SocketMessage::SendContainerToMonitorWorkspaceNumber(m, w),
-        };
+        });
+    }
+    None
+}
+
+pub fn run_dispatch(wm: &Arc<Mutex<WindowManager>>, dispatcher: &str, arg: &str) {
+    if let Some(message) = cross_monitor_workspace_message(dispatcher, arg) {
         let _ = crate::process_command::run_command(wm, message);
         return;
     }

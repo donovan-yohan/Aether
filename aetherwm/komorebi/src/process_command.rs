@@ -194,7 +194,26 @@ impl WindowManager {
     pub fn process_command(
         &mut self,
         message: SocketMessage,
+        reply: impl std::io::Write,
+    ) -> eyre::Result<()> {
+        self.process_command_from(message, reply, None)
+    }
+
+    /// Only for a rule whose source selection was checked under the same WM lock.
+    pub(crate) fn process_selected_rule_command(
+        &mut self,
+        message: SocketMessage,
+        hwnd: isize,
+    ) -> eyre::Result<()> {
+        superseded_workspace_focus(&message);
+        self.process_command_from(message, std::io::sink(), Some(hwnd))
+    }
+
+    fn process_command_from(
+        &mut self,
+        message: SocketMessage,
         mut reply: impl std::io::Write,
+        selected_rule_hwnd: Option<isize>,
     ) -> eyre::Result<()> {
         if let Some(virtual_desktop_id) = &self.virtual_desktop_id
             && let Some(id) = current_virtual_desktop()
@@ -716,7 +735,8 @@ impl WindowManager {
                 // This is to ensure that even on an empty workspace on a secondary monitor, the
                 // secondary monitor where the cursor is focused will be used as the target for
                 // the workspace switch op
-                if let Some(monitor_idx) = self.monitor_idx_from_current_pos()
+                if selected_rule_hwnd.is_none()
+                    && let Some(monitor_idx) = self.monitor_idx_from_current_pos()
                     && monitor_idx != self.focused_monitor_idx()
                     && let Some(monitor) = self.monitors().get(monitor_idx)
                     && let Some(workspace) = monitor.focused_workspace()
@@ -733,7 +753,12 @@ impl WindowManager {
                 if let Some(monitor) = self.focused_monitor_mut()
                     && let Some(last_focused_workspace) = monitor.last_focused_workspace
                 {
-                    self.move_container_to_workspace(last_focused_workspace, true, None)?;
+                    self.move_container_to_workspace_from(
+                        last_focused_workspace,
+                        true,
+                        None,
+                        selected_rule_hwnd,
+                    )?;
                 }
 
                 self.focused_monitor_mut()
@@ -744,7 +769,8 @@ impl WindowManager {
                 // This is to ensure that even on an empty workspace on a secondary monitor, the
                 // secondary monitor where the cursor is focused will be used as the target for
                 // the workspace switch op
-                if let Some(monitor_idx) = self.monitor_idx_from_current_pos()
+                if selected_rule_hwnd.is_none()
+                    && let Some(monitor_idx) = self.monitor_idx_from_current_pos()
                     && monitor_idx != self.focused_monitor_idx()
                     && let Some(monitor) = self.monitors().get(monitor_idx)
                     && let Some(workspace) = monitor.focused_workspace()
@@ -761,14 +787,24 @@ impl WindowManager {
                 if let Some(monitor) = self.focused_monitor_mut()
                     && let Some(last_focused_workspace) = monitor.last_focused_workspace
                 {
-                    self.move_container_to_workspace(last_focused_workspace, false, None)?;
+                    self.move_container_to_workspace_from(
+                        last_focused_workspace,
+                        false,
+                        None,
+                        selected_rule_hwnd,
+                    )?;
                 }
                 self.focused_monitor_mut()
                     .ok_or_eyre("there is no monitor")?
                     .last_focused_workspace = Option::from(idx);
             }
             SocketMessage::MoveContainerToWorkspaceNumber(workspace_idx) => {
-                self.move_container_to_workspace(workspace_idx, true, None)?;
+                self.move_container_to_workspace_from(
+                    workspace_idx,
+                    true,
+                    None,
+                    selected_rule_hwnd,
+                )?;
             }
             SocketMessage::CycleMoveContainerToWorkspace(direction) => {
                 let focused_monitor = self.focused_monitor().ok_or_eyre("there is no monitor")?;
@@ -782,11 +818,22 @@ impl WindowManager {
                         .ok_or_eyre("there must be at least one workspace")?,
                 );
 
-                self.move_container_to_workspace(workspace_idx, true, None)?;
+                self.move_container_to_workspace_from(
+                    workspace_idx,
+                    true,
+                    None,
+                    selected_rule_hwnd,
+                )?;
             }
             SocketMessage::MoveContainerToMonitorNumber(monitor_idx) => {
                 let direction = self.direction_from_monitor_idx(monitor_idx);
-                self.move_container_to_monitor(monitor_idx, None, true, direction)?;
+                self.move_container_to_monitor_from(
+                    monitor_idx,
+                    None,
+                    true,
+                    direction,
+                    selected_rule_hwnd,
+                )?;
             }
             SocketMessage::SwapWorkspacesToMonitorNumber(monitor_idx) => {
                 self.swap_focused_monitor(monitor_idx)?;
@@ -799,10 +846,21 @@ impl WindowManager {
                 );
 
                 let direction = self.direction_from_monitor_idx(monitor_idx);
-                self.move_container_to_monitor(monitor_idx, None, true, direction)?;
+                self.move_container_to_monitor_from(
+                    monitor_idx,
+                    None,
+                    true,
+                    direction,
+                    selected_rule_hwnd,
+                )?;
             }
             SocketMessage::SendContainerToWorkspaceNumber(workspace_idx) => {
-                self.move_container_to_workspace(workspace_idx, false, None)?;
+                self.move_container_to_workspace_from(
+                    workspace_idx,
+                    false,
+                    None,
+                    selected_rule_hwnd,
+                )?;
             }
             SocketMessage::CycleSendContainerToWorkspace(direction) => {
                 let focused_monitor = self.focused_monitor().ok_or_eyre("there is no monitor")?;
@@ -816,11 +874,22 @@ impl WindowManager {
                         .ok_or_eyre("there must be at least one workspace")?,
                 );
 
-                self.move_container_to_workspace(workspace_idx, false, None)?;
+                self.move_container_to_workspace_from(
+                    workspace_idx,
+                    false,
+                    None,
+                    selected_rule_hwnd,
+                )?;
             }
             SocketMessage::SendContainerToMonitorNumber(monitor_idx) => {
                 let direction = self.direction_from_monitor_idx(monitor_idx);
-                self.move_container_to_monitor(monitor_idx, None, false, direction)?;
+                self.move_container_to_monitor_from(
+                    monitor_idx,
+                    None,
+                    false,
+                    direction,
+                    selected_rule_hwnd,
+                )?;
             }
             SocketMessage::CycleSendContainerToMonitor(direction) => {
                 let monitor_idx = direction.next_idx(
@@ -830,24 +899,32 @@ impl WindowManager {
                 );
 
                 let direction = self.direction_from_monitor_idx(monitor_idx);
-                self.move_container_to_monitor(monitor_idx, None, false, direction)?;
+                self.move_container_to_monitor_from(
+                    monitor_idx,
+                    None,
+                    false,
+                    direction,
+                    selected_rule_hwnd,
+                )?;
             }
             SocketMessage::SendContainerToMonitorWorkspaceNumber(monitor_idx, workspace_idx) => {
                 let direction = self.direction_from_monitor_idx(monitor_idx);
-                self.move_container_to_monitor(
+                self.move_container_to_monitor_from(
                     monitor_idx,
                     Option::from(workspace_idx),
                     false,
                     direction,
+                    selected_rule_hwnd,
                 )?;
             }
             SocketMessage::MoveContainerToMonitorWorkspaceNumber(monitor_idx, workspace_idx) => {
                 let direction = self.direction_from_monitor_idx(monitor_idx);
-                self.move_container_to_monitor(
+                self.move_container_to_monitor_from(
                     monitor_idx,
                     Option::from(workspace_idx),
                     true,
                     direction,
+                    selected_rule_hwnd,
                 )?;
             }
             SocketMessage::SendContainerToNamedWorkspace(ref workspace) => {
@@ -855,11 +932,12 @@ impl WindowManager {
                     self.monitor_workspace_index_by_name(workspace)
                 {
                     let direction = self.direction_from_monitor_idx(monitor_idx);
-                    self.move_container_to_monitor(
+                    self.move_container_to_monitor_from(
                         monitor_idx,
                         Option::from(workspace_idx),
                         false,
                         direction,
+                        selected_rule_hwnd,
                     )?;
                 }
             }
@@ -868,11 +946,12 @@ impl WindowManager {
                     self.monitor_workspace_index_by_name(workspace)
                 {
                     let direction = self.direction_from_monitor_idx(monitor_idx);
-                    self.move_container_to_monitor(
+                    self.move_container_to_monitor_from(
                         monitor_idx,
                         Option::from(workspace_idx),
                         true,
                         direction,
+                        selected_rule_hwnd,
                     )?;
                 }
             }

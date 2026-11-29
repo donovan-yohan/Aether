@@ -71,8 +71,7 @@ fn prune(special: &mut Special) {
 
 /// Takes the window out of its workspace now (an Unmanage event would be dropped: komorebi ignores events of
 /// windows it must not manage, which a special window already is)
-fn untile(wm: &Arc<Mutex<WindowManager>>, hwnd: isize) {
-    let mut wm = wm.lock();
+fn untile(wm: &mut WindowManager, hwnd: isize) {
     let on_focused = wm.focused_workspace().map(|w| w.contains_window(hwnd)).unwrap_or(false);
     if on_focused {
         if let Ok(workspace) = wm.focused_workspace_mut() {
@@ -85,6 +84,10 @@ fn untile(wm: &Arc<Mutex<WindowManager>>, hwnd: isize) {
 /// `movetoworkspace(silent) special:name` for the active window
 pub fn move_active(wm: &Arc<Mutex<WindowManager>>, name: &str, silent: bool) {
     let Ok(hwnd) = WindowsApi::foreground_window() else { return };
+    move_window(&mut wm.lock(), hwnd, name, silent);
+}
+
+pub(super) fn move_window(wm: &mut WindowManager, hwnd: isize, name: &str, silent: bool) {
     let name = name_of(name);
     // already in a special workspace: move it between them
     for special in SPECIALS.lock().values_mut() {
@@ -102,8 +105,8 @@ pub fn move_active(wm: &Arc<Mutex<WindowManager>>, name: &str, silent: bool) {
         special.shown = true;
         let hwnds = special.hwnds.clone();
         drop(specials);
-        if let Some(area) = focused_work_area(wm) {
-            place(&hwnds, area);
+        if let Some(monitor) = wm.focused_monitor() {
+            place(&hwnds, monitor.work_area_size);
         }
     } else {
         Window::from(hwnd).hide();
@@ -347,7 +350,7 @@ pub fn canvas_push(wm: &Arc<Mutex<WindowManager>>) {
         special.hwnds.retain(|h| *h != hwnd);
     }
     SPECIAL_HWNDS.lock().insert(hwnd);
-    untile(wm, hwnd);
+    untile(&mut wm.lock(), hwnd);
     mark(hwnd, true);
     let mut canvas = CANVAS.lock();
     canvas.hwnds.retain(|h| *h != hwnd && WindowsApi::is_window(*h));

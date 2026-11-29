@@ -926,13 +926,15 @@ impl Workspace {
     }
 
     pub fn container_idx_from_current_point(&self) -> Option<usize> {
-        let mut idx = None;
-
         let point = WindowsApi::cursor_pos().ok()?;
+        self.container_idx_from_point((point.x, point.y))
+    }
 
+    pub(crate) fn container_idx_from_point(&self, point: (i32, i32)) -> Option<usize> {
+        let mut idx = None;
         for (i, _container) in self.containers().iter().enumerate() {
             if let Some(rect) = self.latest_layout.get(i)
-                && rect.contains_point((point.x, point.y))
+                && rect.contains_point(point)
             {
                 idx = Option::from(i);
             }
@@ -1275,6 +1277,12 @@ impl Workspace {
     // this is what we use for stacking
     pub fn move_window_to_container(&mut self, target_container_idx: usize) -> eyre::Result<()> {
         let focused_idx = self.focused_container_idx();
+        if target_container_idx >= self.containers().len() {
+            color_eyre::eyre::bail!("there is no target container");
+        }
+        if focused_idx == target_container_idx {
+            return Ok(());
+        }
 
         let container = self
             .focused_container_mut()
@@ -1428,6 +1436,52 @@ impl Workspace {
             let after: Vec<String> = self.containers().iter().map(|c| c.id.clone()).collect();
             crate::dwindle_tree::insert(&before_ids, &after, &target_id, &new_id, side_by_side, new_first, d.flips, &d.ratios);
         }
+    }
+
+    /// Set a window rule's state without acting on the focused container or foreground HWND.
+    pub(crate) fn set_rule_floating(
+        &mut self,
+        hwnd: isize,
+        floating: bool,
+        visible: bool,
+        mut restore: impl FnMut(Window),
+    ) -> Option<Window> {
+        if self.monocle_container.is_some() || self.maximized_window.is_some() {
+            return None;
+        }
+        let previous_tile = self.focused_container().and_then(|c| c.focused_window()).copied();
+        let window = if floating {
+            let idx = self.container_idx_for_window(hwnd)?;
+            let container = self.containers_mut().get_mut(idx)?;
+            let window_idx = container.idx_for_window(hwnd)?;
+            let previous = container.focused_window().copied();
+            let window = container.remove_window_by_idx(window_idx)?;
+            if container.windows().is_empty() {
+                self.remove_container_by_idx(idx);
+            } else if let Some(previous_idx) = previous.and_then(|w| container.idx_for_window(w.hwnd)) {
+                container.focus_window(previous_idx);
+            } else if visible && let Some(successor) = container.focused_window().copied() {
+                restore(successor);
+            }
+            self.floating_windows_mut().push_back(window);
+            if visible {
+                restore(window);
+            }
+            window
+        } else {
+            let idx = self.floating_windows().iter().position(|w| w.hwnd == hwnd)?;
+            let window = self.floating_windows_mut().remove(idx)?;
+            let mut container = Container::default();
+            container.add_window(window);
+            self.insert_container_at_idx(self.focused_container_idx(), container);
+            window
+        };
+        if let Some(idx) = previous_tile.and_then(|w| self.container_idx_for_window(w.hwnd)) {
+            self.focus_container(idx);
+        } else if !self.containers().is_empty() {
+            self.focus_container(self.focused_container_idx().min(self.containers().len() - 1));
+        }
+        Some(window)
     }
 
     pub fn new_floating_window(&mut self) -> eyre::Result<()> {
@@ -2791,6 +2845,93 @@ mod tests {
         // Should contain hwnd 0 since this is the first window in the container
         let floating_windows = workspace.floating_windows_mut();
         assert!(floating_windows.contains(&Window { hwnd: 0 }));
+    }
+
+    #[test]
+    fn hypr_float_rule_only_moves_the_named_window_and_is_idempotent() {
+        let mut workspace = Workspace::default();
+        let foreground = Window::from(102);
+        let overlay = Window::from(101);
+        for window in [overlay, foreground] {
+            let mut container = Container::default();
+            container.add_window(window);
+            workspace.add_container_to_back(container);
+        }
+
+        assert_eq!(workspace.set_rule_floating(overlay.hwnd, true, false, |_| {}), Some(overlay));
+        assert_eq!(workspace.focused_container().unwrap().focused_window(), Some(&foreground));
+        assert!(workspace.contains_managed_window(foreground.hwnd));
+        assert!(!workspace.contains_managed_window(overlay.hwnd));
+        assert_eq!(workspace.set_rule_floating(overlay.hwnd, true, false, |_| {}), None);
+        assert_eq!(workspace.floating_windows().len(), 1);
+        assert_eq!(workspace.set_rule_floating(999, true, false, |_| {}), None);
+    }
+
+    #[test]
+    fn hypr_tile_rule_returns_only_the_named_floater_to_the_layout() {
+        let mut workspace = Workspace::default();
+        let unrelated = Window::from(102);
+        let target = Window::from(101);
+        workspace.floating_windows_mut().extend([unrelated, target]);
+        assert_eq!(workspace.set_rule_floating(target.hwnd, false, false, |_| {}), Some(target));
+        assert!(workspace.contains_managed_window(target.hwnd));
+        assert_eq!(workspace.floating_windows().front(), Some(&unrelated));
+        assert_eq!(workspace.floating_windows().len(), 1);
+        assert_eq!(workspace.set_rule_floating(target.hwnd, false, false, |_| {}), None);
+    }
+
+    #[test]
+    fn append_to_same_slot_keeps_the_last_singleton_and_its_layout_state() {
+        let mut ws = Workspace::default();
+        for hwnd in [101, 102, 103] {
+            let mut container = Container::default();
+            container.add_window(Window::from(hwnd));
+            ws.add_container_to_back(container);
+        }
+        ws.focus_container(2);
+        ws.resize_dimensions = vec![None, None, Some(Rect::default())];
+        let resize = ws.resize_dimensions.clone();
+        assert!(ws.move_window_to_container(2).is_ok());
+        assert!(ws.move_window_to_container(3).is_err());
+        assert_eq!(ws.containers().len(), 3);
+        assert_eq!(ws.focused_container_idx(), 2);
+        for (idx, hwnd) in [101, 102, 103].into_iter().enumerate() {
+            assert_eq!(ws.container_idx_for_window(hwnd), Some(idx));
+        }
+        assert_eq!(ws.resize_dimensions, resize);
+    }
+
+    #[test]
+    fn hypr_float_hidden_stack_member_only_restores_the_target_on_a_visible_workspace() {
+        let target = Window::from(101);
+        let selected = Window::from(102);
+        let neighbor = Window::from(103);
+        for visible in [false, true] {
+            for removed_selected in [false, true] {
+                let mut ws = Workspace::default();
+                let mut stack = Container::default();
+                stack.windows_mut().extend([target, selected]);
+                stack.focus_window(usize::from(!removed_selected));
+                ws.add_container_to_back(stack);
+                let mut tile = Container::default();
+                tile.add_window(neighbor);
+                ws.add_container_to_back(tile);
+                let mut restored = Vec::new();
+                assert_eq!(
+                    ws.set_rule_floating(target.hwnd, true, visible, |w| restored.push(w)),
+                    Some(target),
+                );
+                let expected = match (visible, removed_selected) {
+                    (true, false) => vec![target],
+                    (true, true) => vec![selected, target],
+                    (false, _) => vec![],
+                };
+                assert_eq!(restored, expected);
+                assert_eq!(ws.containers()[0].focused_window(), Some(&selected));
+                assert_eq!(ws.focused_container().unwrap().focused_window(), Some(&neighbor));
+                assert_eq!(ws.floating_windows().front(), Some(&target));
+            }
+        }
     }
 
     #[test]
