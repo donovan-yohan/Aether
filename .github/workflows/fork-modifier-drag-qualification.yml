@@ -1,0 +1,76 @@
+name: Fork modifier drag Windows qualification
+
+on:
+  push:
+    branches: [qa/modifier-drag-windows]
+    paths: [.github/workflows/fork-modifier-drag-qualification.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  modifier-drag:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 35
+    env:
+      SOURCE_SHA: 9cf0b1ae95fd01bcd7eaec7d1894be27d52a5da2
+      SOURCE_TREE: f104b35c817832e19057167e0a6ded414af0756e
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify the exact source and isolated desktop
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -ne $env:SOURCE_TREE) {
+            throw 'The checkout does not match the pinned drag candidate.'
+          }
+          $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+          if ($session -eq 0 -or -not [Environment]::UserInteractive) {
+            throw 'This hosted runner does not offer an interactive Windows desktop.'
+          }
+          if (Get-Process -Name komorebi -ErrorAction SilentlyContinue) {
+            throw 'A window manager is already running in the test environment.'
+          }
+          Write-Output "Source $env:SOURCE_SHA, tree $env:SOURCE_TREE, session $session"
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise Explorer cloak intent ordering
+        shell: pwsh
+        run: python tests/modifier-drag/cloak-host.py
+      - name: Execute the native callback, routing, and gesture fixtures
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'drag-fixture'
+          $log = Join-Path $env:RUNNER_TEMP 'aether-modifier-drag-results.log'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          & powershell.exe -NoProfile -File tests/modifier-drag/run-windows.ps1 -TempRoot $root 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { exit $code }
+          foreach ($name in @(
+            'modifier_release_refused_route_rollback_keeps_wm_live',
+            'modifier_release_repark_keeps_wm_and_park_reader_live',
+            'newer_park_orders_after_admitted_route_rollback',
+            'newer_unpark_and_layout_order_after_admitted_repark'
+          )) {
+            $line = '^test process_event::tests::release_liveness::' + $name + ' \.\.\. ok$'
+            if (@(Select-String -LiteralPath $log -Pattern $line).Count -ne 1) {
+              throw "Expected one successful native test: $name"
+            }
+          }
+          if (@(Get-ChildItem -LiteralPath $root -Force).Count -ne 0) {
+            throw 'The fixture did not retire its owned scratch.'
+          }
+      - name: Retain native test output
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: aether-modifier-drag-native-results
+          path: ${{ runner.temp }}/aether-modifier-drag-results.log
+          if-no-files-found: ignore
+          retention-days: 7
