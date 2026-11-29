@@ -82,11 +82,21 @@ PageBase {
 
         ToggleRow {
             first: true
-            last: true
+            last: !WinSettings.taskbarRevealSupported
             text: Tr.tr("Hide the Windows taskbar")
-            subtext: Tr.tr("Caelestia's bar takes over; the Windows taskbar only slides in when the mouse touches its edge. It comes back when Caelestia quits.")
+            subtext: Tr.tr("The Windows taskbar returns when Caelestia quits.")
             checked: WinSettings.hideTaskbar
             onToggled: WinSettings.hideTaskbar = checked
+        }
+
+        ToggleRow {
+            last: true
+            visible: WinSettings.taskbarRevealSupported
+            enabled: WinSettings.hideTaskbar
+            text: Tr.tr("Reveal the Windows taskbar at the screen edge")
+            subtext: Tr.tr("Keep the native taskbar hidden until Caelestia quits when this is off.")
+            checked: WinSettings.taskbarRevealOnHover
+            onToggled: WinSettings.taskbarRevealOnHover = checked
         }
 
         // ---- administrator ----

@@ -25,6 +25,26 @@ Item {
     // Aether shell: just the search bar until something is typed
     readonly property bool idle: WinSettings.mixBar === "aether" && search.text === ""
 
+    signal contextRequested(Item item, point position)
+
+    function requestContextAt(point): void {
+        const view = currentList;
+        if (!view)
+            return;
+        const position = mapToItem(showWallpapers ? view : view.contentItem, point);
+        const item = view.itemAt(position.x, position.y);
+        if (!item)
+            return;
+        if (!showWallpapers)
+            view.currentIndex = view.indexAt(position.x, position.y);
+        contextRequested(item, mapToItem(item, point));
+    }
+
+    TapHandler {
+        acceptedButtons: Qt.RightButton
+        onTapped: eventPoint => root.requestContextAt(eventPoint.position)
+    }
+
     anchors.horizontalCenter: parent.horizontalCenter
     anchors.bottom: parent.bottom
 

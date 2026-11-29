@@ -49,7 +49,6 @@ Item {
 
         implicitWidth: osd.implicitWidth * (1 - osd.offsetScale)
         implicitHeight: osd.implicitHeight
-        visible: WinSettings.alertsOn(root.screen) // Aether: popups on the main monitor unless all monitors is on
 
         Osd.Wrapper {
             id: osd

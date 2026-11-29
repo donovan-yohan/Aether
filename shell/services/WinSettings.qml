@@ -21,7 +21,9 @@ Singleton {
     readonly property string ryokuUserShell: `${String(Quickshell.env("USERPROFILE") || "").replace(/\\/g, "/")}/.config/quickshell/ryoku/shell.qml`
     readonly property string ryokuShell: Win.FsUtils.classify(ryokuUserShell) === "file" ? ryokuUserShell : packageDir ? `${packageDir}/ryoku/shell/shell.qml` : ""
 
-    property alias hideTaskbar: adapter.hideTaskbar          // hide Windows' taskbar; it peeks out on hover
+    property alias hideTaskbar: adapter.hideTaskbar
+    property alias taskbarRevealOnHover: adapter.taskbarRevealOnHover
+    readonly property bool taskbarRevealSupported: typeof Win.Taskbar.revealOnHover === "boolean"
     property alias lockStyle: adapter.lockStyle              // "caelestia" (this shell's lock screen) or "windows"
     property alias lockOnStart: adapter.lockOnStart          // (reserved)
     property alias lockBlur: adapter.lockBlur                // 0..1 blur of the desktop/wallpaper behind the lock
@@ -43,6 +45,11 @@ Singleton {
     property alias nexusOpacity: adapter.nexusOpacity        // 0.2..1 how solid its background is
     // Caelestia bar + screen frame colour: "" = the colour scheme's, else "#rrggbb" (keeps the scheme's transparency)
     property alias barColour: adapter.barColour
+    property alias dashboardHoverInset: adapter.dashboardHoverInset
+    property alias dashboardHoverDelayMs: adapter.dashboardHoverDelayMs
+    property alias sidebarHoverInset: adapter.sidebarHoverInset
+    property alias sidebarHoverDelayMs: adapter.sidebarHoverDelayMs
+    readonly property bool dashboardHoverTracking: mixBar === "caelestia" && (dashboardHoverInset > 0 || dashboardHoverDelayMs > 0)
     property alias nexusBackdrop: adapter.nexusBackdrop      // "blur" | "acrylic" | "mica" | "tabbed" | "none"
     property alias configIntroShown: adapter.configIntroShown   // the first-start list of config files was closed
     property bool loaded: false                                  // windows.json was read (or written the first time)
@@ -342,6 +349,8 @@ Singleton {
     }
 
     function apply(): void {
+        if (taskbarRevealSupported)
+            Win.Taskbar.revealOnHover = adapter.taskbarRevealOnHover;
         Win.Taskbar.hoverOnly = adapter.hideTaskbar;
         Win.PasswordCheck.pinSalt = adapter.pinSalt;
         Win.PasswordCheck.pinHash = adapter.pinHash;
@@ -464,6 +473,7 @@ Singleton {
             id: adapter
 
             property bool hideTaskbar: false
+            property bool taskbarRevealOnHover: true
             property string lockStyle: "caelestia"
             property bool lockOnStart: false
             property real lockBlur: 0.3
@@ -478,6 +488,10 @@ Singleton {
             property real nexusOpacity: 0.72
             property string nexusBackdrop: "blur"
             property string barColour: ""
+            property int dashboardHoverInset: 16
+            property int dashboardHoverDelayMs: 0
+            property int sidebarHoverInset: 16
+            property int sidebarHoverDelayMs: 0
             property string notifScreens: "active"
             property bool configIntroShown: false
             property string mixBar: "caelestia"
@@ -565,6 +579,7 @@ Singleton {
             property string pinSalt: ""
 
             onHideTaskbarChanged: root.apply()
+            onTaskbarRevealOnHoverChanged: root.apply()
             onPinHashChanged: root.apply()
         }
     }

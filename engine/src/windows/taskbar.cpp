@@ -190,7 +190,7 @@ TaskbarManager::TaskbarManager(QObject* parent): QObject(parent) {
 	}
 
 	QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this]() {
-		this->disable(false);
+		this->disable(!this->mRevealOnHover);
 	});
 
 	startup::afterFirstFrame(this, [this]() {
@@ -198,7 +198,7 @@ TaskbarManager::TaskbarManager(QObject* parent): QObject(parent) {
 	});
 }
 
-TaskbarManager::~TaskbarManager() { this->disable(false); }
+TaskbarManager::~TaskbarManager() { this->disable(!this->mRevealOnHover); }
 
 void TaskbarManager::setHoverOnly(bool hoverOnly) {
 	if (hoverOnly == this->mHoverOnly) return;
@@ -211,6 +211,13 @@ void TaskbarManager::setHoverOnly(bool hoverOnly) {
 	}
 
 	emit this->hoverOnlyChanged();
+}
+
+void TaskbarManager::setRevealOnHover(bool revealOnHover) {
+	if (this->mRevealOnHover == revealOnHover) return;
+	this->mRevealOnHover = revealOnHover;
+	if (this->enabled && !revealOnHover) this->conceal();
+	emit this->revealOnHoverChanged();
 }
 
 void TaskbarManager::turnOffAutoHide() {
@@ -270,8 +277,11 @@ void TaskbarManager::enable() {
 	GetCursorPos(&cursor);
 	auto position = QPoint(cursor.x, cursor.y);
 
-	if (this->atTrigger(position) || this->overBar(position)) this->reveal();
-	else this->conceal();
+	if (this->mRevealOnHover && (this->atTrigger(position) || this->overBar(position))) {
+		this->reveal();
+	} else {
+		this->conceal();
+	}
 }
 
 void TaskbarManager::disable(bool restoreAutoHide) {
@@ -343,6 +353,8 @@ void TaskbarManager::findBars() {
 }
 
 bool TaskbarManager::atTrigger(QPoint position) const {
+	if (!this->mRevealOnHover) return false;
+
 	for (const auto& bar: this->bars) {
 		if (!bar.monitor.contains(position)) continue;
 
@@ -579,10 +591,20 @@ Taskbar::Taskbar(QObject* parent): QObject(parent) {
 	    this,
 	    &Taskbar::hoverOnlyChanged
 	);
+	QObject::connect(
+	    TaskbarManager::instance(),
+	    &TaskbarManager::revealOnHoverChanged,
+	    this,
+	    &Taskbar::revealOnHoverChanged
+	);
 }
 
 bool Taskbar::hoverOnly() const { return TaskbarManager::instance()->hoverOnly(); }
 void Taskbar::setHoverOnly(bool hoverOnly) { TaskbarManager::instance()->setHoverOnly(hoverOnly); }
+bool Taskbar::revealOnHover() const { return TaskbarManager::instance()->revealOnHover(); }
+void Taskbar::setRevealOnHover(bool revealOnHover) {
+	TaskbarManager::instance()->setRevealOnHover(revealOnHover);
+}
 void Taskbar::turnOffAutoHide() { TaskbarManager::instance()->turnOffAutoHide(); }
 
 } // namespace qs::windows
