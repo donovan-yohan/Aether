@@ -17,7 +17,11 @@ pub use crate::modifier_drag_route::ModifierRelease;
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ModifierDragKind {
     Move { owner: (u32, u32) },
-    Resize { owner: (u32, u32) },
+    /// Actual width/height changes from the press frame, not cursor deltas.
+    Resize {
+        owner: (u32, u32),
+        delta: (i32, i32),
+    },
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]

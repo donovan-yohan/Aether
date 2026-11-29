@@ -3211,13 +3211,13 @@ fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = H
             if let (Job::Windows(command), Some(running)) = (&job, previous.as_mut())
                 && running.has_same_targets(command)
             {
-                // Preserve the old animation clock, but transfer the latest
-                // producer's authority for its identical target.
+                // Keep the clock, but use the command's placement authority,
+                // including no placement for a window leaving the move list.
                 for thumbnail in &mut running.thumbnails {
                     if let Some(window) = command
                         .windows
                         .iter()
-                        .find(|w| w.hwnd == thumbnail.hwnd && w.layout.is_some())
+                        .find(|w| w.hwnd == thumbnail.hwnd)
                     {
                         thumbnail.layout = window.layout;
                         thumbnail.placement = window.placement.clone();

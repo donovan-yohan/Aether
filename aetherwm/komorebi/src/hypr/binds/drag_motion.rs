@@ -34,7 +34,13 @@ enum State {
 enum Preview {
     Empty,
     Pending(Point),
-    FailedResize,
+    SettledResize(Result<Placed, ()>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Placed {
+    Move,
+    Resize(Point),
 }
 
 /// Single producer (the hook), single consumer (the corresponding drag worker). Only the worker
@@ -99,17 +105,20 @@ impl DragMailbox {
         }
     }
 
-    pub(super) fn complete(&self, hwnd: isize) {
+    pub(super) fn complete(&self, hwnd: isize, owner: (u32, u32)) -> bool {
         let mut state = self.state.lock().unwrap();
-        if matches!(*state, State::Finishing(drag) if drag.hwnd == hwnd) {
+        if matches!(*state, State::Finishing(drag) if drag.hwnd == hwnd && drag.owner == owner) {
             *state = State::Idle;
+            true
+        } else {
+            false
         }
     }
 
     pub(super) fn process_next(
         &self,
-        position: impl FnOnce(DragMotion, Point) -> bool,
-        publish: impl FnOnce(DragMotion, ModifierRelease) -> bool,
+        position: impl FnOnce(DragMotion, Point) -> Result<Placed, ()>,
+        publish: impl FnOnce(DragMotion, ModifierRelease, Point) -> bool,
     ) {
         let (drag, preview, released) = {
             let mut state = self.state.lock().unwrap();
@@ -133,29 +142,40 @@ impl DragMailbox {
         if let Some(mut release) = released {
             // Publish only after all admitted writes have returned, including the
             // last resize sample. Failure still needs the WM's recovery path.
-            let failed = match preview {
-                Preview::Empty => false,
-                Preview::Pending(point) => !position(drag, point),
-                Preview::FailedResize => true,
+            let result = match preview {
+                Preview::Empty => Ok(Placed::Move), // no sample, so no size change
+                Preview::Pending(point) => position(drag, point),
+                Preview::SettledResize(result) => result,
             };
-            if failed {
-                release = ModifierRelease::cancelled(release.point);
-            }
+            let delta = match result {
+                Ok(Placed::Resize(delta)) if release.has_target() => delta,
+                Ok(_) => (0, 0),
+                Err(()) => {
+                    release = ModifierRelease::cancelled(release.point);
+                    (0, 0)
+                }
+            };
             // A cancellation is delivered only after any in-flight preview drained.
             // Only the layout consumer retires a successful handoff.
-            if !publish(drag, release) {
-                self.complete(drag.hwnd);
+            if !publish(drag, release, delta) {
+                self.complete(drag.hwnd, drag.owner);
             }
-        } else if let Preview::Pending(point) = preview
-            && !position(drag, point)
-            && matches!(drag.geometry, DragGeometry::Resize { .. })
-        {
-            // A newer queued sample supersedes this result. Without one, retain the
-            // failure whether the hook has already recorded button-up or not.
-            match &mut *self.state.lock().unwrap() {
-                State::Held(_, preview @ Preview::Empty)
-                | State::Released(_, _, preview @ Preview::Empty) => *preview = Preview::FailedResize,
-                _ => {}
+        } else if let Preview::Pending(point) = preview {
+            let result = position(drag, point);
+            if matches!(drag.geometry, DragGeometry::Resize { .. }) {
+                // A pending sample supersedes any settled result. Otherwise carry
+                // exact completion (including failure) over the button-up boundary.
+                match &mut *self.state.lock().unwrap() {
+                    State::Held(_, preview @ Preview::Empty) => {
+                        *preview = Preview::SettledResize(result)
+                    }
+                    State::Released(_, release, preview @ Preview::Empty)
+                        if release.has_target() =>
+                    {
+                        *preview = Preview::SettledResize(result);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -198,16 +218,16 @@ mod tests {
                 |drag, point| {
                     observed.send((drag, point)).unwrap();
                     held.recv_timeout(WAIT).unwrap();
-                    true
+                    Ok(Placed::Move)
                 },
-                |_, _| panic!("preview committed"),
+                |_, _, _| panic!("preview committed"),
             );
             worker.process_next(
                 |drag, point| {
                     observed.send((drag, point)).unwrap();
-                    true
+                    Ok(Placed::Move)
                 },
-                |_, _| panic!("preview committed"),
+                |_, _, _| panic!("preview committed"),
             );
         });
         mailbox.preview((1, -1));
@@ -236,16 +256,17 @@ mod tests {
                     reported.send(("in flight", drag, point)).unwrap();
                     held.recv_timeout(WAIT).unwrap();
                     reported.send(("drained", drag, point)).unwrap();
-                    true
+                    Ok(Placed::Move)
                 },
-                |_, _| panic!("preview committed"),
+                |_, _, _| panic!("preview committed"),
             );
             worker.process_next(
                 |drag, point| {
                     reported.send(("final position", drag, point)).unwrap();
-                    true
+                    Ok(Placed::Move)
                 },
-                |drag, release| {
+                |drag, release, delta| {
+                    assert_eq!(delta, (0, 0));
                     assert_eq!(release, expected_release);
                     reported
                         .send(("release event", drag, release.point))
@@ -284,9 +305,10 @@ mod tests {
             "send retired the move before layout applied"
         );
         assert!(!mailbox.begin(OTHER));
-        mailbox.complete(OTHER.hwnd);
+        assert!(!mailbox.complete(OTHER.hwnd, OTHER.owner));
+        assert!(!mailbox.complete(FIRST.hwnd, (202, 302)));
         assert!(mailbox.owns(FIRST.hwnd));
-        mailbox.complete(FIRST.hwnd);
+        assert!(mailbox.complete(FIRST.hwnd, FIRST.owner));
         assert!(!mailbox.owns(FIRST.hwnd));
         assert!(mailbox.begin(OTHER));
     }
@@ -306,9 +328,10 @@ mod tests {
             worker.process_next(
                 |drag, point| {
                     observed.send(("failed position", drag, point)).unwrap();
-                    false
+                    Err(())
                 },
-                |drag, release| {
+                |drag, release, delta| {
+                    assert_eq!(delta, (0, 0));
                     assert_eq!(
                         release,
                         ModifierRelease::cancelled((69, 72)),
@@ -324,9 +347,10 @@ mod tests {
                     observed
                         .send(("replacement position", drag, point))
                         .unwrap();
-                    true
+                    Ok(Placed::Move)
                 },
-                |drag, release| {
+                |drag, release, delta| {
+                    assert_eq!(delta, (0, 0));
                     observed
                         .send(("replacement commit", drag, release.point))
                         .unwrap();
@@ -363,13 +387,18 @@ mod tests {
                     observed.send("entered").unwrap();
                     held.recv_timeout(WAIT).unwrap();
                     observed.send("drained").unwrap();
-                    true
+                    Ok(if gesture == RESIZE {
+                        Placed::Resize((17, -11))
+                    } else {
+                        Placed::Move
+                    })
                 },
-                |_, _| panic!("preview committed"),
+                |_, _, _| panic!("preview committed"),
             );
             worker.process_next(
                 |_, _| panic!("a cancelled release performed a final placement"),
-                |drag, release| {
+                |drag, release, delta| {
+                    assert_eq!(delta, (0, 0));
                     assert_eq!(drag, gesture);
                     assert_eq!(release, ModifierRelease::cancelled((-41, 15)));
                     observed.send("cancel").unwrap();
@@ -388,8 +417,46 @@ mod tests {
         assert_eq!(next(), "cancel");
         producer.join().unwrap();
         assert!(mailbox.owns(gesture.hwnd));
-        mailbox.complete(gesture.hwnd);
+        assert!(mailbox.complete(gesture.hwnd, gesture.owner));
         assert!(mailbox.begin(OTHER));
+    }
+
+    #[test]
+    fn resize_without_a_mouse_sample_has_zero_delta_even_at_a_different_release_point() {
+        let mailbox = DragMailbox::new();
+        let release = target_at((900, 700));
+        assert!(mailbox.begin(RESIZE));
+        mailbox.release(release);
+        mailbox.process_next(
+            |_, _| panic!("button-up invented a resize sample"),
+            |drag, captured, delta| {
+                assert_eq!((drag, captured, delta), (RESIZE, release, (0, 0)));
+                true
+            },
+        );
+    }
+
+    #[test]
+    fn resize_publishes_the_in_flight_sample_that_settles_after_button_up() {
+        let mailbox = DragMailbox::new();
+        let release = target_at((900, 700));
+        assert!(mailbox.begin(RESIZE));
+        mailbox.preview((10, 20));
+        mailbox.process_next(
+            |drag, point| {
+                assert_eq!((drag, point), (RESIZE, (10, 20)));
+                mailbox.release(release);
+                Ok(Placed::Resize((17, -11)))
+            },
+            |_, _, _| panic!("preview published a release"),
+        );
+        mailbox.process_next(
+            |_, _| panic!("button-up duplicated the native resize"),
+            |drag, captured, delta| {
+                assert_eq!((drag, captured, delta), (RESIZE, release, (17, -11)));
+                true
+            },
+        );
     }
 
     #[test]
@@ -407,14 +474,14 @@ mod tests {
                     assert_eq!((drag, point), (RESIZE, (10, 20)));
                     entered.send(()).unwrap();
                     held.recv_timeout(WAIT).unwrap();
-                    false
+                    Err(())
                 },
-                |_, _| panic!("preview published a release"),
+                |_, _, _| panic!("preview published a release"),
             );
             worker.process_next(
                 |_, _| panic!("resize invented a final placement without a sample"),
-                |drag, result| {
-                    published.send((drag, result)).unwrap();
+                |drag, result, delta| {
+                    published.send((drag, result, delta)).unwrap();
                     true
                 },
             );
@@ -427,11 +494,11 @@ mod tests {
         resume.send(()).unwrap();
         assert_eq!(
             received.recv_timeout(WAIT).unwrap(),
-            (RESIZE, ModifierRelease::cancelled(release.point)),
+            (RESIZE, ModifierRelease::cancelled(release.point), (0, 0)),
         );
         producer.join().unwrap();
         assert!(!mailbox.begin(OTHER));
-        mailbox.complete(RESIZE.hwnd);
+        assert!(mailbox.complete(RESIZE.hwnd, RESIZE.owner));
         assert!(mailbox.begin(OTHER));
     }
 
@@ -444,15 +511,18 @@ mod tests {
         mailbox.process_next(
             |drag, point| {
                 assert_eq!((drag, point), (RESIZE, (10, 20)));
-                false
+                Err(())
             },
-            |_, _| panic!("preview published a release"),
+            |_, _, _| panic!("preview published a release"),
         );
         mailbox.release(release);
         mailbox.process_next(
             |_, _| panic!("resize invented a final placement without a sample"),
-            |drag, result| {
-                assert_eq!((drag, result), (RESIZE, ModifierRelease::cancelled(release.point)));
+            |drag, result, delta| {
+                assert_eq!(
+                    (drag, result, delta),
+                    (RESIZE, ModifierRelease::cancelled(release.point), (0, 0))
+                );
                 true
             },
         );
@@ -463,21 +533,24 @@ mod tests {
         let mailbox = DragMailbox::new();
         let release = target_at((900, 700));
         assert!(mailbox.begin(RESIZE));
-        for (point, succeeds) in [((10, 20), false), ((30, 40), true)] {
+        for (point, placed) in [
+            ((10, 20), Err(())),
+            ((30, 40), Ok(Placed::Resize((17, -11)))),
+        ] {
             mailbox.preview(point);
             mailbox.process_next(
                 |drag, sample| {
                     assert_eq!((drag, sample), (RESIZE, point));
-                    succeeds
+                    placed
                 },
-                |_, _| panic!("preview published a release"),
+                |_, _, _| panic!("preview published a release"),
             );
         }
         mailbox.release(release);
         mailbox.process_next(
             |_, _| panic!("resize invented a final placement without a sample"),
-            |drag, result| {
-                assert_eq!((drag, result), (RESIZE, release));
+            |drag, result, delta| {
+                assert_eq!((drag, result, delta), (RESIZE, release, (17, -11)));
                 true
             },
         );
@@ -499,19 +572,20 @@ mod tests {
                         sent.send("preview entered").unwrap();
                         held.recv_timeout(WAIT).unwrap();
                         sent.send("preview drained").unwrap();
-                        preview_succeeds
+                        preview_succeeds.then_some(Placed::Resize((5, 6))).ok_or(())
                     },
-                    |_, _| panic!("preview published a release"),
+                    |_, _, _| panic!("preview published a release"),
                 );
                 worker.process_next(
                     |drag, point| {
                         assert_eq!((drag, point), (RESIZE, (30, 40)));
                         sent.send("latest sample drained").unwrap();
-                        succeeds
+                        succeeds.then_some(Placed::Resize((17, -11))).ok_or(())
                     },
-                    |drag, result| {
+                    |drag, result, delta| {
                         assert_eq!(drag, RESIZE);
                         assert_eq!(result, if succeeds { release } else { ModifierRelease::cancelled(release.point) });
+                        assert_eq!(delta, if succeeds { (17, -11) } else { (0, 0) });
                         sent.send("release published").unwrap();
                         true
                     },
@@ -531,7 +605,7 @@ mod tests {
             assert_eq!(next(), "release published");
             producer.join().unwrap();
             assert!(!mailbox.begin(OTHER), "accepted another resize before WM apply");
-            mailbox.complete(RESIZE.hwnd);
+            assert!(mailbox.complete(RESIZE.hwnd, RESIZE.owner));
             assert!(mailbox.begin(OTHER));
         }
     }

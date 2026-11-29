@@ -109,7 +109,8 @@ impl WindowManager {
         let mut modifier_drag_completion = match event {
             WindowManagerEvent::ModifierDragEnd(window, _, kind) => {
                 let completion = ModifierDragCompletion(window.hwnd, kind);
-                let (ModifierDragKind::Move { owner } | ModifierDragKind::Resize { owner }) = kind;
+                let (ModifierDragKind::Move { owner } | ModifierDragKind::Resize { owner, .. }) =
+                    kind;
                 if WindowsApi::window_thread_process_id(window.hwnd) != owner {
                     return Ok(());
                 }
@@ -951,27 +952,20 @@ impl WindowManager {
                             ops.push(resize_op!(resize.bottom, <, OperationDirection::Down));
                         }
 
-                        let mut modifier_resize_layer = None;
-                        if !ops.is_empty() {
-                            if let Some(index) = modifier_tile {
-                                // resize_window dispatches by focus layer and container. Route
-                                // this gesture to the grabbed tile without changing layer focus.
-                                workspace.focus_container(index);
-                                modifier_resize_layer = Some(std::mem::replace(
-                                    &mut workspace.layer,
-                                    WorkspaceLayer::Tiling,
-                                ));
-                            } else if workspace.container_idx_for_window(window.hwnd).is_some() {
+                        if let Some(index) = modifier_tile {
+                            if !ops.is_empty() {
+                                self.resize_modifier_tile(index, ops)?;
+                            }
+                        } else {
+                            if !ops.is_empty()
+                                && workspace.container_idx_for_window(window.hwnd).is_some()
+                            {
                                 workspace.focus_container_by_window(window.hwnd)?;
                             }
+                            for (edge, sizing, delta) in ops {
+                                self.resize_window(edge, sizing, delta, true)?;
+                            }
                         }
-                        let result = ops.into_iter().try_for_each(|(edge, sizing, delta)| {
-                            self.resize_window(edge, sizing, delta, true)
-                        });
-                        if let Some(layer) = modifier_resize_layer {
-                            self.focused_workspace_mut()?.layer = layer;
-                        }
-                        result?;
 
                         self.update_focused_workspace(false, false)?;
                     }
@@ -1114,8 +1108,45 @@ impl WindowManager {
                 // translation into a resize.
                 Ok(None)
             }
+            WindowManagerEvent::ModifierDragEnd(
+                _,
+                _,
+                ModifierDragKind::Resize {
+                    delta: (right, bottom),
+                    ..
+                },
+            ) => {
+                // Modifier resize is anchored at the press frame's top-left.
+                // Neither the current layout slot nor a later native placement
+                // can reinterpret the settled width/height change.
+                Ok(Some(Rect {
+                    right,
+                    bottom,
+                    ..Rect::default()
+                }))
+            }
             _ => live_delta().map(Some),
         }
+    }
+
+    fn resize_modifier_tile(
+        &mut self,
+        index: usize,
+        ops: Vec<(OperationDirection, Sizing, i32)>,
+    ) -> eyre::Result<()> {
+        let workspace = self.focused_workspace_mut()?;
+        let prior_index = workspace.focused_container_idx();
+        let prior_layer = std::mem::replace(&mut workspace.layer, WorkspaceLayer::Tiling);
+        workspace.focus_container(index);
+        // This temporary selection routes resize_window; only lay out again
+        // after restoring the user's actual layer and remembered container.
+        let result = ops
+            .into_iter()
+            .try_for_each(|(edge, sizing, delta)| self.resize_window(edge, sizing, delta, false));
+        let workspace = self.focused_workspace_mut()?;
+        workspace.focus_container(prior_index);
+        workspace.layer = prior_layer;
+        result
     }
 
     fn mouse_layout_index(workspace: &crate::workspace::Workspace, hwnd: isize) -> usize {
@@ -1271,6 +1302,10 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_WINDOWPOSCHANGED, WNDCLASSW};
     use windows::core::{PCWSTR, w};
 
+    thread_local! {
+        static RESIZE_LIMIT: std::cell::Cell<Option<(isize, i32, i32)>> = const { std::cell::Cell::new(None) };
+    }
+
     unsafe extern "system" fn fixture_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -1280,6 +1315,29 @@ mod tests {
         if msg == WM_WINDOWPOSCHANGED {
             // lParam refers to a WINDOWPOS for the duration of this message.
             unsafe { release_liveness::hold_recovery(hwnd, lp) };
+            RESIZE_LIMIT.with(|limit| {
+                if let Some((target, width, height)) = limit.get()
+                    && target == hwnd.0 as isize
+                {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+                    };
+                    // Simulate a window imposing native size constraints before
+                    // the synchronous SetWindowPos call returns to the worker.
+                    limit.set(None);
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            width,
+                            height,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
+            });
         }
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
@@ -1352,6 +1410,53 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn only_native_mouse_resize_reads_live_geometry() -> eyre::Result<()> {
+        let window = Window::from(101);
+        let release = ModifierRelease::cancelled((50, 50));
+        let live = Rect {
+            left: 7,
+            top: 8,
+            right: 90,
+            bottom: -30,
+        };
+        let native = WindowManagerEvent::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, window);
+        assert_eq!(
+            WindowManager::mouse_resize_delta(native, || Ok(live))?,
+            Some(live)
+        );
+        let moved = WindowManagerEvent::ModifierDragEnd(
+            window,
+            release,
+            ModifierDragKind::Move { owner: (1, 2) },
+        );
+        assert_eq!(
+            WindowManager::mouse_resize_delta(moved, || panic!(
+                "modifier move read live geometry"
+            ))?,
+            None
+        );
+        let kind = ModifierDragKind::Resize {
+            owner: (1, 2),
+            delta: (32, -17),
+        };
+        let resized = WindowManagerEvent::ModifierDragEnd(window, release, kind);
+        assert_eq!(
+            WindowManager::mouse_resize_delta(resized, || panic!(
+                "modifier resize read live geometry"
+            ))?,
+            Some(Rect {
+                right: 32,
+                bottom: -17,
+                ..Rect::default()
+            }),
+        );
+        assert!(
+            matches!(resized.subscriber_event(), WindowManagerEvent::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, w) if w == window)
+        );
+        Ok(())
+    }
+
     // Some existing fixtures own their test HWND on the calling thread. Pump
     // native sends while awaiting a real same-lane barrier, never a timed sleep
     // used as a substitute for settlement.
@@ -1380,9 +1485,10 @@ mod tests {
 
     #[test]
     fn modifier_move_applies_swap_after_intervening_native_resize() -> eyre::Result<()> {
-        use windows::Win32::Foundation::POINT;
+        use crate::hypr::binds::fixture_resize_release;
+        use windows::Win32::Foundation::{POINT, RECT};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+            CreateWindowExW, DestroyWindow, GetWindowRect, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
             SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
         };
         use windows::core::w;
@@ -1400,6 +1506,7 @@ mod tests {
             }
         }
 
+        let _dpi = DpiScope::per_monitor_v2()?;
         let module = WindowsApi::module_handle_w()?;
         let name = w!("AetherModifierMoveApplyFixture");
         WindowsApi::register_class_w(&WNDCLASSW {
@@ -1446,35 +1553,82 @@ mod tests {
         wm.known_hwnds.insert(peer.hwnd, (0, 0));
         wm.known_hwnds.insert(floating.hwnd, (0, 0));
 
-        let owner = WindowsApi::window_thread_process_id(window.hwnd);
-        let resize_release = |wm: &mut WindowManager| -> eyre::Result<()> {
+        let resize_release = |wm: &mut WindowManager, sample| -> eyre::Result<WindowManagerEvent> {
             let release = wm.modifier_release_for_monitor(point, monitor);
             assert!(release.has_target());
-            let event = WindowManagerEvent::ModifierDragEnd(window, release, ModifierDragKind::Resize { owner });
+            let event = fixture_resize_release(window, release, sample)?;
             assert!(window.should_manage(Some(event), &mut RuleDebug::default())?);
-            wm.process_event(event)
+            Ok(event)
         };
-        resize_release(&mut wm)?;
+        let event = resize_release(&mut wm, None)?;
+        wm.process_event(event)?;
+        fixture_settled(window.hwnd)?;
         let ws = wm.focused_workspace_mut()?;
         assert_eq!(ws.container_idx_for_window(window.hwnd), Some(0), "zero-delta resize swapped tiles");
         assert_eq!(ws.focused_container_idx(), 1);
         assert_eq!(ws.resize_dimensions, vec![None, None]);
 
-        // Simulate a completed right-edge preview: native bounds are wider than the
-        // prior slot. A different tile and the floating layer own focus in the model.
-        let live = WindowsApi::window_rect(window.hwnd)?;
-        ws.latest_layout = vec![Rect { right: live.right - 32, ..live }, target_slot];
+        // A different tile owns the remembered tiling selection while a float
+        // owns the layer. The app accepts only +32 of the requested +96 pixels.
+        let press = WindowsApi::window_rect(window.hwnd)?;
+        ws.latest_layout = vec![press, target_slot];
         ws.layer = WorkspaceLayer::Floating;
         let floating_before = WindowsApi::window_rect(floating.hwnd)?;
-        resize_release(&mut wm)?;
+        let mut raw = RECT::default();
+        unsafe { GetWindowRect(dragged.0, &mut raw)? };
+        RESIZE_LIMIT.with(|limit| {
+            limit.set(Some((
+                window.hwnd,
+                raw.right - raw.left + 32,
+                raw.bottom - raw.top,
+            )))
+        });
+        let queued = resize_release(&mut wm, Some((96, 0)));
+        assert!(
+            RESIZE_LIMIT.with(|limit| limit.take().is_none()),
+            "fixture constraint did not run"
+        );
+        let queued = queued?;
+        let preview = WindowsApi::window_rect(window.hwnd)?;
+        assert_eq!(
+            (preview.right - press.right, preview.bottom - press.bottom),
+            (32, 0)
+        );
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(queued)?;
+        // A later layout write restores the native slot before the event is applied.
+        WindowsApi::position_window(window.hwnd, &press, false, false)?;
+        fixture_settled(window.hwnd)?;
+        assert_eq!(WindowsApi::window_rect(window.hwnd)?, press);
+        wm.process_event(rx.try_recv()?)?;
+        fixture_settled(window.hwnd)?;
         let ws = wm.focused_workspace_mut()?;
         assert_eq!(ws.resize_dimensions[0].map(|rect| rect.right), Some(64));
         assert_eq!(ws.resize_dimensions[1], None);
         assert_eq!(ws.layer, WorkspaceLayer::Floating);
+        assert_eq!(
+            ws.focused_container_idx(),
+            1,
+            "modifier resize changed remembered tile"
+        );
         assert_eq!(ws.container_idx_for_window(window.hwnd), Some(0));
         assert_eq!(WindowsApi::window_rect(floating.hwnd)?, floating_before);
-        ws.resize_dimensions.fill(None);
-        ws.focus_container(1);
+        ws.resize_dimensions.clear();
+        let error = wm
+            .resize_modifier_tile(0, vec![(OperationDirection::Right, Sizing::Increase, 64)])
+            .expect_err("missing resize adjustment should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("no resize adjustment for this container"),
+            "{error}"
+        );
+        let ws = wm.focused_workspace_mut()?;
+        assert_eq!(
+            (ws.layer, ws.focused_container_idx()),
+            (WorkspaceLayer::Floating, 1)
+        );
+        ws.resize_dimensions = vec![None, None];
         let before = WindowsApi::window_rect(window.hwnd)?;
         ws.latest_layout = vec![before, target_slot];
 
@@ -1641,8 +1795,7 @@ mod tests {
                 let window = Window::from(dragged.0.0 as isize);
                 let peer = Window::from(peer_window.0.0 as isize);
                 let owner = WindowsApi::window_thread_process_id(window.hwnd);
-                let kind = if moving { ModifierDragKind::Move { owner } } else { ModifierDragKind::Resize { owner } };
-                let case = format!("{kind:?} / {change:?}");
+                let case = format!("{} / {change:?}", if moving { "move" } else { "resize" });
                 let slot = Rect { left: 30, top: 110, right: 340, bottom: 260 };
                 WindowsApi::position_window(window.hwnd, &slot, false, false)?;
                 let tiled = WindowsApi::window_rect(window.hwnd)?;
@@ -1679,12 +1832,22 @@ mod tests {
                 }
                 assert!(wm.monitors()[1].workspaces()[a].is_empty(), "{case}");
 
-                if moving {
+                let kind = if moving {
                     WindowsApi::move_window_synchronously(window.hwnd, drop_point.x, drop_point.y)?;
+                    ModifierDragKind::Move { owner }
                 } else {
-                    let preview = Rect { right: slot.right + 91, bottom: slot.bottom + 32, ..slot };
-                    WindowsApi::resize_modifier_preview(window.hwnd, owner, &preview)?;
-                }
+                    let preview = Rect {
+                        right: slot.right + 91,
+                        bottom: slot.bottom + 32,
+                        ..slot
+                    };
+                    let settled =
+                        WindowsApi::resize_modifier_preview(window.hwnd, owner, &preview)?;
+                    ModifierDragKind::Resize {
+                        owner,
+                        delta: (settled.right - tiled.right, settled.bottom - tiled.bottom),
+                    }
+                };
                 assert_ne!(WindowsApi::window_rect(window.hwnd)?, tiled, "{case}: missing preview");
 
                 let wm = Arc::new(Mutex::new(wm));
@@ -1821,6 +1984,8 @@ mod tests {
         use crate::hypr::binds::capture_modifier_release;
         use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
         use eyre::WrapErr;
+        use std::collections::HashMap;
+        use std::sync::LazyLock;
         use std::thread;
         use std::time::Duration;
         use windows::Win32::Foundation::{POINT, RECT};
@@ -1844,17 +2009,32 @@ mod tests {
 
         type GateSlot = Arc<Mutex<Option<RecoveryGate>>>;
 
-        static PRE_NATIVE: Mutex<Option<RecoveryGate>> = Mutex::new(None);
+        static PRE_NATIVE: LazyLock<Mutex<HashMap<isize, RecoveryGate>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+
+        struct PreNativeArm(isize);
+
+        impl PreNativeArm {
+            fn new(gate: RecoveryGate) -> Self {
+                let hwnd = gate.hwnd;
+                let mut gates = PRE_NATIVE.lock();
+                assert!(
+                    !gates.contains_key(&hwnd),
+                    "duplicate recovery fixture gate"
+                );
+                gates.insert(hwnd, gate);
+                Self(hwnd)
+            }
+        }
+
+        impl Drop for PreNativeArm {
+            fn drop(&mut self) {
+                PRE_NATIVE.lock().remove(&self.0);
+            }
+        }
 
         pub(in crate::process_event) fn hold_before_native_recovery(hwnd: isize) {
-            let gate = {
-                let mut guard = PRE_NATIVE.lock();
-                if guard.as_ref().is_some_and(|gate| gate.hwnd == hwnd) {
-                    guard.take()
-                } else {
-                    None
-                }
-            };
+            let gate = PRE_NATIVE.lock().remove(&hwnd);
             if let Some(gate) = gate {
                 hold(gate);
             }
@@ -1864,6 +2044,36 @@ mod tests {
             let _ = gate.entered.try_send(());
             let resumed = gate.resume.recv_timeout(CALLBACK_WATCHDOG).is_ok();
             let _ = gate.resumed.try_send(resumed);
+        }
+
+        #[test]
+        fn pre_native_recovery_gates_are_independent() {
+            let arm = |hwnd| {
+                let (entered, entry) = bounded(1);
+                let (resume, held) = bounded(1);
+                let (resumed, exit) = bounded(1);
+                let guard = PreNativeArm::new(RecoveryGate {
+                    hwnd,
+                    origin: (0, 0),
+                    entered,
+                    resume: held,
+                    resumed,
+                });
+                resume.send(()).unwrap();
+                (guard, entry, exit)
+            };
+            let (first, first_entry, first_exit) = arm(-8080);
+            let (second, second_entry, second_exit) = arm(-8081);
+            hold_before_native_recovery(-8082);
+            hold_before_native_recovery(-8080);
+            assert_eq!(first_entry.try_recv(), Ok(()));
+            assert_eq!(first_exit.try_recv(), Ok(true));
+            drop(first);
+            assert!(second_entry.is_empty());
+            hold_before_native_recovery(-8081);
+            assert_eq!(second_entry.try_recv(), Ok(()));
+            assert_eq!(second_exit.try_recv(), Ok(true));
+            drop(second);
         }
 
         thread_local! {
@@ -2074,61 +2284,60 @@ mod tests {
                 arms((restore_raw.left, restore_raw.top));
             let (pre, entry, resume, pre_end) = arms((0, 0));
             *gate.lock() = Some(native);
-            *PRE_NATIVE.lock() = Some(pre);
-            let (admitted, unchanged, newer_accepted, arrived, resumed, wm_admitted) =
-                thread::scope(|scope| -> eyre::Result<_> {
-                    let dispatch = scope.spawn(move || -> eyre::Result<()> {
-                        let _dpi = DpiScope::per_monitor_v2()?;
-                        dispatch_event(wm, event);
-                        Ok(())
-                    });
-                    // If this times out on a regression, fall through the same cleanup.
-                    let admitted = entry.recv_timeout(WAIT).is_ok();
-                    let newer = (|| -> eyre::Result<bool> {
-                        let Some(mut wm) =
-                            admitted.then(|| wm.try_lock_for(PARK_READ_WAIT)).flatten()
-                        else {
-                            return Ok(false);
-                        };
-                        match recovery {
-                            Recovery::RefusedRoute => {
-                                wm.monitors_mut()[0].focus_workspace(1)?;
-                                crate::park::park(hwnd);
-                                Ok(crate::park::is_parked(hwnd))
-                            }
-                            Recovery::Repark => {
-                                wm.monitors_mut()[0].focus_workspace(0)?;
-                                crate::park::unpark(hwnd);
-                                wm.monitors_mut()[0]
-                                    .focused_workspace_mut()
-                                    .unwrap()
-                                    .latest_layout[0] = later;
-                                // The same placement path used by Workspace::update, not a native test writer.
-                                event.window().set_position(&later, false)?;
-                                Ok(!crate::park::is_parked(hwnd))
-                            }
+            let _pre_arm = PreNativeArm::new(pre);
+            let progress = thread::scope(|scope| -> eyre::Result<_> {
+                let dispatch = scope.spawn(move || -> eyre::Result<()> {
+                    let _dpi = DpiScope::per_monitor_v2()?;
+                    dispatch_event(wm, event);
+                    Ok(())
+                });
+                // If this times out on a regression, fall through the same cleanup.
+                let admitted = entry.recv_timeout(WAIT).is_ok();
+                let newer = (|| -> eyre::Result<bool> {
+                    let Some(mut wm) =
+                        admitted.then(|| wm.try_lock_for(PARK_READ_WAIT)).flatten()
+                    else {
+                        return Ok(false);
+                    };
+                    match recovery {
+                        Recovery::RefusedRoute => {
+                            wm.monitors_mut()[0].focus_workspace(1)?;
+                            crate::park::park(hwnd);
+                            Ok(crate::park::is_parked(hwnd))
                         }
-                    })();
-                    let unchanged = raw_bounds(hwnd).is_ok_and(|bounds| bounds == displaced);
-                    let _ = resume.try_send(());
-                    let arrived = callback.recv_timeout(WAIT).is_ok();
-                    let wm_admitted = arrived && wm.try_lock_for(PARK_READ_WAIT).is_some();
-                    let _ = resume_callback.try_send(());
-                    dispatch.join().expect("dispatcher panicked")?;
-                    let pre_resumed = admitted && pre_end.recv_timeout(WAIT) == Ok(true);
-                    let resumed = arrived && callback_end.recv_timeout(WAIT) == Ok(true);
-                    fixture_settled(hwnd)?;
-                    Ok((
-                        admitted && pre_resumed,
-                        unchanged,
-                        newer?,
-                        arrived,
-                        resumed,
-                        wm_admitted,
-                    ))
-                })?;
-            drop(PRE_NATIVE.lock().take());
+                        Recovery::Repark => {
+                            wm.monitors_mut()[0].focus_workspace(0)?;
+                            crate::park::unpark(hwnd);
+                            wm.monitors_mut()[0]
+                                .focused_workspace_mut()
+                                .unwrap()
+                                .latest_layout[0] = later;
+                            // The same placement path used by Workspace::update, not a native test writer.
+                            event.window().set_position(&later, false)?;
+                            Ok(!crate::park::is_parked(hwnd))
+                        }
+                    }
+                })();
+                let unchanged = raw_bounds(hwnd).is_ok_and(|bounds| bounds == displaced);
+                let _ = resume.try_send(());
+                let arrived = callback.recv_timeout(WAIT).is_ok();
+                let wm_admitted = arrived && wm.try_lock_for(PARK_READ_WAIT).is_some();
+                let _ = resume_callback.try_send(());
+                dispatch.join().expect("dispatcher panicked")?;
+                let pre_resumed = admitted && pre_end.recv_timeout(WAIT) == Ok(true);
+                let resumed = arrived && callback_end.recv_timeout(WAIT) == Ok(true);
+                fixture_settled(hwnd)?;
+                Ok((
+                    admitted && pre_resumed,
+                    unchanged,
+                    newer?,
+                    arrived,
+                    resumed,
+                    wm_admitted,
+                ))
+            });
             drop(gate.lock().take());
+            let (admitted, unchanged, newer_accepted, arrived, resumed, wm_admitted) = progress?;
             assert!(
                 admitted && newer_accepted,
                 "new authority was not admitted while recovery was held before native entry"
@@ -2150,6 +2359,11 @@ mod tests {
             gate: GateSlot,
         ) -> eyre::Result<HeldProgress> {
             let _dpi = DpiScope::per_monitor_v2()?;
+            if !newer_placement {
+                // Noncanonical but valid empty journal: even an accidental save of
+                // the same logical entries changes the exact bytes of this witness.
+                std::fs::write(crate::DATA_DIR.join("aether-parked.json"), b"[]\n")?;
+            }
             let journal_before = park_journal()?;
             let slot = Rect {
                 left: 30,
@@ -2380,7 +2594,40 @@ mod tests {
             Ok(progress)
         }
 
-        fn assert_release_liveness(recovery: Recovery, newer_placement: bool) -> eyre::Result<()> {
+        fn assert_release_liveness(
+            test: &str,
+            recovery: Recovery,
+            newer_placement: bool,
+        ) -> eyre::Result<()> {
+            // DATA_DIR is process-owned. Run each journal witness alone, including
+            // the real park/unpark controls, without replacing the production sink
+            // or assuming other fixture families never write it.
+            const CHILD: &str = "AETHERWM_RECOVERY_FIXTURE_CHILD";
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let filter = format!("{module}::{test}");
+            if std::env::var(CHILD).ok().as_deref() != Some(filter.as_str()) {
+                let output = Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        &filter,
+                        "--test-threads=1",
+                        "--format=pretty",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, &filter)
+                    .output()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let passed = format!("test {filter} ... ok");
+                assert!(
+                    output.status.success()
+                        && stdout.contains("1 passed;")
+                        && stdout.lines().any(|line| line == passed),
+                    "isolated recovery fixture {filter} exited {}:\n{stdout}\n{stderr}",
+                    output.status,
+                );
+                return Ok(());
+            }
             let progress = thread::scope(|scope| -> eyre::Result<_> {
                 let (ready, windows) = bounded(1);
                 let (stop, stopping) = bounded(1);
@@ -2417,22 +2664,38 @@ mod tests {
 
         #[test]
         fn modifier_release_repark_keeps_wm_and_park_reader_live() -> eyre::Result<()> {
-            assert_release_liveness(Recovery::Repark, false)
+            assert_release_liveness(
+                "modifier_release_repark_keeps_wm_and_park_reader_live",
+                Recovery::Repark,
+                false,
+            )
         }
 
         #[test]
         fn modifier_release_refused_route_rollback_keeps_wm_live() -> eyre::Result<()> {
-            assert_release_liveness(Recovery::RefusedRoute, false)
+            assert_release_liveness(
+                "modifier_release_refused_route_rollback_keeps_wm_live",
+                Recovery::RefusedRoute,
+                false,
+            )
         }
 
         #[test]
         fn newer_park_orders_after_admitted_route_rollback() -> eyre::Result<()> {
-            assert_release_liveness(Recovery::RefusedRoute, true)
+            assert_release_liveness(
+                "newer_park_orders_after_admitted_route_rollback",
+                Recovery::RefusedRoute,
+                true,
+            )
         }
 
         #[test]
         fn newer_unpark_and_layout_order_after_admitted_repark() -> eyre::Result<()> {
-            assert_release_liveness(Recovery::Repark, true)
+            assert_release_liveness(
+                "newer_unpark_and_layout_order_after_admitted_repark",
+                Recovery::Repark,
+                true,
+            )
         }
     }
 

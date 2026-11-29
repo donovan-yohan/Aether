@@ -8,30 +8,34 @@ type Job = Box<dyn FnOnce() + Send>;
 struct Lane {
     pending: VecDeque<Job>,
     active: bool,
-    animation: Weak<()>,
+    animation: Weak<AnimationTicket>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Animation {
+    ticket: Arc<AnimationTicket>,
+}
+
+struct AnimationTicket {
     hwnd: isize,
-    id: Arc<()>,
 }
 
 static LANES: LazyLock<Mutex<HashMap<isize, Lane>>> = LazyLock::new(Mutex::default);
 
 pub(crate) fn animate(hwnd: isize) -> Animation {
-    let id = Arc::new(());
-    LANES.lock().unwrap().entry(hwnd).or_default().animation = Arc::downgrade(&id);
-    Animation { hwnd, id }
+    let ticket = Arc::new(AnimationTicket { hwnd });
+    LANES.lock().unwrap().entry(hwnd).or_default().animation = Arc::downgrade(&ticket);
+    Animation { ticket }
 }
 
-impl Drop for Animation {
+// Dropping several handles concurrently cannot miss retirement: Arc drops the
+// shared payload exactly once, after the last strong reference is released.
+impl Drop for AnimationTicket {
     fn drop(&mut self) {
         let mut lanes = LANES.lock().unwrap();
         if let Some(lane) = lanes.get(&self.hwnd)
             && !lane.active
-            && lane.animation.as_ptr() == Arc::as_ptr(&self.id)
-            && Arc::strong_count(&self.id) == 1
+            && std::ptr::eq(lane.animation.as_ptr(), self)
         {
             lanes.remove(&self.hwnd);
         }
@@ -57,10 +61,10 @@ fn admit(
 ) -> Option<Job> {
     let mut lanes = LANES.lock().unwrap();
     if let Some(animation) = animation {
-        assert_eq!(hwnd, animation.hwnd);
+        assert_eq!(hwnd, animation.ticket.hwnd);
         if !lanes
             .get(&hwnd)
-            .is_some_and(|lane| lane.animation.as_ptr() == Arc::as_ptr(&animation.id))
+            .is_some_and(|lane| lane.animation.as_ptr() == Arc::as_ptr(&animation.ticket))
         {
             return None;
         }
@@ -355,5 +359,44 @@ mod tests {
         assert_eq!(dispatch(hwnd, true, Some(&fresh), || 2, |_| {}), Some(2));
         drop(fresh);
         assert!(!is_pending(hwnd));
+    }
+
+    #[test]
+    fn concurrent_final_ticket_drops_remove_the_idle_lane() {
+        let hwnd = 22;
+        for _ in 0..128 {
+            let ticket = animate(hwnd);
+            let barrier = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..7 {
+                    let ticket = ticket.clone();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        drop(ticket);
+                    });
+                }
+                barrier.wait();
+                drop(ticket);
+            });
+            assert!(!LANES.lock().unwrap().contains_key(&hwnd));
+        }
+    }
+
+    #[test]
+    fn final_drop_preserves_a_replacement_and_a_busy_lane() {
+        let hwnd = 23;
+        let older = animate(hwnd);
+        let current = animate(hwnd);
+        drop(older);
+        assert!(is_pending(hwnd));
+        let turn = reserve(hwnd, true, || {});
+        // reserve revokes the older animation; a new ticket can arrive before
+        // this reserved write starts. Its last drop must leave the active FIFO.
+        let newest = animate(hwnd);
+        drop((current, newest));
+        assert!(is_pending(hwnd));
+        turn();
+        assert!(!LANES.lock().unwrap().contains_key(&hwnd));
     }
 }

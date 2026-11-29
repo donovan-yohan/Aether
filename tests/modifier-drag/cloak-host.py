@@ -26,14 +26,16 @@ def main():
     win_methods = between(window, "    pub fn hide_with_border(", "    pub fn minimize(")
     cloak_api = between(api, "    pub(crate) fn cloak_window_", "    pub fn minimize_window(")
     submission = between(api, "\nfn submit_placement(", "\nimpl WindowsApi {")
-    source = HARNESS.replace("LANE_PATH", json.dumps(str(SRC / "placement_lane.rs")))
+    # Rust source accepts UTF-8 directly, not JSON's \uNNNN Unicode escapes.
+    lane_path = json.dumps(str(SRC / "placement_lane.rs"), ensure_ascii=False)
+    source = HARNESS.replace("LANE_PATH", lane_path)
     source = source.replace("WINDOW_METHODS", win_methods).replace("CLOAK_API", cloak_api)
     source = source.replace("PLACEMENT_SUBMISSION", submission)
     rustc = ["rustc"] if shutil.which("rustc") else ["rustup", "run", "stable", "rustc"]
     with tempfile.TemporaryDirectory(prefix="aether-cloak-host-") as temp:
         harness = Path(temp) / "cloak.rs"
         binary = Path(temp) / ("cloak-host.exe" if os.name == "nt" else "cloak-host")
-        harness.write_text(source)
+        harness.write_text(source, encoding="utf-8")
         subprocess.run([*rustc, "--edition=2024", "-Dwarnings", "--test", str(harness),
                         "-o", str(binary)], check=True, timeout=30)
         return subprocess.run([str(binary)], timeout=15).returncode

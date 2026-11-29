@@ -266,11 +266,11 @@ pub(crate) struct WindowPlacementAnimation {
 
 // The native writer may run on a different thread (including a different DPI
 // context). Capture these inputs when admitting the work, not on the writer.
-fn native_placement(
+fn native_placement<T>(
     hwnd: isize,
     owner: (u32, u32),
-    write: impl FnOnce() -> eyre::Result<()> + Send + 'static,
-) -> impl FnOnce() -> eyre::Result<()> + Send + 'static {
+    write: impl FnOnce() -> eyre::Result<T> + Send + 'static,
+) -> impl FnOnce() -> eyre::Result<T> + Send + 'static {
     let dpi = unsafe { GetThreadDpiAwarenessContext() }.0 as isize;
     move || {
         let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT(dpi as _)) };
@@ -684,12 +684,15 @@ impl WindowsApi {
         hwnd: isize,
         owner: (u32, u32),
         rect: &Rect,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<Rect> {
         let rect = *rect;
         placement_lane::wait(
             hwnd,
             native_placement(hwnd, owner, move || {
-                Self::position_window_now(hwnd, &rect, false)
+                Self::position_window_now(hwnd, &rect, false)?;
+                // Read the actual (possibly constrained) frame in the same
+                // native turn, before a queued retile can change the answer.
+                Self::window_rect(hwnd)
             }),
         )
     }
@@ -702,15 +705,12 @@ impl WindowsApi {
     pub(crate) fn reserve_park_placement(
         hwnd: isize,
         inline: bool,
-        origin: impl FnOnce() -> Option<(i32, i32)> + Send + 'static,
+        place: impl FnOnce(&dyn Fn(i32, i32) -> eyre::Result<()>) -> eyre::Result<()> + Send + 'static,
         on_error: impl FnOnce() + Send + 'static,
     ) -> impl FnOnce() {
         let owner = Self::window_thread_process_id(hwnd);
         let write = native_placement(hwnd, owner, move || {
-            if let Some((x, y)) = origin() {
-                Self::move_outer_origin_now(hwnd, x, y, false)?;
-            }
-            Ok(())
+            place(&|x, y| Self::move_outer_origin_now(hwnd, x, y, false))
         });
         placement_lane::reserve(hwnd, inline, move || {
             if let Err(error) = write() {
@@ -726,7 +726,7 @@ impl WindowsApi {
         completion: crate::hypr::binds::ModifierDragCompletion,
     ) -> eyre::Result<()> {
         use crate::window_manager_event::ModifierDragKind;
-        let (ModifierDragKind::Move { owner } | ModifierDragKind::Resize { owner }) = completion.1;
+        let (ModifierDragKind::Move { owner } | ModifierDragKind::Resize { owner, .. }) = completion.1;
         enqueue_placement(hwnd, owner, false, None, move || {
             let _completion = completion;
             #[cfg(test)]
