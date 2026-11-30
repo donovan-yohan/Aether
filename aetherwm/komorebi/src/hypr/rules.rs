@@ -433,6 +433,7 @@ fn apply_focus_rule(
         _ => RuleSelection::Move,
     };
     let foreground = WindowsApi::foreground_window().ok();
+    let mut special_placement = None;
     with_selected_rule_target(&mut wm, hwnd, foreground, selection, |wm| {
         match name {
             "workspace" => {
@@ -456,7 +457,7 @@ fn apply_focus_rule(
                         }
                     }
                     Action::MoveToSpecial { name, silent } => {
-                        super::special::move_window(wm, hwnd, &name, silent);
+                        special_placement = super::special::move_window(wm, hwnd, &name, silent);
                     }
                     _ => {}
                 }
@@ -478,7 +479,12 @@ fn apply_focus_rule(
             _ => unreachable!("not a focus-based rule: {name}"),
         }
         Ok(())
-    })
+    })?;
+    drop(wm);
+    if let Some(apply) = special_placement {
+        apply();
+    }
+    Ok(())
 }
 
 fn apply(wm: &Arc<Mutex<WindowManager>>, hwnd: isize) {

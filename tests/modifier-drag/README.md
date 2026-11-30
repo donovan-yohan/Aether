@@ -28,7 +28,9 @@ The mailbox tests also hold a resize preview, queue newer samples, and require t
 
 ## Recovery and placement ordering
 
-Run `python3 tests/modifier-drag/cloak-host.py` for the Explorer cloak regression. It compiles the real Window visibility methods and placement submission against a recording Win32 stand-in and the production per-HWND queue. It holds a preceding placement, exercises canvas-to-special hide/restore in both directions, and checks that ordinary requests run synchronously when idle. It does not run Explorer or check foreground activation.
+Run `python3 tests/modifier-drag/cloak-host.py` for the Explorer cloak and named-special foreground regressions. The fixture runs the actual Window visibility methods, named-special producers and placement adapter against the production per-HWND queue with recorded Win32 calls. It checks restore → layout → foreground attempt, idle caller-thread behavior, and cancellation after hide, move, hide/reopen, a newer named show or a transfer to the canvas. It also hides while the final layout call is held, before the foreground attempt. This does not run Explorer or prove Windows grants foreground.
+
+The canvas push/release fixture starts from a recorded outbound slide home. Re-pushing an existing member keeps that home and leaves the final hide to the slide; release clears the home and a new canvas member cannot inherit one. Moving a named member to the canvas removes its authority to attempt named foreground. Canvas slide activation itself is unchanged and not exercised here.
 
 The Windows runner exercises both held-callback regressions through the single-event dispatcher used by the production listener. Each test requires a matching target `WM_WINDOWPOSCHANGED`, keeps it blocked, and checks unrelated WM admission; repark also checks a different HWND's park-ledger read. It then verifies final bounds, unchanged focus, peers, membership and park journal. The unchanged PR head holds the WM lock for both callbacks and the park ledger for repark.
 

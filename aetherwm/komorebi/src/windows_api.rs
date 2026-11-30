@@ -557,6 +557,36 @@ impl WindowsApi {
         Self::finish_direct_placement(hwnd, layout, top, with_async_window_pos, false)
     }
 
+    /// The named scratchpad's last window: finish its layout behind its restore,
+    /// then attempt foreground only if this is still the current show intent.
+    pub(crate) fn reserve_special_placement(
+        hwnd: isize,
+        layout: Rect,
+        eligible: impl Fn() -> bool + Send + 'static,
+    ) -> impl FnOnce() {
+        let owner = Self::window_thread_process_id(hwnd);
+        let write = native_placement(hwnd, owner, move || {
+            Self::position_window_now(hwnd, &layout, true)?;
+            if !eligible() {
+                return Ok(());
+            }
+            Self::unlock_foreground();
+            // The layout already raised this window. Do not post the general
+            // helper's async SWP_SHOWWINDOW, which could overtake a later hide.
+            if eligible() {
+                unsafe { SetForegroundWindow(HWND(as_ptr!(hwnd))) }
+                    .ok()
+                    .process()?;
+            }
+            Ok(())
+        });
+        placement_lane::reserve(hwnd, true, move || {
+            if let Err(error) = write() {
+                tracing::debug!(hwnd, %error, "named special placement failed");
+            }
+        })
+    }
+
     pub(crate) fn position_window_when_changed(
         hwnd: isize,
         layout: &Rect,
@@ -980,15 +1010,8 @@ impl WindowsApi {
     }
 
     pub fn raise_and_focus_window(hwnd: isize) -> eyre::Result<()> {
-        let event = [INPUT {
-            r#type: INPUT_MOUSE,
-            ..Default::default()
-        }];
-
+        Self::unlock_foreground();
         unsafe {
-            // Send an input event to our own process first so that we pass the
-            // foreground lock check
-            SendInput(&event, size_of::<INPUT>() as i32);
             // Error ignored, as the operation is not always necessary.
             let _ = SetWindowPos(
                 HWND(as_ptr!(hwnd)),
@@ -1004,6 +1027,19 @@ impl WindowsApi {
         }
         .ok()
         .process()
+    }
+
+    fn unlock_foreground() {
+        let event = [INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        }];
+
+        unsafe {
+            // Send an input event to our own process first so that we pass the
+            // foreground lock check
+            SendInput(&event, size_of::<INPUT>() as i32);
+        }
     }
 
     #[allow(dead_code)]
