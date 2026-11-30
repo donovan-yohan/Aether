@@ -2,6 +2,7 @@
 //!
 //! One thread owns a low-level keyboard hook and a low-level mouse hook. The hooks only match binds and
 //! queue work; a worker thread runs the dispatchers (the hooks must return quickly or Windows drops them).
+//! Bounded move and resize workers drain previews before handing button-up to layout.
 //!
 //! - `bind` fires on key down, `bindr` on release, `binde` repeats while held, `bindn` lets the key through,
 //!   `bindm` drags the window under the cursor (movewindow / resizewindow) while the button is held.
@@ -19,6 +20,7 @@ use std::sync::atomic::Ordering;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Foundation::LRESULT;
 use windows::Win32::Foundation::POINT;
@@ -39,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::GA_ROOT;
 use windows::Win32::UI::WindowsAndMessaging::GetAncestor;
 use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
 use windows::Win32::UI::WindowsAndMessaging::HC_ACTION;
+use windows::Win32::UI::WindowsAndMessaging::InternalGetWindowText;
 use windows::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::LLKHF_INJECTED;
 use windows::Win32::UI::WindowsAndMessaging::LLKHF_UP;
@@ -64,10 +67,15 @@ use super::dispatch::Action;
 use super::dispatch::MouseDrag;
 use crate::Window;
 use crate::core::Rect;
+use crate::modifier_drag_route::ModifierRelease;
 use crate::window_manager::WindowManager;
+use crate::window_manager_event::ModifierDragKind;
 use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api::WindowsApi;
 use crate::winevent_listener;
+
+mod drag_motion;
+use drag_motion::{DragGeometry, DragMailbox, DragMotion, Placed};
 
 /// dwExtraInfo of the keys we inject ourselves ("HYPR"); the hook lets them pass untouched
 const MARKER: usize = 0x4859_5052;
@@ -97,22 +105,173 @@ enum Trigger {
 
 enum Job {
     Run(String, String),
-    DragEnd(WindowManagerEvent),
 }
 
 struct Drag {
-    kind: MouseDrag,
     button: u8,
-    hwnd: isize,
-    start: POINT,
-    rect: Rect,
+    mailbox: &'static DragMailbox,
+}
+
+impl Drag {
+    fn begin(
+        kind: MouseDrag,
+        button: u8,
+        hwnd: isize,
+        start: POINT,
+    ) -> color_eyre::Result<Option<Self>> {
+        let owner = WindowsApi::window_thread_process_id(hwnd);
+        // Only the hook can claim a slot; workers can only retire claims. Fence
+        // this HWND across both kinds, including gestures already released.
+        if owner.1 == 0
+            || MOVE_MAILBOXES.iter().chain(&RESIZE_MAILBOXES).any(|slot| slot.owns(hwnd))
+        {
+            return Ok(None);
+        }
+        let geometry = match kind {
+            MouseDrag::Move => {
+                let outer_origin = WindowsApi::window_outer_origin(hwnd)?;
+                DragGeometry::Move { outer_origin: (outer_origin.x, outer_origin.y) }
+            }
+            MouseDrag::Resize => {
+                let frame = WindowsApi::window_rect(hwnd)?;
+                DragGeometry::Resize {
+                    origin: (frame.left, frame.top),
+                    size: (frame.right, frame.bottom),
+                }
+            }
+        };
+        let motion = DragMotion {
+            hwnd,
+            owner,
+            start: (start.x, start.y),
+            geometry,
+        };
+        let slots = match kind {
+            MouseDrag::Move => &MOVE_MAILBOXES,
+            MouseDrag::Resize => &RESIZE_MAILBOXES,
+        };
+        Ok(slots
+            .iter()
+            .find(|slot| slot.begin(motion))
+            .map(|mailbox| Self { button, mailbox }))
+    }
+
+    fn preview(&self, point: POINT) {
+        self.mailbox.preview((point.x, point.y));
+    }
+
+    fn release(self, point: POINT) {
+        let release = RELEASE_WM.get().map_or_else(
+            || ModifierRelease::cancelled((point.x, point.y)),
+            |wm| capture_modifier_release(wm, point),
+        );
+        self.mailbox.release(release);
+    }
+}
+
+pub(crate) fn capture_modifier_release(wm: &Mutex<WindowManager>, point: POINT) -> ModifierRelease {
+    let monitor = WindowsApi::monitor_from_point(point); // No HWND or display enumeration.
+    let point = (point.x, point.y);
+    // Button-up is the only hook path allowed to observe the authoritative WM.
+    // Don't queue a lookup for later: contention may be the very navigation we're fencing.
+    wm.try_lock().map_or_else(
+        || ModifierRelease::cancelled(point),
+        |mut wm| wm.modifier_release_for_monitor(point, monitor),
+    )
+}
+
+fn drag_owner_is_current(drag: DragMotion) -> bool {
+    WindowsApi::window_thread_process_id(drag.hwnd) == drag.owner
+}
+
+fn position_modifier_drag(drag: DragMotion, point: (i32, i32)) -> Result<Placed, ()> {
+    if !drag_owner_is_current(drag) {
+        return Err(());
+    }
+    let (dx, dy) = drag.delta_at(point);
+    match drag.geometry {
+        DragGeometry::Move {
+            outer_origin: (x, y),
+        } => WindowsApi::move_modifier_preview(drag.hwnd, drag.owner, x + dx, y + dy)
+            .map(|()| Placed::Move)
+            .map_err(|_| ()),
+        DragGeometry::Resize {
+            origin: (x, y),
+            size: (width, height),
+        } => {
+            let rect = Rect {
+                left: x,
+                top: y,
+                right: (width + dx).max(120),
+                bottom: (height + dy).max(80),
+            };
+            // No async Win32 post: the WM must see this placement completed before
+            // it can reassert a hidden workspace's park or apply a layout resize.
+            WindowsApi::resize_modifier_preview(drag.hwnd, drag.owner, &rect)
+                .map(|settled| Placed::Resize((settled.right - width, settled.bottom - height)))
+                .map_err(|_| ())
+        }
+    }
+}
+
+fn modifier_drag_end_event(
+    drag: DragMotion,
+    release: ModifierRelease,
+    delta: (i32, i32),
+) -> WindowManagerEvent {
+    let owner = drag.owner;
+    let kind = match drag.geometry {
+        DragGeometry::Move { .. } => ModifierDragKind::Move { owner },
+        DragGeometry::Resize { .. } => ModifierDragKind::Resize { owner, delta },
+    };
+    WindowManagerEvent::ModifierDragEnd(Window::from(drag.hwnd), release, kind)
+}
+
+/// Produce a real settled resize event without installing a hook or publishing to
+/// the process-global listener. The fixture can interpose before WM consumption.
+#[cfg(test)]
+pub(crate) fn fixture_resize_release(
+    window: Window,
+    release: ModifierRelease,
+    sample: Option<(i32, i32)>,
+) -> color_eyre::Result<WindowManagerEvent> {
+    let frame = WindowsApi::window_rect(window.hwnd)?;
+    let drag = DragMotion {
+        hwnd: window.hwnd,
+        owner: WindowsApi::window_thread_process_id(window.hwnd),
+        start: (0, 0),
+        geometry: DragGeometry::Resize {
+            origin: (frame.left, frame.top),
+            size: (frame.right, frame.bottom),
+        },
+    };
+    let mailbox = DragMailbox::new();
+    assert!(mailbox.begin(drag));
+    if let Some(point) = sample {
+        mailbox.preview(point);
+    }
+    mailbox.release(release);
+    let mut event = None;
+    mailbox.process_next(position_modifier_drag, |drag, release, delta| {
+        event = Some(modifier_drag_end_event(drag, release, delta));
+        true
+    });
+    Ok(event.expect("fixture release did not publish"))
 }
 
 static TABLE: RwLock<Vec<Compiled>> = RwLock::new(Vec::new());
 static SUBMAP: RwLock<Option<String>> = RwLock::new(None);
 static MODS: AtomicU8 = AtomicU8::new(0);
 static JOBS: OnceLock<Sender<Job>> = OnceLock::new();
+static RELEASE_WM: OnceLock<Arc<Mutex<WindowManager>>> = OnceLock::new();
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
+// One slot per kind can be draining while another HWND uses the spare. If both
+// are occupied, pass the next press through; never start a worker on the hook.
+const DRAG_SLOTS_PER_KIND: usize = 2;
+static MOVE_MAILBOXES: [DragMailbox; DRAG_SLOTS_PER_KIND] =
+    [const { DragMailbox::new() }; DRAG_SLOTS_PER_KIND];
+static RESIZE_MAILBOXES: [DragMailbox; DRAG_SLOTS_PER_KIND] =
+    [const { DragMailbox::new() }; DRAG_SLOTS_PER_KIND];
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// keys held down (auto-repeat detection, release binds)
 static HELD: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
@@ -120,6 +279,25 @@ static HELD: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 static OTHER_KEY: AtomicBool = AtomicBool::new(false);
 /// buttons whose press we consumed: their release is consumed too
 static EATEN_BUTTONS: AtomicU8 = AtomicU8::new(0);
+
+/// Keep a published drag owned through WM apply or its transferred native
+/// recovery turn. The hook never waits for this acknowledgement.
+pub(crate) struct ModifierDragCompletion(pub(crate) isize, pub(crate) ModifierDragKind);
+
+impl Drop for ModifierDragCompletion {
+    fn drop(&mut self) {
+        let (slots, owner) = match self.1 {
+            ModifierDragKind::Move { owner } => (&MOVE_MAILBOXES, owner),
+            ModifierDragKind::Resize { owner, .. } => (&RESIZE_MAILBOXES, owner),
+        };
+        // Stop at the exact retiring slot. The hook can reuse it immediately.
+        for slot in slots {
+            if slot.complete(self.0, owner) {
+                break;
+            }
+        }
+    }
+}
 
 fn mod_bits(m: &Mods) -> u8 {
     (if m.shift { SHIFT } else { 0 }) | (if m.ctrl { CTRL } else { 0 }) | (if m.alt { ALT } else { 0 }) | (if m.sup { SUPER } else { 0 })
@@ -284,6 +462,7 @@ pub fn start(wm: Arc<Mutex<WindowManager>>) {
     }
     let (tx, rx) = crossbeam_channel::unbounded::<Job>();
     let _ = JOBS.set(tx);
+    let _ = RELEASE_WM.set(Arc::clone(&wm));
     *HELD.lock() = Some(HashSet::new());
 
     std::thread::Builder::new()
@@ -292,13 +471,33 @@ pub fn start(wm: Arc<Mutex<WindowManager>>) {
             for job in rx {
                 match job {
                     Job::Run(dispatcher, arg) => run(&wm, &dispatcher, &arg),
-                    Job::DragEnd(event) => {
-                        let _ = winevent_listener::event_tx().send(event);
-                    }
                 }
             }
         })
         .expect("could not start the keybind worker");
+
+    for (name, mailbox) in [
+        ("hypr-move-worker", &MOVE_MAILBOXES),
+        ("hypr-resize-worker", &RESIZE_MAILBOXES),
+    ]
+    .into_iter()
+    .flat_map(|(name, slots)| slots.iter().map(move |slot| (name, slot)))
+    {
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let events = winevent_listener::event_tx();
+                loop {
+                    mailbox.process_next(position_modifier_drag, |drag, release, delta| {
+                        drag_owner_is_current(drag)
+                            && events
+                                .send(modifier_drag_end_event(drag, release, delta))
+                                .is_ok()
+                    });
+                }
+            })
+            .expect("could not start a modifier drag worker");
+    }
 
     std::thread::Builder::new()
         .name("hypr-binds-hook".into())
@@ -539,8 +738,10 @@ fn draggable(hwnd: isize) -> bool {
         return false;
     }
     let class = WindowsApi::real_window_class_w(hwnd).unwrap_or_default();
+    // Read the cached caption; GetWindowText can send WM_GETTEXT to our own process.
+    let mut caption = [0; 2];
     !matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
-        && !WindowsApi::window_text_w(hwnd).unwrap_or_default().is_empty()
+        && (unsafe { InternalGetWindowText(HWND(hwnd as _), &mut caption) }) > 0
 }
 
 fn root_window_at(pt: POINT) -> isize {
@@ -571,13 +772,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         WM_MOUSEMOVE => {
             let drag = DRAG.lock();
             if let Some(drag) = drag.as_ref() {
-                let dx = info.pt.x - drag.start.x;
-                let dy = info.pt.y - drag.start.y;
-                let rect = match drag.kind {
-                    MouseDrag::Move => Rect { left: drag.rect.left + dx, top: drag.rect.top + dy, ..drag.rect },
-                    MouseDrag::Resize => Rect { right: (drag.rect.right + dx).max(120), bottom: (drag.rect.bottom + dy).max(80), ..drag.rect },
-                };
-                let _ = WindowsApi::position_window_without_waiting(drag.hwnd, &rect, false);
+                drag.preview(info.pt);
             }
         }
         _ if button != 0 && down => {
@@ -585,14 +780,19 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             if let Some(bind) = binds.first() {
                 OTHER_KEY.store(true, Ordering::SeqCst);
                 if bind.flags.mouse {
+                    if DRAG.lock().is_some() {
+                        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+                    }
                     let kind = if bind.dispatcher == "resizewindow" { MouseDrag::Resize } else { MouseDrag::Move };
                     let hwnd = root_window_at(info.pt);
                     if !draggable(hwnd) {
                         // not an app window: let the click through untouched
                         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
                     }
-                    if let Ok(rect) = WindowsApi::window_rect(hwnd) {
-                        *DRAG.lock() = Some(Drag { kind, button, hwnd, start: info.pt, rect });
+                    if let Ok(Some(drag)) = Drag::begin(kind, button, hwnd, info.pt) {
+                        *DRAG.lock() = Some(drag);
+                    } else {
+                        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
                     }
                 } else {
                     queue(bind);
@@ -610,13 +810,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 if drag.as_ref().is_some_and(|d| d.button == button)
                     && let Some(drag) = drag.take()
                 {
-                    if let Some(tx) = JOBS.get() {
-                        let event = WindowManagerEvent::ModifierDragEnd(
-                            Window::from(drag.hwnd),
-                            (info.pt.x, info.pt.y),
-                        );
-                        let _ = tx.send(Job::DragEnd(event));
-                    }
+                    drag.release(info.pt);
                 }
                 return LRESULT(1);
             }
@@ -639,6 +833,201 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modifier_move_drains_stalled_win32_preview_before_exact_drop() -> color_eyre::Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Duration;
+        use crossbeam_channel::{Receiver, RecvTimeoutError, bounded};
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, PM_REMOVE,
+            PeekMessageW, WINDOW_EX_STYLE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        const WAIT: Duration = Duration::from_secs(3);
+        static ARMED: AtomicBool = AtomicBool::new(false);
+        static CHANGES: AtomicUsize = AtomicUsize::new(0);
+        static STALL: OnceLock<(Sender<()>, Receiver<()>)> = OnceLock::new();
+        unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_WINDOWPOSCHANGED
+                && ARMED.load(Ordering::Acquire)
+                && CHANGES.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some((entered, resume)) = STALL.get()
+            {
+                let _ = entered.try_send(());
+                let _ = resume.recv_timeout(WAIT);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let (enter, entered) = bounded(1);
+        let (resume, held) = bounded(1);
+        assert!(STALL.set((enter, held)).is_ok());
+        let (ready, window) = bounded(1);
+        let (stop, stopping) = bounded::<()>(1);
+        let target = thread::spawn(move || -> color_eyre::Result<()> {
+            let module = WindowsApi::module_handle_w()?;
+            let name = w!("AetherStalledModifierMoveTest");
+            WindowsApi::register_class_w(&WNDCLASSW {
+                hInstance: module.into(),
+                lpszClassName: name,
+                lpfnWndProc: Some(proc),
+                ..Default::default()
+            })?;
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0), name, name, WS_OVERLAPPEDWINDOW,
+                    50, 70, 420, 310, None, None, Some(module.into()), None,
+                )?
+            };
+            ARMED.store(true, Ordering::Release);
+            if ready.send(hwnd.0 as isize).is_ok() {
+                let mut msg = MSG::default();
+                while stopping.recv_timeout(Duration::from_millis(1)) == Err(RecvTimeoutError::Timeout) {
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                }
+            }
+            unsafe { DestroyWindow(hwnd)? };
+            Ok(())
+        });
+        let hwnd = window.recv_timeout(WAIT)?;
+        let mut before = RECT::default();
+        unsafe { GetWindowRect(HWND(hwnd as _), &mut before)? };
+        let origin = WindowsApi::window_outer_origin(hwnd)?;
+        let drag = DragMotion {
+            hwnd,
+            owner: WindowsApi::window_thread_process_id(hwnd),
+            start: (50, 70),
+            geometry: DragGeometry::Move { outer_origin: (origin.x, origin.y) },
+        };
+        let mailbox = Arc::new(DragMailbox::new());
+        assert!(mailbox.begin(drag));
+        let worker = Arc::clone(&mailbox);
+        let (returned, first) = bounded(1);
+        let (commit, drop_event) = bounded(1);
+        let producer = thread::spawn(move || {
+            worker.process_next(
+                |drag, point| {
+                    let placed = position_modifier_drag(drag, point);
+                    let _ = returned.send(placed.is_ok());
+                    placed
+                },
+                |_, _, _| panic!("preview committed"),
+            );
+            worker.process_next(position_modifier_drag, |drag, release, delta| {
+                assert_eq!(delta, (0, 0));
+                commit.send((drag.hwnd, release.point, CHANGES.load(Ordering::SeqCst))).is_ok()
+            });
+        });
+        mailbox.preview((51, 71));
+        entered.recv_timeout(WAIT)?;
+        for i in 2..=120 {
+            mailbox.preview((50 + i, 70 - i));
+        }
+        let release = (210, 23);
+        let mut identity = crate::modifier_drag_route::WorkspaceRouteIdentity::default();
+        mailbox.release(ModifierRelease::capture(release, 1, &mut identity));
+        assert_eq!(first.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout));
+        assert_eq!(CHANGES.load(Ordering::SeqCst), 1);
+        resume.send(())?;
+        assert!(first.recv_timeout(WAIT)?);
+        assert_eq!(drop_event.recv_timeout(WAIT)?, (hwnd, release, 2));
+        assert!(mailbox.complete(hwnd, drag.owner));
+        let mut after = RECT::default();
+        unsafe { GetWindowRect(HWND(hwnd as _), &mut after)? };
+        assert_eq!(
+            (after.left, after.top, after.right, after.bottom),
+            (before.left + 160, before.top - 47, before.right + 160, before.bottom - 47)
+        );
+        producer.join().unwrap();
+        stop.send(())?;
+        target.join().unwrap()?;
+        assert!(!drag_owner_is_current(drag));
+        assert!(position_modifier_drag(drag, release).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn modifier_move_positions_the_win32_window_without_recalculating_its_frame()
+    -> color_eyre::Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, WINDOW_EX_STYLE,
+            WM_NCCALCSIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        static FRAME_CALCULATIONS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_NCCALCSIZE {
+                FRAME_CALCULATIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let module = WindowsApi::module_handle_w()?;
+        let name = w!("AetherModifierMoveTest");
+        WindowsApi::register_class_w(&WNDCLASSW {
+            hInstance: module.into(),
+            lpszClassName: name,
+            lpfnWndProc: Some(proc),
+            ..Default::default()
+        })?;
+        let hwnd = TestWindow(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), name, name, WS_OVERLAPPEDWINDOW,
+                50, 70, 420, 310, None, None, Some(module.into()), None,
+            )?
+        });
+        let before = {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(hwnd.0, &mut rect)? };
+            rect
+        };
+        let handle = Window::from(hwnd.0).hwnd;
+        let drag = DragMotion {
+            hwnd: handle,
+            owner: WindowsApi::window_thread_process_id(handle),
+            start: (107, 125),
+            geometry: DragGeometry::Move { outer_origin: (before.left, before.top) },
+        };
+        assert!(
+            FRAME_CALCULATIONS.load(Ordering::Relaxed) > 0,
+            "fixture did not see creation of the native frame"
+        );
+        FRAME_CALCULATIONS.store(0, Ordering::Relaxed);
+        for (dx, dy) in [(70, 40), (94, 63), (110, 97)] {
+            assert_eq!(
+                position_modifier_drag(drag, (drag.start.0 + dx, drag.start.1 + dy)),
+                Ok(Placed::Move)
+            );
+            let mut after = RECT::default();
+            unsafe { GetWindowRect(hwnd.0, &mut after)? };
+            assert_eq!(
+                (after.left, after.top, after.right, after.bottom),
+                (before.left + dx, before.top + dy, before.right + dx, before.bottom + dy)
+            );
+        }
+        assert_eq!(
+            FRAME_CALCULATIONS.load(Ordering::Relaxed), 0,
+            "a move-only modifier drag forced the app to recalculate its window frame"
+        );
+        Ok(())
+    }
 
     #[test]
     fn key_names() {
