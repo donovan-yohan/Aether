@@ -274,6 +274,11 @@ CANVAS_PRODUCERS
     }
 }
 use named_special::{canvas_push, home, is_special, move_active, release, seed_slide, snapshot, toggle};
+mod hypr {
+    pub(crate) mod special {
+        pub(crate) use crate::named_special::ordinary_focus_requested;
+    }
+}
 
 const WATCHDOG: Duration = Duration::from_secs(2);
 
@@ -364,6 +369,23 @@ fn named_show_focuses_only_after_busy_restore_and_layout() {
     assert_eq!(actions(hwnd), [2, 0, LAYOUT, FOCUS], "writes while held: {held:?}");
     assert_eq!(held, [(2, current().id())]);
     assert_ne!(writes(hwnd).last().unwrap().1, current().id());
+}
+
+#[test]
+fn newer_ordinary_focus_keeps_foreground_after_queued_named_layout() {
+    let _test = NAMED_TEST.lock().unwrap_or_else(|err| err.into_inner());
+    let scratchpad = 215;
+    let tile = 216;
+    move_to(scratchpad, "keep tiled focus", true);
+    while_busy(scratchpad, || {
+        toggle(&TEST_WM, "keep tiled focus");
+        WindowsApi::raise_and_focus_window(tile).unwrap();
+        assert_eq!(actions(tile), [RAISE_SHOW, FOCUS]);
+    });
+    assert_eq!(actions(scratchpad), [2, 0, LAYOUT]);
+    toggle(&TEST_WM, "keep tiled focus");
+    toggle(&TEST_WM, "keep tiled focus");
+    assert_eq!(actions(scratchpad), [2, 0, LAYOUT, 2, 0, LAYOUT, FOCUS]);
 }
 
 #[test]

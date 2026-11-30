@@ -37,10 +37,25 @@ struct FocusIntent {
     _ticket: Arc<()>,
 }
 
+struct PendingFocus {
+    ticket: Weak<()>,
+    ordinary_epoch: u64,
+}
+
+impl PendingFocus {
+    fn is_current(&self) -> bool {
+        self.ticket.strong_count() != 0
+            && self.ordinary_epoch == ORDINARY_FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 impl Specials {
-    fn request_focus(&mut self, name: &str, hwnd: isize) -> Weak<()> {
+    fn request_focus(&mut self, name: &str, hwnd: isize) -> PendingFocus {
         let ticket = Arc::new(());
-        let pending = Arc::downgrade(&ticket);
+        let pending = PendingFocus {
+            ticket: Arc::downgrade(&ticket),
+            ordinary_epoch: ORDINARY_FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+        };
         self.focus = Some(FocusIntent {
             name: name.to_owned(),
             hwnd,
@@ -61,6 +76,12 @@ impl Specials {
 
 static SPECIALS: LazyLock<Mutex<Specials>> = LazyLock::new(|| Mutex::new(Specials::default()));
 static SPECIAL_HWNDS: LazyLock<Mutex<HashSet<isize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static ORDINARY_FOCUS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Retire queued scratchpad activation without changing its layout or taking a workspace lock.
+pub(crate) fn ordinary_focus_requested() {
+    ORDINARY_FOCUS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
 
 /// komorebi must leave this window alone (it lives in a special workspace)
 pub fn is_special(hwnd: isize) -> bool {
@@ -81,7 +102,7 @@ fn focused_work_area(wm: &Arc<Mutex<WindowManager>>) -> Option<Rect> {
 
 /// Hyprland draws a special workspace a little inset from the monitor; here: 80% of the work area, centred,
 /// several windows side by side
-fn place(hwnds: &[isize], area: Rect, focus: Weak<()>) -> Option<impl FnOnce() + use<>> {
+fn place(hwnds: &[isize], area: Rect, focus: PendingFocus) -> Option<impl FnOnce() + use<>> {
     let (&last, peers) = hwnds.split_last()?;
     let width = area.right * 8 / 10;
     let height = area.bottom * 8 / 10;
@@ -97,9 +118,7 @@ fn place(hwnds: &[isize], area: Rect, focus: Weak<()>) -> Option<impl FnOnce() +
     Window::from(last).restore();
     // The model publishes and retires the only strong reference. Do not take
     // the special lock on this lane, or extend the ticket across a native call.
-    Some(WindowsApi::reserve_special_placement(last, layout(peers.len()), move || {
-        focus.strong_count() != 0
-    }))
+    Some(WindowsApi::reserve_special_placement(last, layout(peers.len()), move || focus.is_current()))
 }
 
 fn prune(special: &mut Special) {

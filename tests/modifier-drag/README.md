@@ -30,7 +30,7 @@ For same-monitor resize, the real preview reports its settled width/height chang
 
 ## Recovery and placement ordering
 
-Run `python3 tests/modifier-drag/cloak-host.py` for the Explorer cloak and named-special foreground regressions. The fixture runs the actual Window visibility methods, named-special producers and placement adapter against the production per-HWND queue with recorded Win32 calls. It checks restore → layout → foreground attempt, idle caller-thread behavior, and cancellation after hide, move, hide/reopen, a newer named show or a transfer to the canvas. It also hides while the final layout call is held, before the foreground attempt. This does not run Explorer or prove Windows grants foreground.
+Run `python3 tests/modifier-drag/cloak-host.py` for the Explorer cloak and named-special foreground regressions. The fixture runs the actual Window visibility methods, named-special producers and placement adapter against the production per-HWND queue with recorded Win32 calls. It checks restore → layout → foreground attempt, idle caller-thread behavior, and cancellation after hide, move, hide/reopen, a newer named show, ordinary foreground activation, or a transfer to the canvas. It also hides while the final layout call is held, before the foreground attempt. This does not run Explorer or prove Windows grants foreground.
 
 The canvas push/release fixture starts from a recorded outbound slide home. Re-pushing an existing member keeps that home and leaves the final hide to the slide; release clears the home and a new canvas member cannot inherit one. Moving a named member to the canvas removes its authority to attempt named foreground. Canvas slide activation itself is unchanged and not exercised here.
 

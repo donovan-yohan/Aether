@@ -1027,6 +1027,7 @@ impl WindowsApi {
     }
 
     pub fn raise_and_focus_window(hwnd: isize) -> eyre::Result<()> {
+        crate::hypr::special::ordinary_focus_requested();
         Self::unlock_foreground();
         unsafe {
             // Error ignored, as the operation is not always necessary.
