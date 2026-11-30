@@ -17,7 +17,9 @@ StyledRect {
     readonly property int padding: Config.bar.tray.background ? Tokens.padding.medium : Tokens.padding.extraSmall
     readonly property int spacing: Config.bar.tray.background ? Tokens.spacing.medium : Tokens.spacing.extraSmall
 
+    required property string screenName
     property bool expanded
+    signal hintRequested(Item anchor, var content)
 
     readonly property real nonAnimHeight: {
         if (!Config.bar.tray.compact)
@@ -46,6 +48,7 @@ StyledRect {
         spacing: Tokens.spacing.small
 
         opacity: root.expanded || !Config.bar.tray.compact ? 1 : 0
+        enabled: root.expanded || !Config.bar.tray.compact
 
         add: Transition {
             Anim {
@@ -74,13 +77,34 @@ StyledRect {
                 values: SystemTray.items.values.filter(i => i.status !== Status.Passive && !GlobalConfig.bar.tray.hiddenIcons.includes(i.id))
             }
 
-            TrayItem {}
+            TrayItem {
+                id: trayItem
+                menuOpen: contextMenu.visible
+                onModelDataChanged: contextMenu.dismissFor(trayItem)
+                onHintRequested: (anchor, content) => root.hintRequested(anchor, content)
+                onContextRequested: (anchor, item) => contextMenu.showFor(anchor, item, appName)
+            }
         }
 
         Behavior on opacity {
             Anim {
                 type: Anim.DefaultEffects
             }
+        }
+    }
+
+    TrayContextMenu {
+        id: contextMenu
+        Tokens.screen: root.screenName
+
+        onAppMenuRequested: (anchor, item) => {
+            const window = root.QsWindow.window;
+            if (!window || anchor.modelData !== item)
+                return;
+            const point = anchor.mapToItem(null, anchor.width, anchor.height / 2);
+            // Windows supplies a callback, not a readable menu tree. Let its owner
+            // display the real menu instead of treating a middle click as right click.
+            item.display(window, Math.round(point.x), Math.round(point.y));
         }
     }
 
