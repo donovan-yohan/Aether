@@ -36,6 +36,7 @@ use crate::core::LayoutOptions;
 use crate::core::OperationDirection;
 use crate::core::Rect;
 use crate::lockable_sequence::LockableSequence;
+use crate::modifier_drag_route::WorkspaceRouteIdentity;
 use crate::ring::Ring;
 use crate::should_act;
 use crate::stackbar_manager;
@@ -57,6 +58,10 @@ use uds_windows::UnixStream;
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Workspace {
     pub name: Option<String>,
+
+    /// Live modifier-drop incarnation. Moved workspaces keep it; cloned/restored ones do not.
+    #[serde(skip)]
+    pub(crate) drag_route_identity: WorkspaceRouteIdentity,
     pub containers: Ring<Container>,
     pub monocle_container: Option<Container>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,6 +130,7 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             name: None,
+            drag_route_identity: WorkspaceRouteIdentity::default(),
             containers: Ring::default(),
             monocle_container: None,
             maximized_window: None,

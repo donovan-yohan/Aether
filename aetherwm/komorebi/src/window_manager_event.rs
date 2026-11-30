@@ -11,6 +11,19 @@ use crate::window::Window;
 use crate::window::should_act;
 use crate::winevent::WinEvent;
 
+pub use crate::modifier_drag_route::ModifierRelease;
+
+/// Input intent must survive independently of the native rectangle at apply time.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum ModifierDragKind {
+    Move { owner: (u32, u32) },
+    /// Actual width/height changes from the press frame, not cursor deltas.
+    Resize {
+        owner: (u32, u32),
+        delta: (i32, i32),
+    },
+}
+
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "type", content = "content")]
@@ -24,9 +37,9 @@ pub enum WindowManagerEvent {
     Uncloak(WinEvent, Window),
     MoveResizeStart(WinEvent, Window),
     MoveResizeEnd(WinEvent, Window),
-    /// Internal mouse-hook completion. The release point belongs to this event, not the live cursor.
+    /// Internal mouse-hook completion carrying the captured target, or a cancellation to retile.
     #[serde(skip)]
-    ModifierDragEnd(Window, (i32, i32)),
+    ModifierDragEnd(Window, ModifierRelease, ModifierDragKind),
     MouseCapture(WinEvent, Window),
     Manage(Window),
     Unmanage(Window),
@@ -73,8 +86,8 @@ impl Display for WindowManagerEvent {
             Self::MoveResizeEnd(winevent, window) => {
                 write!(f, "MoveResizeEnd (WinEvent: {winevent}, Window: {window})",)
             }
-            Self::ModifierDragEnd(window, (x, y)) => {
-                write!(f, "ModifierDragEnd (Window: {window}, Point: {x}, {y})")
+            Self::ModifierDragEnd(window, release, kind) => {
+                write!(f, "ModifierDragEnd (Window: {window}, Release: {release:?}, Kind: {kind:?})")
             }
             Self::MouseCapture(winevent, window) => {
                 write!(f, "MouseCapture (WinEvent: {winevent}, Window: {window})",)
@@ -101,7 +114,7 @@ impl WindowManagerEvent {
             | Self::Uncloak(_, window)
             | Self::MoveResizeStart(_, window)
             | Self::MoveResizeEnd(_, window)
-            | Self::ModifierDragEnd(window, _)
+            | Self::ModifierDragEnd(window, ..)
             | Self::MouseCapture(_, window)
             | Self::Raise(window)
             | Self::Manage(window)
@@ -125,7 +138,7 @@ impl WindowManagerEvent {
             WindowManagerEvent::Uncloak(_, _) => "Uncloak",
             WindowManagerEvent::MoveResizeStart(_, _) => "MoveResizeStart",
             WindowManagerEvent::MoveResizeEnd(_, _) => "MoveResizeEnd",
-            WindowManagerEvent::ModifierDragEnd(_, _) => "ModifierDragEnd",
+            WindowManagerEvent::ModifierDragEnd(..) => "ModifierDragEnd",
             WindowManagerEvent::MouseCapture(_, _) => "MouseCapture",
             WindowManagerEvent::Manage(_) => "Manage",
             WindowManagerEvent::Unmanage(_) => "Unmanage",
@@ -156,7 +169,7 @@ impl WindowManagerEvent {
 
     pub(crate) fn subscriber_event(self) -> Self {
         match self {
-            Self::ModifierDragEnd(window, _) => Self::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, window),
+            Self::ModifierDragEnd(window, ..) => Self::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, window),
             event => event,
         }
     }

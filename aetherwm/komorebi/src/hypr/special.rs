@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Weak;
 
 use parking_lot::Mutex;
 
@@ -23,8 +24,64 @@ struct Special {
     shown: bool,
 }
 
-static SPECIALS: LazyLock<Mutex<BTreeMap<String, Special>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+#[derive(Default)]
+struct Specials {
+    named: BTreeMap<String, Special>,
+    // Only the latest named show can request foreground, even across HWND lanes.
+    focus: Option<FocusIntent>,
+}
+
+struct FocusIntent {
+    name: String,
+    hwnd: isize,
+    _ticket: Arc<()>,
+}
+
+struct PendingFocus {
+    ticket: Weak<()>,
+    ordinary_epoch: u64,
+}
+
+impl PendingFocus {
+    fn is_current(&self) -> bool {
+        self.ticket.strong_count() != 0
+            && self.ordinary_epoch == ORDINARY_FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Specials {
+    fn request_focus(&mut self, name: &str, hwnd: isize) -> PendingFocus {
+        let ticket = Arc::new(());
+        let pending = PendingFocus {
+            ticket: Arc::downgrade(&ticket),
+            ordinary_epoch: ORDINARY_FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+        };
+        self.focus = Some(FocusIntent {
+            name: name.to_owned(),
+            hwnd,
+            _ticket: ticket,
+        });
+        pending
+    }
+
+    fn remove_hwnd(&mut self, hwnd: isize) {
+        if self.focus.as_ref().is_some_and(|focus| focus.hwnd == hwnd) {
+            self.focus = None;
+        }
+        for special in self.named.values_mut() {
+            special.hwnds.retain(|h| *h != hwnd);
+        }
+    }
+}
+
+static SPECIALS: LazyLock<Mutex<Specials>> = LazyLock::new(|| Mutex::new(Specials::default()));
 static SPECIAL_HWNDS: LazyLock<Mutex<HashSet<isize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static ORDINARY_FOCUS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Retire queued scratchpad activation without changing its layout or taking a workspace lock.
+pub(crate) fn ordinary_focus_requested() {
+    ORDINARY_FOCUS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
 
 /// komorebi must leave this window alone (it lives in a special workspace)
 pub fn is_special(hwnd: isize) -> bool {
@@ -45,24 +102,23 @@ fn focused_work_area(wm: &Arc<Mutex<WindowManager>>) -> Option<Rect> {
 
 /// Hyprland draws a special workspace a little inset from the monitor; here: 80% of the work area, centred,
 /// several windows side by side
-fn place(hwnds: &[isize], area: Rect) {
-    if hwnds.is_empty() {
-        return;
-    }
+fn place(hwnds: &[isize], area: Rect, focus: PendingFocus) -> Option<impl FnOnce() + use<>> {
+    let (&last, peers) = hwnds.split_last()?;
     let width = area.right * 8 / 10;
     let height = area.bottom * 8 / 10;
     let left = area.left + (area.right - width) / 2;
     let top = area.top + (area.bottom - height) / 2;
     let gap = 10;
     let each = (width - gap * (hwnds.len() as i32 - 1)) / hwnds.len() as i32;
-    for (i, hwnd) in hwnds.iter().enumerate() {
-        let rect = Rect { left: left + i as i32 * (each + gap), top, right: each, bottom: height };
-        Window::from(*hwnd).restore();
-        let _ = WindowsApi::position_window(*hwnd, &rect, true, false);
+    let layout = |i| Rect { left: left + i as i32 * (each + gap), top, right: each, bottom: height };
+    for (i, &hwnd) in peers.iter().enumerate() {
+        Window::from(hwnd).restore();
+        let _ = WindowsApi::position_window(hwnd, &layout(i), true, false);
     }
-    if let Some(last) = hwnds.last() {
-        let _ = WindowsApi::raise_and_focus_window(*last);
-    }
+    Window::from(last).restore();
+    // The model publishes and retires the only strong reference. Do not take
+    // the special lock on this lane, or extend the ticket across a native call.
+    Some(WindowsApi::reserve_special_placement(last, layout(peers.len()), move || focus.is_current()))
 }
 
 fn prune(special: &mut Special) {
@@ -84,65 +140,88 @@ fn untile(wm: &mut WindowManager, hwnd: isize) {
 /// `movetoworkspace(silent) special:name` for the active window
 pub fn move_active(wm: &Arc<Mutex<WindowManager>>, name: &str, silent: bool) {
     let Ok(hwnd) = WindowsApi::foreground_window() else { return };
-    move_window(&mut wm.lock(), hwnd, name, silent);
+    let apply = move_window(&mut wm.lock(), hwnd, name, silent);
+    if let Some(apply) = apply {
+        apply();
+    }
 }
 
-pub(super) fn move_window(wm: &mut WindowManager, hwnd: isize, name: &str, silent: bool) {
+/// Commit membership and reserve the final turn; an idle turn starts after WM unlock.
+pub(super) fn move_window(
+    wm: &mut WindowManager,
+    hwnd: isize,
+    name: &str,
+    silent: bool,
+) -> Option<impl FnOnce() + use<>> {
     let name = name_of(name);
     // already in a special workspace: move it between them
-    for special in SPECIALS.lock().values_mut() {
-        special.hwnds.retain(|h| *h != hwnd);
-    }
+    SPECIALS.lock().remove_hwnd(hwnd);
+    canvas_release(hwnd);
     SPECIAL_HWNDS.lock().insert(hwnd);
     untile(wm, hwnd);
 
     let mut specials = SPECIALS.lock();
-    let special = specials.entry(name.clone()).or_default();
+    let special = specials.named.entry(name.clone()).or_default();
     prune(special);
     special.hwnds.push(hwnd);
-    if special.shown || !silent {
+    let apply = if special.shown || !silent {
         // Hyprland shows the special workspace when a window is moved there without `silent`
         special.shown = true;
         let hwnds = special.hwnds.clone();
+        let focus = specials.request_focus(&name, hwnd);
         drop(specials);
-        if let Some(monitor) = wm.focused_monitor() {
-            place(&hwnds, monitor.work_area_size);
-        }
+        wm.focused_monitor()
+            .and_then(|monitor| place(&hwnds, monitor.work_area_size, focus))
     } else {
         Window::from(hwnd).hide();
-    }
+        None
+    };
     tracing::info!("hypr: window {hwnd} -> special:{name}");
+    apply
 }
 
 /// `togglespecialworkspace name`
 pub fn toggle(wm: &Arc<Mutex<WindowManager>>, name: &str) {
     let name = name_of(name);
     let mut specials = SPECIALS.lock();
-    let special = specials.entry(name.clone()).or_default();
+    let special = specials.named.entry(name.clone()).or_default();
     prune(special);
     special.shown = !special.shown;
     let (shown, hwnds) = (special.shown, special.hwnds.clone());
-    drop(specials);
-    if shown {
-        if let Some(area) = focused_work_area(wm) {
-            place(&hwnds, area);
-        }
+    let focus = if shown {
+        hwnds.last().map(|&hwnd| specials.request_focus(&name, hwnd))
     } else {
+        if specials.focus.as_ref().is_some_and(|focus| focus.name == name) {
+            specials.focus = None;
+        }
+        None
+    };
+    drop(specials);
+    tracing::info!("hypr: special:{name} {} ({} windows)", if shown { "shown" } else { "hidden" }, hwnds.len());
+    if let Some(focus) = focus {
+        if let Some(area) = focused_work_area(wm)
+            && let Some(apply) = place(&hwnds, area, focus)
+        {
+            apply();
+        }
+    } else if !shown {
         for hwnd in &hwnds {
             Window::from(*hwnd).hide();
         }
     }
-    tracing::info!("hypr: special:{name} {} ({} windows)", if shown { "shown" } else { "hidden" }, hwnds.len());
 }
 
 /// `movetoworkspace N` on a window that lives in a special workspace: it goes back to tiling
 pub fn release(hwnd: isize) -> bool {
-    if !SPECIAL_HWNDS.lock().remove(&hwnd) {
+    let mut specials = SPECIALS.lock();
+    let mut special_hwnds = SPECIAL_HWNDS.lock();
+    if !special_hwnds.contains(&hwnd) {
         return false;
     }
-    for special in SPECIALS.lock().values_mut() {
-        special.hwnds.retain(|h| *h != hwnd);
-    }
+    specials.remove_hwnd(hwnd);
+    special_hwnds.remove(&hwnd);
+    drop(special_hwnds);
+    drop(specials);
     canvas_release(hwnd);
     let _ = winevent_listener::event_tx().send(WindowManagerEvent::Manage(Window::from(hwnd)));
     true
@@ -150,7 +229,7 @@ pub fn release(hwnd: isize) -> bool {
 
 /// the special workspaces and their windows (for hyprctl workspaces / the IPC)
 pub fn snapshot() -> Vec<(String, Vec<isize>, bool)> {
-    SPECIALS.lock().iter().map(|(n, s)| (n.clone(), s.hwnds.clone(), s.shown)).collect()
+    SPECIALS.lock().named.iter().map(|(n, s)| (n.clone(), s.hwnds.clone(), s.shown)).collect()
 }
 
 // ---------------------------------------------------------------- the infinite canvas (milestone 7)
@@ -240,7 +319,7 @@ fn ensure_desk(canvas: &mut Canvas) {
 
 static SLIDE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// where each canvas window really sits while a slide moves it - a slide started mid-slide knows its home
-static SLIDE_HOME: LazyLock<Mutex<std::collections::HashMap<isize, Rect>>> =
+static SLIDE_HOME: LazyLock<Mutex<std::collections::HashMap<isize, (Rect, u64)>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// slides windows by the focused monitor's width (or height for vertical workspace animations) like the workspace
@@ -259,16 +338,20 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
     let span = if vertical { area.bottom } else { area.right } + 40;
     // forward (to a higher workspace index): the old view leaves to the left / top, the new one comes from the right / bottom
     let sign = if forward { -1 } else { 1 };
+    let canvas = CANVAS.lock();
+    if canvas.shown != into {
+        return; // an older request reached preparation after the scene changed
+    }
     let generation = SLIDE_GEN.fetch_add(1, O::SeqCst) + 1;
-
     let mut homes = SLIDE_HOME.lock();
     // (window, its home, its displacement now - None while it is hidden / parked)
     let rects: Vec<(isize, Rect, Option<i32>)> = hwnds
         .iter()
+        .filter(|h| canvas.hwnds.contains(h))
         .filter_map(|h| {
             let now = WindowsApi::window_rect(*h).ok()?;
             let home = match homes.get(h) {
-                Some(r) => *r,
+                Some((rect, _)) => *rect,
                 None => {
                     let mut r = now;
                     // parked off-screen (no Explorer to cloak with): its real place is the one it goes back to
@@ -279,13 +362,14 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
                     r
                 }
             };
-            homes.insert(*h, home);
+            homes.insert(*h, (home, generation));
             let shown = !crate::park::is_parked(*h) && now.left > -20000 && !crate::HIDDEN_HWNDS.lock().contains(h);
             let current = shown.then(|| if vertical { now.top - home.top } else { now.left - home.left });
             Some((*h, home, current))
         })
         .collect();
     drop(homes);
+    drop(canvas);
     let taking_over = rects.iter().any(|(_, _, c)| c.is_some_and(|d| d != 0));
     let duration = if taking_over { (duration * 6 / 10).max(80) } else { duration };
     let to = if into { 0 } else { sign * span };
@@ -297,12 +381,25 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
             let moved = if vertical { Rect { top: home.top + d, ..*home } } else { Rect { left: home.left + d, ..*home } };
             let _ = WindowsApi::position_window_without_waiting(h, &moved, false);
         };
+        // Pin each geometry admission to its canvas membership, not just the
+        // loop's last observed global clock. Release revokes under this lock
+        // before the HWND can enter ordinary tiling again.
+        let owns = |canvas: &Canvas, h| {
+            canvas.shown == into
+                && canvas.hwnds.contains(&h)
+                && SLIDE_GEN.load(O::SeqCst) == generation
+                && SLIDE_HOME
+                    .lock()
+                    .get(&h)
+                    .is_some_and(|(_, owner)| *owner == generation)
+        };
         if into {
             for (h, home, current) in &rects {
-                if current.is_none() {
+                let canvas = CANVAS.lock();
+                if current.is_none() && owns(&canvas, *h) {
                     crate::park::forget(*h);
                     place(*h, home, from_of(None));
-                    Window::from(*h).restore();
+                    Window::from(*h).restore_with_mode(true, false);
                 }
             }
         }
@@ -313,8 +410,11 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
             let t = (start.elapsed().as_millis() as f64 / duration as f64).min(1.0);
             let e = 1.0 - (1.0 - t).powi(3); // ease out cubic
             for (h, home, current) in &rects {
-                let from = from_of(*current);
-                place(*h, home, from + ((to - from) as f64 * e) as i32);
+                let canvas = CANVAS.lock();
+                if owns(&canvas, *h) {
+                    let from = from_of(*current);
+                    place(*h, home, from + ((to - from) as f64 * e) as i32);
+                }
             }
             if t >= 1.0 {
                 break;
@@ -326,19 +426,26 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
         }
         if !into {
             for (h, home, _) in &rects {
-                Window::from(*h).hide();
-                if crate::park::is_parked(*h) {
-                    crate::park::set_original(*h, home.left, home.top);
-                } else {
-                    let _ = WindowsApi::position_window_without_waiting(*h, home, false);
+                let canvas = CANVAS.lock();
+                if owns(&canvas, *h) {
+                    Window::from(*h).hide_with_mode(true, false);
+                    if crate::park::is_parked(*h) {
+                        crate::park::set_original(*h, home.left, home.top);
+                    } else {
+                        let _ = WindowsApi::position_window_without_waiting(*h, home, false);
+                    }
                 }
             }
         } else if let Some((last, _, _)) = rects.last() {
-            let _ = WindowsApi::raise_and_focus_window(*last);
+            if owns(&CANVAS.lock(), *last) {
+                let _ = WindowsApi::raise_and_focus_window(*last);
+            }
         }
         let mut homes = SLIDE_HOME.lock();
         for (h, _, _) in &rects {
-            homes.remove(h);
+            if homes.get(h).is_some_and(|(_, owner)| *owner == generation) {
+                homes.remove(h);
+            }
         }
     });
 }
@@ -346,17 +453,28 @@ fn slide(wm: &Arc<Mutex<WindowManager>>, hwnds: Vec<isize>, into: bool, forward:
 /// `movetocanvas`: the active window goes onto the canvas
 pub fn canvas_push(wm: &Arc<Mutex<WindowManager>>) {
     let Ok(hwnd) = WindowsApi::foreground_window() else { return };
-    for special in SPECIALS.lock().values_mut() {
-        special.hwnds.retain(|h| *h != hwnd);
-    }
+    SPECIALS.lock().remove_hwnd(hwnd);
     SPECIAL_HWNDS.lock().insert(hwnd);
     untile(&mut wm.lock(), hwnd);
     mark(hwnd, true);
     let mut canvas = CANVAS.lock();
+    let was_member = canvas.hwnds.contains(&hwnd);
     canvas.hwnds.retain(|h| *h != hwnd && WindowsApi::is_window(*h));
+    let active_slide = {
+        let mut homes = SLIDE_HOME.lock();
+        if was_member {
+            let generation = SLIDE_GEN.load(std::sync::atomic::Ordering::SeqCst);
+            homes.get(&hwnd).is_some_and(|(_, owner)| *owner == generation)
+        } else {
+            homes.remove(&hwnd);
+            false
+        }
+    };
     canvas.hwnds.push(hwnd);
     ensure_desk(&mut canvas);
-    if !canvas.shown {
+    // Re-pushing an existing outgoing member must not park it mid-slide. Its
+    // current slide owns the final hide and restores the authoritative home.
+    if !canvas.shown && !active_slide {
         Window::from(hwnd).hide();
     }
     tracing::info!("hypr: window {hwnd} -> canvas");
@@ -432,6 +550,7 @@ fn canvas_release(hwnd: isize) {
     let mut canvas = CANVAS.lock();
     if let Some(pos) = canvas.hwnds.iter().position(|h| *h == hwnd) {
         canvas.hwnds.remove(pos);
+        SLIDE_HOME.lock().remove(&hwnd);
         mark(hwnd, false);
     }
 }

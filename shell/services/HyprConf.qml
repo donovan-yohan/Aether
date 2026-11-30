@@ -1032,7 +1032,8 @@ bind = $mainMod SHIFT, 4, movetoworkspace, 4
 bind = $mainMod SHIFT, 5, movetoworkspace, 5
 
 bind = $mainMod, S, togglespecialworkspace, magic
-bind = $mainMod SHIFT, S, movetoworkspace, special:magic
+# Keep Win+Shift+S for Windows Snipping Tool, even when $mainMod is SUPER.
+bind = ALT SHIFT, S, movetoworkspace, special:magic
 
 # windows that should never tile
 windowrule = float, class:^(Calculator|SnippingTool|Taskmgr)$
