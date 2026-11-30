@@ -25,7 +25,6 @@ use uds_windows::UnixStream;
 
 use crate::animation::ANIMATION_ENABLED_GLOBAL;
 use crate::animation::ANIMATION_ENABLED_PER_ANIMATION;
-use crate::animation::AnimationEngine;
 use crate::core::Arrangement;
 use crate::core::Axis;
 use crate::core::BorderImplementation;
@@ -57,6 +56,7 @@ use crate::container::Container;
 use crate::current_virtual_desktop;
 use crate::load_configuration;
 use crate::monitor::Monitor;
+use crate::quit;
 use crate::ring::Ring;
 use crate::should_act;
 use crate::should_act_individual;
@@ -1367,91 +1367,121 @@ impl WindowManager {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self))]
-    pub fn stop(&mut self, ignore_restore: bool) -> eyre::Result<()> {
-        tracing::info!(
-            "received stop command, restoring all hidden windows and terminating process"
-        );
-
-        let state = &State::from(&*self);
-        std::fs::write(
-            temp_dir().join("komorebi.state.json"),
-            serde_json::to_string_pretty(&state)?,
-        )?;
+    /// Main owns both command and Ctrl-C exit. Ingress never waits under its WM guard.
+    pub fn finish_shutdown(wm: &Mutex<Self>, request: quit::Request, state_path: &Path) {
+        tracing::info!(?request, "shutting down window manager");
+        let (state, windows) = {
+            let wm = wm.lock();
+            quit::begin_final_visibility();
+            (State::from(&*wm), wm.windows_for_restoration())
+        };
+        if let Err(error) = serde_json::to_string_pretty(&state)
+            .map_err(eyre::Report::from)
+            .and_then(|state| std::fs::write(state_path, state).map_err(eyre::Report::from))
+        {
+            tracing::warn!(%error, "could not write shutdown state");
+        }
 
         ANIMATION_ENABLED_PER_ANIMATION.lock().clear();
         ANIMATION_ENABLED_GLOBAL.store(false, Ordering::SeqCst);
-        self.restore_all_windows(ignore_restore)?;
-        AnimationEngine::wait_for_all_animations();
+        let mut restores = quit::Restores::default();
+        // Quit-mode style errors are reported per window and cannot cut off
+        // admission or the settlement of any already-accepted restoration.
+        let _ = Self::restore_windows(windows, request.ignore_restore(), Some(&mut restores));
+        restores.settle(
+            |hwnd| tracing::error!(hwnd, "quit is still waiting for a window restoration turn"),
+            |hwnd| tracing::error!(hwnd, "window restoration writer exited without settling"),
+        );
 
-        if WindowsApi::focus_follows_mouse()? {
-            WindowsApi::disable_focus_follows_mouse()?;
+        if let Err(error) = WindowsApi::focus_follows_mouse().and_then(|enabled| {
+            if enabled {
+                WindowsApi::disable_focus_follows_mouse()?;
+            }
+            Ok(())
+        }) {
+            tracing::warn!(%error, "could not deactivate focus follows mouse at shutdown");
         }
 
-        let sockets = SUBSCRIPTION_SOCKETS.lock();
-        for path in (*sockets).values() {
-            if let Ok(stream) = UnixStream::connect(path) {
-                stream.shutdown(Shutdown::Both)?;
+        let sockets: Vec<_> = SUBSCRIPTION_SOCKETS.lock().values().cloned().collect();
+        for path in sockets {
+            if let Ok(stream) = UnixStream::connect(path)
+                && let Err(error) = stream.shutdown(Shutdown::Both)
+            {
+                tracing::warn!(%error, "could not shut down subscriber socket");
             }
         }
 
-        let socket = DATA_DIR.join("komorebi.sock");
-        let _ = std::fs::remove_file(socket);
+        let _ = std::fs::remove_file(DATA_DIR.join("komorebi.sock"));
+    }
 
-        std::process::exit(0)
+    fn windows_for_restoration(&self) -> Vec<(Window, bool)> {
+        let mut windows = Vec::new();
+        for monitor in self.monitors() {
+            for workspace in monitor.workspaces() {
+                if let Some(monocle) = &workspace.monocle_container {
+                    windows.extend(monocle.windows().iter().map(|&window| (window, true)));
+                }
+                for container in workspace.containers() {
+                    windows.extend(container.windows().iter().map(|&window| (window, false)));
+                }
+            }
+        }
+        windows
     }
 
     #[tracing::instrument(skip(self))]
     pub fn restore_all_windows(&mut self, ignore_restore: bool) -> eyre::Result<()> {
-        tracing::info!("restoring all hidden windows");
+        Self::restore_windows(self.windows_for_restoration(), ignore_restore, None)
+    }
 
-        let no_titlebar = NO_TITLEBAR.lock();
-        let regex_identifiers = REGEX_IDENTIFIERS.lock();
+    fn restore_windows(
+        windows: Vec<(Window, bool)>,
+        ignore_restore: bool,
+        mut quit: Option<&mut quit::Restores>,
+    ) -> eyre::Result<()> {
+        tracing::info!("restoring all hidden windows");
+        let no_titlebar = NO_TITLEBAR.lock().clone();
+        let regex_identifiers = REGEX_IDENTIFIERS.lock().clone();
         let known_transparent_hwnds = transparency_manager::known_hwnds();
         let border_implementation = border_manager::IMPLEMENTATION.load();
-
-        for monitor in self.monitors_mut() {
-            for workspace in monitor.workspaces_mut() {
-                if let Some(monocle) = &workspace.monocle_container {
-                    for window in monocle.windows() {
-                        if matches!(border_implementation, BorderImplementation::Windows) {
-                            window.remove_accent()?;
-                        }
+        for (window, monocle) in windows {
+            let cleanup = || -> eyre::Result<()> {
+                if !monocle {
+                    if should_act(
+                        &window.title().unwrap_or_default(),
+                        &window.exe().unwrap_or_default(),
+                        &window.class().unwrap_or_default(),
+                        &window.path().unwrap_or_default(),
+                        &no_titlebar,
+                        &regex_identifiers,
+                    )
+                    .is_some()
+                    {
+                        window.add_title_bar()?;
+                    }
+                    if known_transparent_hwnds.contains(&window.hwnd) {
+                        window.opaque()?;
                     }
                 }
-
-                for containers in workspace.containers_mut() {
-                    for window in containers.windows_mut() {
-                        let should_remove_titlebar_for_window = should_act(
-                            &window.title().unwrap_or_default(),
-                            &window.exe().unwrap_or_default(),
-                            &window.class().unwrap_or_default(),
-                            &window.path().unwrap_or_default(),
-                            &no_titlebar,
-                            &regex_identifiers,
-                        )
-                        .is_some();
-
-                        if should_remove_titlebar_for_window {
-                            window.add_title_bar()?;
-                        }
-
-                        if known_transparent_hwnds.contains(&window.hwnd) {
-                            window.opaque()?;
-                        }
-
-                        if matches!(border_implementation, BorderImplementation::Windows) {
-                            window.remove_accent()?;
-                        }
-
-                        if !ignore_restore {
-                            window.restore();
-                        }
-                    }
+                if matches!(border_implementation, BorderImplementation::Windows) {
+                    window.remove_accent()?;
+                }
+                Ok(())
+            };
+            if let Err(error) = cleanup() {
+                if quit.is_none() {
+                    return Err(error);
+                }
+                tracing::warn!(hwnd = window.hwnd, %error, "could not restore window decoration");
+            }
+            if !monocle && !ignore_restore {
+                if let Some(restores) = quit.as_deref_mut() {
+                    window.restore_for_quit(restores);
+                } else {
+                    window.restore();
                 }
             }
         }
-
         Ok(())
     }
 

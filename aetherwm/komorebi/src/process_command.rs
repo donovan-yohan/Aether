@@ -215,6 +215,9 @@ impl WindowManager {
         mut reply: impl std::io::Write,
         selected_rule_hwnd: Option<isize>,
     ) -> eyre::Result<()> {
+        if crate::quit::requested() {
+            return Ok(());
+        }
         if let Some(virtual_desktop_id) = &self.virtual_desktop_id
             && let Some(id) = current_virtual_desktop()
             && id != *virtual_desktop_id
@@ -1456,10 +1459,12 @@ impl WindowManager {
                 }
             }
             SocketMessage::Stop => {
-                self.stop(false)?;
+                crate::quit::request(crate::quit::Request::Stop { ignore_restore: false });
+                return Ok(());
             }
             SocketMessage::StopIgnoreRestore => {
-                self.stop(true)?;
+                crate::quit::request(crate::quit::Request::Stop { ignore_restore: true });
+                return Ok(());
             }
             SocketMessage::MonitorIndexPreference(index_preference, left, top, right, bottom) => {
                 let mut monitor_index_preferences = MONITOR_INDEX_PREFERENCES.lock();

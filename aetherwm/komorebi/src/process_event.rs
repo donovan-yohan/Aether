@@ -118,6 +118,9 @@ impl WindowManager {
             }
             _ => None,
         };
+        if crate::quit::requested() {
+            return Ok(());
+        }
         // A workspace switch may have parked this HWND before an already-admitted
         // preview/final placement returned. Both gestures reach here only after their
         // last native write, including a cancelled/failed release. Repair before any

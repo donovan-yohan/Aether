@@ -98,10 +98,10 @@ pub fn is_parked(hwnd: isize) -> bool {
 }
 
 pub fn park(hwnd: isize) {
-    park_with_mode(hwnd, true);
+    reserve_park(hwnd, true)();
 }
 
-pub(crate) fn park_with_mode(hwnd: isize, inline: bool) {
+pub(crate) fn reserve_park(hwnd: isize, inline: bool) -> impl FnOnce() {
     let mut parked = PARKED.lock();
     let origin = Arc::clone(
         parked
@@ -179,7 +179,7 @@ pub(crate) fn park_with_mode(hwnd: isize, inline: bool) {
         },
     );
     drop(parked);
-    run();
+    run
 }
 
 /// Reassert an existing park without creating an entry or replacing its restore point.
@@ -209,38 +209,52 @@ pub fn unpark(hwnd: isize) {
 }
 
 pub(crate) fn unpark_with_mode(hwnd: isize, inline: bool) {
+    if let Some(run) = reserve_unpark(hwnd, inline) {
+        run();
+    }
+}
+
+/// Reserve a new restore or acknowledge an existing one. In either case,
+/// quit can place its completion marker after the accepted restore.
+pub(crate) fn reserve_unpark(hwnd: isize, inline: bool) -> Option<impl FnOnce()> {
     let mut parked = PARKED.lock();
-    let Some(state) = parked.get_mut(&hwnd) else {
-        return;
-    };
-    let Some(origin) = state.active.take().or_else(|| {
+    let state = parked.get_mut(&hwnd)?;
+    let origin = state.active.take().or_else(|| {
         if state.restoring.is_none() {
             state.recovery.clone()
         } else {
             None
         }
-    }) else {
-        return;
+    });
+    let run = if let Some(origin) = origin {
+        state.restoring = Some(Arc::clone(&origin));
+        let failed = Arc::clone(&origin);
+        Some(WindowsApi::reserve_park_placement(
+            hwnd,
+            inline,
+            move |place| {
+                if let Some(((x, y), recovery)) = prepare_restore(hwnd, &origin) {
+                    // Never hold the park ledger through SetWindowPos or its callbacks.
+                    place(x, y)?;
+                    finish_restore(hwnd, &origin, Some(&recovery));
+                } else {
+                    finish_restore(hwnd, &origin, None);
+                }
+                Ok(())
+            },
+            move || finish_restore(hwnd, &failed, None),
+        ))
+    } else if state.restoring.is_some() {
+        None // An earlier caller already owns the actual native turn.
+    } else {
+        return None;
     };
-    state.restoring = Some(Arc::clone(&origin));
-    let failed = Arc::clone(&origin);
-    let run = WindowsApi::reserve_park_placement(
-        hwnd,
-        inline,
-        move |place| {
-            if let Some(((x, y), recovery)) = prepare_restore(hwnd, &origin) {
-                // Never hold the park ledger through SetWindowPos or its callbacks.
-                place(x, y)?;
-                finish_restore(hwnd, &origin, Some(&recovery));
-            } else {
-                finish_restore(hwnd, &origin, None);
-            }
-            Ok(())
-        },
-        move || finish_restore(hwnd, &failed, None),
-    );
     drop(parked);
-    run();
+    Some(move || {
+        if let Some(run) = run {
+            run();
+        }
+    })
 }
 
 fn prepare_restore(hwnd: isize, origin: &ParkOrigin) -> Option<((i32, i32), ParkOrigin)> {

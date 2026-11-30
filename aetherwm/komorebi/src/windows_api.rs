@@ -946,31 +946,48 @@ impl WindowsApi {
     pub fn show_window(hwnd: isize, command: SHOW_WINDOW_CMD) {
         // Restore/minimize/maximize can change the raw rectangle. They must not
         // be left in a native async queue ahead of (or behind) recovery.
-        Self::show_window_with_mode(hwnd, command, true);
+        Self::reserve_show_window(hwnd, command, true)();
     }
 
-    pub(crate) fn show_window_with_mode(hwnd: isize, command: SHOW_WINDOW_CMD, may_inline: bool) {
+    pub(crate) fn reserve_show_window(
+        hwnd: isize,
+        command: SHOW_WINDOW_CMD,
+        may_inline: bool,
+    ) -> impl FnOnce() {
         let inline = may_inline
             && matches!(
                 WINDOW_HANDLING_BEHAVIOUR.load(),
                 WindowHandlingBehaviour::Sync
             );
-        let _ = submit_placement(hwnd, inline, None, move || {
+        Self::reserve_visibility(hwnd, inline, move || {
             // BOOL reports the prior visibility, not operation success.
             unsafe {
                 let _ = ShowWindow(HWND(as_ptr!(hwnd)), command);
             }
-            Ok(())
-        });
+        })
     }
 
-    pub(crate) fn cloak_window_with_mode(hwnd: isize, flags: i32, inline: bool) {
-        // An inline visibility intent cannot overtake an admitted canvas slide
-        // cloak/uncloak. Like other placement writes, it runs inline only if idle.
-        let _ = submit_placement(hwnd, inline, None, move || {
+    pub(crate) fn reserve_cloak_window(hwnd: isize, flags: i32, inline: bool) -> impl FnOnce() {
+        Self::reserve_visibility(hwnd, inline, move || {
             crate::com::SetCloak(HWND(as_ptr!(hwnd)), 1, flags);
+        })
+    }
+
+    fn reserve_visibility(
+        hwnd: isize,
+        inline: bool,
+        write: impl FnOnce() + Send + 'static,
+    ) -> impl FnOnce() {
+        let owner = Self::window_thread_process_id(hwnd);
+        let write = native_placement(hwnd, owner, move || {
+            write();
             Ok(())
         });
+        placement_lane::reserve(hwnd, inline, move || {
+            if let Err(error) = write() {
+                tracing::debug!(hwnd, %error, "native visibility placement failed");
+            }
+        })
     }
 
     pub fn minimize_window(hwnd: isize) {

@@ -25,7 +25,7 @@ def main():
     api = (SRC / "windows_api.rs").read_text()
     special = (SRC / "hypr/special.rs").read_text()
     win_methods = between(window, "    pub fn hide_with_border(", "    pub fn minimize(")
-    cloak_api = between(api, "    pub(crate) fn cloak_window_", "    pub fn minimize_window(")
+    visibility_api = between(api, "    pub(crate) fn reserve_show_window(", "    pub fn minimize_window(")
     submission = between(api, "\nfn submit_placement(", "\nimpl WindowsApi {")
     placement_api = between(api, "    pub fn position_window(", "    pub(crate) fn position_window_when_changed(")
     placement_api += between(api, "    pub(crate) fn finish_direct_placement(", "    /// Nonblocking admission.")
@@ -37,7 +37,8 @@ def main():
     # Rust source accepts UTF-8 directly, not JSON's \uNNNN Unicode escapes.
     lane_path = json.dumps(str(SRC / "placement_lane.rs"), ensure_ascii=False)
     source = HARNESS.replace("LANE_PATH", lane_path)
-    source = source.replace("WINDOW_METHODS", win_methods).replace("CLOAK_API", cloak_api)
+    source = source.replace("QUIT_PATH", json.dumps(str(SRC / "quit.rs"), ensure_ascii=False))
+    source = source.replace("WINDOW_METHODS", win_methods).replace("VISIBILITY_API", visibility_api)
     source = source.replace("PLACEMENT_SUBMISSION", submission)
     source = source.replace("PLACEMENT_API", placement_api).replace("NAMED_SPECIAL", named_special)
     source = source.replace("CANVAS_PRODUCERS", canvas)
@@ -54,6 +55,9 @@ def main():
 HARNESS = r'''
 #[path = LANE_PATH]
 mod placement_lane;
+#[allow(dead_code)]
+#[path = QUIT_PATH]
+mod quit;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -101,9 +105,8 @@ mod com {
 #[allow(unused_imports)]
 use com::SetCloak;
 mod park {
-    pub fn is_parked(_: isize) -> bool { false }
-    pub fn unpark_with_mode(_: isize, _: bool) { panic!("unexpected unpark") }
-    pub fn park_with_mode(_: isize, _: bool) { panic!("unexpected park") }
+    pub fn reserve_unpark(_: isize, _: bool) -> Option<impl FnOnce()> { None::<fn()> }
+    pub fn reserve_park(_: isize, _: bool) -> impl FnOnce() { || panic!("unexpected park") }
 }
 mod border_manager {
     pub fn hide_border(_: isize) {}
@@ -121,11 +124,13 @@ impl<T> Lock<T> {
     }
 }
 #[allow(dead_code)]
+#[derive(Clone, Copy)]
 enum HidingBehaviour { Hide, Minimize, Cloak }
 static HIDING_BEHAVIOUR: Lock<HidingBehaviour> = Lock(Mutex::new(HidingBehaviour::Cloak));
 static HIDDEN_HWNDS: Lock<Vec<isize>> = Lock(Mutex::new(Vec::new()));
 struct Window { hwnd: isize }
 impl From<isize> for Window { fn from(hwnd: isize) -> Self { Self { hwnd } } }
+#[allow(dead_code)] // The quit-specific caller is exercised in quit-host.py.
 impl Window {
     #[allow(dead_code)]
     fn hwnd(&self) -> HWND { HWND(self.hwnd) }
@@ -137,7 +142,6 @@ struct WindowPlacementAnimation { owner: (u32, u32), ticket: placement_lane::Ani
 fn native_placement<F: FnOnce() -> Result<()> + Send + 'static>(_: isize, _: (u32, u32), write: F) -> F { write }
 PLACEMENT_SUBMISSION
 impl WindowsApi {
-    fn show_window_with_mode(_: isize, _: i32, _: bool) { panic!("unexpected ShowWindow") }
     fn window_thread_process_id(_: isize) -> (u32, u32) { (1, 1) }
     fn foreground_window() -> Result<isize> { Ok(FOREGROUND.with(Cell::get)) }
     fn is_window(hwnd: isize) -> bool { hwnd != 0 }
@@ -161,7 +165,7 @@ impl WindowsApi {
         assert!(!maximize);
         Self::position_window_now(hwnd, layout, top)
     }
-CLOAK_API
+VISIBILITY_API
 PLACEMENT_API
 }
 
@@ -197,10 +201,15 @@ mod winevent_listener {
     }
 }
 
-enum WindowHandlingBehaviour { Async }
+#[allow(dead_code)]
+enum WindowHandlingBehaviour { Sync, Async }
 struct Handling;
 impl Handling { fn load(&self) -> WindowHandlingBehaviour { WindowHandlingBehaviour::Async } }
 static WINDOW_HANDLING_BEHAVIOUR: Handling = Handling;
+#[allow(non_camel_case_types)]
+type SHOW_WINDOW_CMD = i32;
+#[allow(non_snake_case)]
+unsafe fn ShowWindow(_: HWND, _: SHOW_WINDOW_CMD) -> bool { panic!("unexpected ShowWindow") }
 
 #[allow(non_snake_case)]
 mod win32 {
