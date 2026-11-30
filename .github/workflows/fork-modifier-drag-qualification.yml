@@ -13,8 +13,8 @@ jobs:
     runs-on: windows-2025-vs2026
     timeout-minutes: 35
     env:
-      SOURCE_SHA: 9cf0b1ae95fd01bcd7eaec7d1894be27d52a5da2
-      SOURCE_TREE: f104b35c817832e19057167e0a6ded414af0756e
+      SOURCE_SHA: 8d1e5a79ae184440b17c02f6760fbfe8e25e18d3
+      SOURCE_TREE: 25f318a0f6f787822f8c68de5f4c479a41e92223
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
       CARGO_BUILD_JOBS: '4'
     steps:
@@ -40,9 +40,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc -Vv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Exercise Explorer cloak intent ordering
+      - name: Exercise placement, foreground, and quit ordering
         shell: pwsh
-        run: python tests/modifier-drag/cloak-host.py
+        run: |
+          foreach ($fixture in @('cloak-host.py', 'admission-host.py', 'quit-host.py', 'placement-persistence-host.py')) {
+            python (Join-Path 'tests/modifier-drag' $fixture)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Execute the native callback, routing, and gesture fixtures
         shell: pwsh
         run: |
@@ -65,6 +69,12 @@ jobs:
           }
           if (@(Get-ChildItem -LiteralPath $root -Force).Count -ne 0) {
             throw 'The fixture did not retire its owned scratch.'
+          }
+          foreach ($name in @('only_native_mouse_resize_reads_live_geometry', 'modifier_move_applies_swap_after_intervening_native_resize')) {
+            $line = '^test process_event::tests::' + $name + ' \.\.\. ok$'
+            if (@(Select-String -LiteralPath $log -Pattern $line).Count -ne 1) {
+              throw "Expected one successful native test: $name"
+            }
           }
       - name: Retain native test output
         if: ${{ always() }}
