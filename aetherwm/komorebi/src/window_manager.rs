@@ -3923,6 +3923,10 @@ impl WindowManager {
         use std::collections::HashSet;
         use std::sync::Arc;
 
+        // Reveal inverses require owner-aware presentation, including after quit refusal.
+        if self.desktop_presentation_owners.is_none() {
+            bail!("desktop reveal requires --hyprland without --niri");
+        }
         if self.is_paused || self.focused_monitor().is_none() {
             return Ok(false);
         }
@@ -4083,9 +4087,7 @@ impl WindowManager {
             return Ok(false);
         };
         let group = Arc::new(GroupVisit::new(visit, routes, input_revision));
-        if self.desktop_presentation_owners.is_some() {
-            crate::desktop_reveal::use_managed_presentation();
-        }
+        crate::desktop_reveal::use_managed_presentation();
         crate::desktop_reveal::route_changed();
         for (index, destination, fresh) in selections {
             let monitor = &mut self.monitors_mut()[index];

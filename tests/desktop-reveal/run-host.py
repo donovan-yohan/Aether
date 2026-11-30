@@ -55,10 +55,17 @@ fn main() {
     assert!(matches!(translate("toggledesktop", "unexpected"), Action::Unsupported(_)));
 }
 ''', "-Awarnings")
+reveal = (root / "desktop_reveal.rs").read_text(encoding="utf-8")
 routing_modules = f'''
 #[path = {literal(root / "modifier_drag_route.rs")}] mod modifier_drag_route;
 #[path = {literal(root / "desktop_foreground.rs")}] mod desktop_foreground;
-#[path = {literal(root / "desktop_reveal.rs")}] mod desktop_reveal;
+mod desktop_reveal {{
+{reveal}
+pub(super) fn reset_opt_in_for_fixture() {{
+    OBSERVE_INPUT.store(false, Ordering::Release);
+    MANAGED_PRESENTATION.store(false, Ordering::Release);
+}}
+}}
 #[path = {literal(root / "desktop_settlement.rs")}] mod desktop_settlement;
 '''
 wm = (root / "window_manager.rs").read_text(encoding="utf-8")
@@ -68,6 +75,12 @@ monitor_focus = monitor[monitor.index("    pub fn focus_workspace("):monitor.ind
 fixture = Path(__file__).with_name("wm-fixture.rs").read_text(encoding="utf-8")
 fixture = fixture.replace("/* WM_POLICY */", wm_policy.replace("    #[tracing::instrument(skip(self))]\n", ""))
 fixture = fixture.replace("/* MONITOR_FOCUS */", monitor_focus)
+commands = (root / "process_command.rs").read_text(encoding="utf-8")
+public_command = commands[commands.index("    pub fn process_command("):
+                          commands.index("    /// Only for a rule whose source selection")]
+raw_start = commands.index("            SocketMessage::ToggleDesktop => {")
+raw_arm = commands[raw_start:commands.index("            SocketMessage::", raw_start + 1)]
+fixture = fixture.replace("/* PUBLIC_COMMAND */", public_command).replace("/* RAW_TOGGLE_ARM */", raw_arm)
 events = (root / "process_event.rs").read_text(encoding="utf-8")
 settled_start = events.index("        if let WindowManagerEvent::DesktopRevealSettled")
 settled_stop = events.index("        let mut modifier_drag_completion", settled_start)

@@ -40,7 +40,8 @@ for Windows. Plan and status: [HYPRLAND-PLAN.md](./HYPRLAND-PLAN.md).
 
 ### Reveal the desktop on all monitors
 
-`toggledesktop` is opt-in. For example, in a personal `hyprland.conf`:
+`toggledesktop` is opt-in and requires `--hyprland` without `--niri`. Classic and Niri modes reject
+this action, including direct `ToggleDesktop` commands. For example, in a personal `hyprland.conf`:
 
 ```ini
 bindd = SUPER, D, Show desktop, toggledesktop

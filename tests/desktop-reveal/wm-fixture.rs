@@ -185,12 +185,21 @@ impl Monitor {
     fn update_workspace_globals(&mut self, _: usize, _: Option<Rect>) {}
     /* MONITOR_FOCUS */
 }
+enum SocketMessage { ToggleDesktop }
 struct WindowManager {
     monitors: Ring<Monitor>,
     is_paused: bool,
     desktop_presentation_owners: Option<()>,
 }
 impl WindowManager {
+    /* PUBLIC_COMMAND */
+    fn process_command_from(&mut self, message: SocketMessage, _: impl std::io::Write,
+                            _: Option<isize>, desktop_input_revision: Option<u64>) -> eyre::Result<()> {
+        match message {
+            /* RAW_TOGGLE_ARM */
+        }
+        Ok(())
+    }
     fn replay_desktop_press(&mut self, revision: u64) -> eyre::Result<()> {
         self.toggle_desktop(Some(revision)).map(|_| ())
     }
@@ -273,6 +282,7 @@ mod animation {
     }
 }
 fn setup() -> WindowManager {
+    desktop_reveal::reset_opt_in_for_fixture();
     hypr::launch_workspace::clear();
     fn room(hwnd: isize) -> Workspace {
         Workspace {
@@ -308,7 +318,7 @@ fn setup() -> WindowManager {
             members: vec![first, second].into(),
         },
         is_paused: false,
-        desktop_presentation_owners: None,
+        desktop_presentation_owners: Some(()),
     }
 }
 fn contents(wm: &WindowManager) -> Vec<Vec<Vec<isize>>> {
@@ -393,20 +403,50 @@ fn initial_hide_failure_on_intact_visit_rolls_back_without_an_extra_press() {
 }
 
 #[test]
-fn managed_presentation_arms_only_on_a_committed_hyprland_reveal() {
+fn raw_toggle_desktop_without_presentation_capability_does_no_work() {
+    // Classic and Niri both lack the configured presentation tracker.
+    let mut wm = setup();
+    wm.desktop_presentation_owners = None;
+    let initial = contents(&wm);
+    let result = wm.process_command(SocketMessage::ToggleDesktop, std::io::sink());
+    assert_eq!(result, Err("desktop reveal requires --hyprland without --niri"),
+               "raw ToggleDesktop admitted an untracked manager: selection {:?}, writes {:?}",
+               selection(&wm), effects());
+    assert_eq!(selection(&wm), (0, 0));
+    assert_eq!(contents(&wm), initial);
+    assert!(effects().is_empty());
+    assert!(!desktop_reveal::observes_app_input());
     assert!(!desktop_reveal::managed_presentation());
-    let mut classic = setup();
-    assert!(classic.toggle_desktop(None).unwrap());
-    assert!(classic.toggle_desktop(None).unwrap());
-    assert!(!desktop_reveal::managed_presentation());
+    assert!(wm.monitors().iter().all(|monitor| monitor.desktop_reveal.visit_id().is_none()
+        && monitor.workspaces().iter().all(|ws| ws.drag_route_identity.get().is_none())));
 
+    // An in-flight visibility turn must not turn this refusal into deferred work.
+    let visit = modifier_drag_route::WorkspaceRouteIdentity::default().capture().unwrap();
+    let mut turns = desktop_settlement::begin(visit, 1, |_| {});
+    // Keep a legitimate queued press as a canary. An empty successful flight
+    // retires without a receipt, so read back this exact prefix instead.
+    assert_eq!(desktop_settlement::defer_press(7), Ok(true));
+    let refused = wm.process_command(SocketMessage::ToggleDesktop, std::io::sink());
+    let turn = turns.pop().unwrap();
+    turn.enter();
+    turn.finish(Visibility::Applied);
+    let (_, failed, presses) = desktop_settlement::take_settled(visit).unwrap();
+    assert!(!failed);
+    assert_eq!(presses, [7], "raw unsupported command changed the existing press queue");
+    assert_eq!(refused, Err("desktop reveal requires --hyprland without --niri"));
+    assert!(!desktop_reveal::observes_app_input());
+}
+
+#[test]
+fn managed_presentation_arms_only_on_a_committed_hyprland_reveal() {
     let mut armed = setup();
-    armed.desktop_presentation_owners = Some(());
+    assert!(!desktop_reveal::managed_presentation());
     armed.is_paused = true;
     assert!(!armed.toggle_desktop(None).unwrap());
     assert!(!desktop_reveal::managed_presentation());
     armed.is_paused = false;
-    assert!(armed.toggle_desktop(None).unwrap());
+    armed.process_command(SocketMessage::ToggleDesktop, std::io::sink()).unwrap();
+    assert_eq!(selection(&armed), (3, 1));
     assert!(desktop_reveal::managed_presentation());
     assert!(armed.toggle_desktop(None).unwrap());
     assert!(desktop_reveal::managed_presentation());
