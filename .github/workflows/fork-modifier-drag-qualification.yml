@@ -13,8 +13,8 @@ jobs:
     runs-on: windows-2025-vs2026
     timeout-minutes: 35
     env:
-      SOURCE_SHA: 8d1e5a79ae184440b17c02f6760fbfe8e25e18d3
-      SOURCE_TREE: 25f318a0f6f787822f8c68de5f4c479a41e92223
+      SOURCE_SHA: b4b04cffec9eef00bfe418b1c8b9e8319a721a07
+      SOURCE_TREE: fedfce264adf55e3d162574b3c5cfc7174944414
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
       CARGO_BUILD_JOBS: '4'
     steps:
