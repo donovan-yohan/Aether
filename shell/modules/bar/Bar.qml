@@ -19,6 +19,12 @@ ColumnLayout {
     required property bool fullscreen
     readonly property int vPadding: Tokens.padding.large
     property Item appHintAnchor
+    property bool trayHintActive: false
+
+    onAppHintAnchorChanged: {
+        if (trayHintActive && !appHintAnchor)
+            updateAppHint(null, null, true);
+    }
 
     readonly property real appHintCenter: {
         const anchor = appHintAnchor;
@@ -36,19 +42,23 @@ ColumnLayout {
         return anchor.mapToItem(root, 0, anchor.height / 2).y;
     }
 
-    function updateAppHint(anchor: Item, content: var): void {
+    function updateAppHint(anchor: Item, content: var, fromTray: bool): void {
         if (!anchor || !content) {
+            if (fromTray !== trayHintActive || (fromTray && appHintAnchor !== anchor))
+                return;
             if (popouts.currentName === "apphint") {
                 // Let the outgoing hint fade at its last position.
                 popouts.currentCenter = popouts.currentCenter;
                 popouts.hasCurrent = false;
             }
+            trayHintActive = false;
             appHintAnchor = null;
             return;
         }
         if (fullscreen || popouts.isDetached)
             return;
 
+        trayHintActive = fromTray;
         appHintAnchor = anchor;
         popouts.appHint = content;
         popouts.currentCenter = Qt.binding(() => root.appHintCenter);
@@ -96,8 +106,15 @@ ColumnLayout {
                 popouts.currentCenter = Qt.binding(() => icon.mapToItem(root, 0, icon.implicitHeight / 2).y);
                 popouts.hasCurrent = true;
             }
-        } else if (id === "tray" && Config.bar.popouts.tray) {
+        } else if (id === "tray" && (Qt.platform.os === "windows" || Config.bar.popouts.tray)) {
             const tray = ch.item as Tray;
+            if (Qt.platform.os === "windows") {
+                // Windows names are owned by the actual hovered delegate. Do not
+                // open the old menu popout when Windows cannot supply a menu tree.
+                if (Config.bar.tray.compact)
+                    tray.expanded = true;
+                return;
+            }
             if (!Config.bar.tray.compact || (tray.expanded && !tray.expandIcon.contains(mapToItem(tray.expandIcon, tray.implicitWidth / 2, y)))) {
                 const index = Math.floor(((y - top - tray.padding * 2 + tray.spacing) / tray.layout.implicitHeight) * tray.items.count);
                 const trayItem = tray.items.itemAt(index);
@@ -186,7 +203,7 @@ ColumnLayout {
                 delegate: EntryWrapper {
                     RunningApps {
                         objectName: "taskbarApps"
-                        onHintRequested: (anchor, content) => root.updateAppHint(anchor, content)
+                        onHintRequested: (anchor, content) => root.updateAppHint(anchor, content, false)
                     }
                 }
             }
@@ -205,6 +222,8 @@ ColumnLayout {
                 delegate: EntryWrapper {
                     Tray {
                         objectName: "taskbarTray"
+                        screenName: root.screen.name
+                        onHintRequested: (anchor, content) => root.updateAppHint(anchor, content, true)
                     }
                 }
             }
