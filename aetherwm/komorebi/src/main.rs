@@ -332,6 +332,9 @@ fn main() -> eyre::Result<()> {
     }
 
     wm.lock().retile_all(false)?;
+    if opts.hyprland && !opts.niri {
+        wm.lock().track_desktop_presentation_owners();
+    }
 
     border_manager::listen_for_notifications(wm.clone());
     stackbar_manager::listen_for_notifications(wm.clone());
@@ -361,7 +364,11 @@ fn main() -> eyre::Result<()> {
         listen_for_movements(wm.clone());
     }
 
-    let request = quit::wait();
-    WindowManager::finish_shutdown(&wm, request, &dumped_state);
-    std::process::exit(request.exit_code());
+    loop {
+        let request = quit::wait();
+        if WindowManager::finish_shutdown(&wm, request, &dumped_state) {
+            komorebi::hypr::settle_launcher_creation_for_quit();
+            std::process::exit(request.exit_code());
+        }
+    }
 }

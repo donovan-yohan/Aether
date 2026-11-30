@@ -62,6 +62,7 @@ qt_add_library(quickshell-windows STATIC
 	system/webapps.cpp
 	system/autostart.cpp
 	system/app_actions.cpp
+	system/temporary_app_launch.cpp
 	system/window_frame.cpp
 	system/caption_skin.cpp
 	system/calendar_ics.cpp

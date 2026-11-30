@@ -109,6 +109,7 @@ Item {
 
             search: root.search
             screenState: root.screenState
+            activateApp: entry => root.content.launchApp(entry, false)
         }
     }
 

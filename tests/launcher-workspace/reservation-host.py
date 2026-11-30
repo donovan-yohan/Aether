@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Run the shipping reservation/load/release routes with held native effects, without Windows."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+args = argparse.ArgumentParser(description=__doc__)
+args.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[2])
+args.add_argument('--retirement', action='store_true', help='run the event-consumer and reversible quit rendezvous')
+options = args.parse_args()
+root = options.source.resolve() / 'aetherwm/komorebi/src'
+
+
+def cut(path, start, end):
+    text = (root / path).read_text()
+    left = text.index(start)
+    right = text.index(end, left + len(start))
+    return text[left:right].rstrip()
+
+
+launcher = 'hypr/launch_workspace.rs'
+launcher_text = (root / launcher).read_text()
+reservation_start = '#[derive(Clone, Copy, PartialEq, Eq)]\nstruct ForegroundWitness' if 'struct ForegroundWitness' in launcher_text else 'fn reserve('
+fixture = Path(__file__).with_name('reservation-fixture.rs').read_text()
+sections = {
+    'POLICY_PATH': json.dumps(str(root / 'hypr/launch_workspace_policy.rs')),
+    'IDENTITY_PATH': json.dumps(str(root / 'modifier_drag_route.rs')),
+    'LOCATION_CODE': cut(launcher, 'fn location(', 'fn reply('),
+    'RESERVATION_CODE': cut(launcher, reservation_start, 'fn placed_window('),
+    'RELEASE_CODE': cut(launcher, '    let released = receive_line(', '    drop(custody);'),
+    'MANAGER_MONITOR': cut('window_manager.rs', '    pub fn focus_monitor(', '    pub fn monitor_idx_from_window('),
+    'MANAGER_WORKSPACE': cut('window_manager.rs', '    pub fn focus_workspace(', '    #[tracing::instrument(skip(self))]\n    pub fn monitor_workspace_index_by_name('),
+    'MONITOR_LOAD': cut('monitor.rs', '    pub fn load_focused_workspace(', '    /// Updates the `globals` field of all workspaces'),
+    'MONITOR_FOCUS': cut('monitor.rs', '    pub fn focus_workspace(', '    pub fn update_focused_workspace('),
+    'WORKSPACE_RESTORE': cut('workspace.rs', '    pub fn restore(', '    pub fn update('),
+    'QUIT_INGRESS': cut('quit.rs', '#[derive(Debug, Clone, Copy, PartialEq, Eq)]', '// Seal ordinary visibility'),
+    'RETIREMENT_FIXTURE': '',
+}
+if options.retirement:
+    event_text = (root / 'process_event.rs').read_text()
+    if '\nfn run_event_loop(' in event_text:
+        listener = cut('process_event.rs', '\nfn run_event_loop(', '\nfn dispatch_event(')
+    else:
+        listener = '''fn run_event_loop(wm: &Mutex<WindowManager>, receiver: crossbeam_channel::Receiver<WindowManagerEvent>,
+                retirements: crossbeam_channel::Receiver<Retirement>, _: crossbeam_channel::Receiver<()>) {
+''' + cut('process_event.rs', '        loop {\n            // Apply already-queued', '    });\n}') + '\n}'
+        listener = listener.replace('dispatch_event(&wm, event)', 'dispatch_event(wm, event)')
+    launcher = (root / 'hypr/launch_workspace.rs').read_text()
+    reopen = cut('window_manager.rs', '            quit::resume_after_failed_restore();', '            return false;')
+    wake = cut('hypr/launch_workspace.rs', 'fn retirement_wake_channel(', 'fn filetime(') if 'fn retirement_wake_channel(' in launcher else '''fn retirement_wake_receiver() -> crossbeam_channel::Receiver<()> { crossbeam_channel::never() }
+pub(crate) fn wake_retirements() {}'''
+    retirement = Path(__file__).with_name('retirement-fixture.rs').read_text()
+    for marker, value in [('ACTUAL_LISTENER', listener), ('REOPEN_AFTER_REFUSAL', reopen), ('RESUME_WAKE', wake)]:
+        assert retirement.count(marker) == 1, marker
+        retirement = retirement.replace(marker, value)
+    sections['RETIREMENT_FIXTURE'] = retirement
+for marker, code in sections.items():
+    assert fixture.count(marker) == 1, marker
+    fixture = fixture.replace(marker, code)
+
+with tempfile.TemporaryDirectory(prefix='launcher-reservation-') as tmp:
+    source = Path(tmp) / 'fixture.rs'
+    binary = Path(tmp) / ('reservation.exe' if os.name == 'nt' else 'reservation')
+    if options.retirement:
+        project = Path(tmp)
+        (project / 'Cargo.toml').write_text(
+            '[package]\nname="aether-retirement-host"\nversion="0.0.0"\nedition="2024"\n'
+            '[lib]\npath="fixture.rs"\n[dependencies]\ncrossbeam-channel="=0.5.15"\ncrossbeam-utils="=0.8.21"\n'
+            '[lints.rust]\nunexpected_cfgs = { level = "warn", check-cfg = ["cfg(retirement_probe)"] }\n'
+        )
+        source.write_text(fixture)
+        env = os.environ | {'RUSTFLAGS': '--cfg retirement_probe', 'CARGO_TARGET_DIR': str(project / 'target')}
+        raise SystemExit(subprocess.run(['cargo', 'test', '--offline', '--manifest-path', str(project / 'Cargo.toml'),
+                                         '--lib', '--', '--test-threads=1', 'retirement::'], env=env, timeout=50).returncode)
+    source.write_text(fixture)
+    compiler = os.environ.get('RUSTC') or shutil.which('rustc')
+    rustc = [compiler] if compiler else ['rustup', 'run', 'stable', 'rustc']
+    subprocess.run([*rustc, '--edition=2024', '--test', str(source), '-o', str(binary)], check=True, timeout=30)
+    subprocess.run([str(binary), '--nocapture', '--test-threads=1', 'schedule::'], check=True, timeout=20)

@@ -40,9 +40,18 @@ pub enum WindowManagerEvent {
     /// Internal mouse-hook completion carrying the captured target, or a cancellation to retile.
     #[serde(skip)]
     ModifierDragEnd(Window, ModifierRelease, ModifierDragKind),
+    /// Internal native visibility settlement, never a window or subscriber event.
+    #[serde(skip)]
+    DesktopRevealSettled(std::num::NonZeroU64),
+    /// Native identity captured at hook ingress; no route is selected here.
+    #[serde(skip)]
+    TopLevelObservation(WinEvent, Window, (u32, u32), u64),
     MouseCapture(WinEvent, Window),
     Manage(Window),
     Unmanage(Window),
+    /// Explicit command, not animated close; retain the native owner across the queue.
+    #[serde(skip)]
+    UnmanageExplicit(Window, (u32, u32)),
     Raise(Window),
     TitleUpdate(WinEvent, Window),
 }
@@ -53,7 +62,7 @@ impl Display for WindowManagerEvent {
             Self::Manage(window) => {
                 write!(f, "Manage (Window: {window})")
             }
-            Self::Unmanage(window) => {
+            Self::Unmanage(window) | Self::UnmanageExplicit(window, _) => {
                 write!(f, "Unmanage (Window: {window})")
             }
             Self::Destroy(winevent, window) => {
@@ -89,6 +98,8 @@ impl Display for WindowManagerEvent {
             Self::ModifierDragEnd(window, release, kind) => {
                 write!(f, "ModifierDragEnd (Window: {window}, Release: {release:?}, Kind: {kind:?})")
             }
+            Self::DesktopRevealSettled(visit) => write!(f, "DesktopRevealSettled ({visit})"),
+            Self::TopLevelObservation(event, window, ..) => write!(f, "{event} (Window: {window})"),
             Self::MouseCapture(winevent, window) => {
                 write!(f, "MouseCapture (WinEvent: {winevent}, Window: {window})",)
             }
@@ -105,6 +116,7 @@ impl Display for WindowManagerEvent {
 impl WindowManagerEvent {
     pub const fn window(self) -> Window {
         match self {
+            Self::DesktopRevealSettled(_) => Window { hwnd: 0 },
             Self::Destroy(_, window)
             | Self::FocusChange(_, window)
             | Self::Hide(_, window)
@@ -115,10 +127,12 @@ impl WindowManagerEvent {
             | Self::MoveResizeStart(_, window)
             | Self::MoveResizeEnd(_, window)
             | Self::ModifierDragEnd(window, ..)
+            | Self::TopLevelObservation(_, window, ..)
             | Self::MouseCapture(_, window)
             | Self::Raise(window)
             | Self::Manage(window)
             | Self::Unmanage(window)
+            | Self::UnmanageExplicit(window, _)
             | Self::TitleUpdate(_, window) => window,
         }
     }
@@ -139,9 +153,12 @@ impl WindowManagerEvent {
             WindowManagerEvent::MoveResizeStart(_, _) => "MoveResizeStart",
             WindowManagerEvent::MoveResizeEnd(_, _) => "MoveResizeEnd",
             WindowManagerEvent::ModifierDragEnd(..) => "ModifierDragEnd",
+            WindowManagerEvent::DesktopRevealSettled(_) => "DesktopRevealSettled",
+            Self::TopLevelObservation(WinEvent::ObjectShow, ..) => "Show",
+            Self::TopLevelObservation(..) => "FocusChange",
             WindowManagerEvent::MouseCapture(_, _) => "MouseCapture",
             WindowManagerEvent::Manage(_) => "Manage",
-            WindowManagerEvent::Unmanage(_) => "Unmanage",
+            WindowManagerEvent::Unmanage(_) | Self::UnmanageExplicit(..) => "Unmanage",
             WindowManagerEvent::Raise(_) => "Raise",
             WindowManagerEvent::TitleUpdate(_, _) => "TitleUpdate",
         }
@@ -162,14 +179,18 @@ impl WindowManagerEvent {
             | WindowManagerEvent::TitleUpdate(event, _) => Some(event.to_string()),
             WindowManagerEvent::Manage(_)
             | WindowManagerEvent::Unmanage(_)
+            | Self::UnmanageExplicit(..)
             | WindowManagerEvent::ModifierDragEnd(..)
+            | WindowManagerEvent::DesktopRevealSettled(_)
             | WindowManagerEvent::Raise(_) => None,
+            Self::TopLevelObservation(event, ..) => Some(event.to_string()),
         }
     }
 
     pub(crate) fn subscriber_event(self) -> Self {
         match self {
             Self::ModifierDragEnd(window, ..) => Self::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, window),
+            Self::UnmanageExplicit(window, _) => Self::Unmanage(window),
             event => event,
         }
     }

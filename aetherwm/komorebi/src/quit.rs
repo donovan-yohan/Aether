@@ -1,7 +1,8 @@
 //! Quit has one owner: the main thread. Ingress only publishes a request.
-use std::sync::OnceLock;
+use crate::desktop_settlement::Visibility;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,19 +29,38 @@ impl Request {
     }
 }
 
-static REQUEST: OnceLock<Request> = OnceLock::new();
+static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+static REQUESTED: Condvar = Condvar::new();
+static CLOSING: AtomicBool = AtomicBool::new(false);
 static FINAL_VISIBILITY: AtomicBool = AtomicBool::new(false);
 
 pub fn request(request: Request) {
-    let _ = REQUEST.set(request);
+    let mut active = REQUEST.lock().unwrap();
+    if active.is_none() {
+        *active = Some(request);
+        CLOSING.store(true, Ordering::Release);
+        REQUESTED.notify_one();
+    }
 }
 
 pub(crate) fn requested() -> bool {
-    REQUEST.get().is_some()
+    CLOSING.load(Ordering::Acquire)
 }
 
 pub fn wait() -> Request {
-    *REQUEST.wait()
+    REQUESTED
+        .wait_while(REQUEST.lock().unwrap(), |request| request.is_none())
+        .unwrap()
+        .unwrap()
+}
+
+// Only the main-thread quit owner may reopen ingress, under the WM lock, and
+// only after every selected native receipt returned. No automatic retry.
+pub(crate) fn resume_after_failed_restore() {
+    let mut request = REQUEST.lock().unwrap();
+    *request = None;
+    FINAL_VISIBILITY.store(false, Ordering::Release);
+    CLOSING.store(false, Ordering::Release);
 }
 
 // Seal ordinary visibility after the main thread gets the WM lock: let any
@@ -59,34 +79,76 @@ pub(crate) fn reset_final_visibility_for_fixture() {
     FINAL_VISIBILITY.store(false, Ordering::Release);
 }
 
+enum Receipt {
+    Ordinary(Receiver<()>),
+    Desktop(Receiver<Visibility>),
+    Retired,
+}
+
 #[derive(Default)]
-pub(crate) struct Restores(Vec<(isize, Receiver<()>)>);
+pub(crate) struct Restores(Vec<(isize, Receipt)>);
 
 impl Restores {
     // Only track HWNDs for which we actually reserved a final visibility turn.
     pub(crate) fn track(&mut self, hwnd: isize) {
-        self.0.push((hwnd, crate::placement_lane::completion(hwnd)));
+        self.0.push((
+            hwnd,
+            Receipt::Ordinary(crate::placement_lane::completion(hwnd)),
+        ));
     }
 
-    pub(crate) fn settle(self, slow: impl Fn(isize), failed: impl Fn(isize)) {
+    pub(crate) fn track_desktop(&mut self, hwnd: isize) -> std::sync::mpsc::Sender<Visibility> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.0.push((hwnd, Receipt::Desktop(receive)));
+        send
+    }
+
+    pub(crate) fn retire_desktop(&mut self, hwnd: isize) {
+        self.0.push((hwnd, Receipt::Retired));
+    }
+
+    pub(crate) fn settle(
+        self,
+        slow: impl Fn(isize),
+        failed: impl Fn(isize),
+        mut desktop: impl FnMut(isize, Visibility),
+    ) -> bool {
+        let mut restored = true;
         for (hwnd, done) in self.0 {
-            let result = match done.recv_timeout(Duration::from_secs(2)) {
-                Ok(()) => continue,
-                Err(RecvTimeoutError::Timeout) => {
-                    slow(hwnd);
-                    // Normal quit deliberately stays open for an unsettled target.
-                    // A forced termination can still abandon native work. Do not
-                    // time out and call an admitted (or entered) restore finished.
-                    done.recv()
+            match done {
+                Receipt::Ordinary(done) => {
+                    if wait_for(done, || slow(hwnd)).is_none() {
+                        failed(hwnd);
+                    }
                 }
-                Err(RecvTimeoutError::Disconnected) => {
-                    failed(hwnd);
-                    continue;
+                Receipt::Retired => desktop(hwnd, Visibility::OwnerRetired),
+                Receipt::Desktop(done) => {
+                    let outcome = wait_for(done, || slow(hwnd));
+                    if let Some(outcome) = outcome {
+                        desktop(hwnd, outcome);
+                    } else {
+                        failed(hwnd);
+                    }
+                    // Unknown result (sender lost) is not permission to exit either.
+                    restored &= matches!(
+                        outcome,
+                        Some(Visibility::Applied | Visibility::OwnerRetired)
+                    );
                 }
-            };
-            if result.is_err() {
-                failed(hwnd);
             }
         }
+        restored
+    }
+}
+
+fn wait_for<T>(done: Receiver<T>, slow: impl FnOnce()) -> Option<T> {
+    match done.recv_timeout(Duration::from_secs(2)) {
+        Ok(result) => Some(result),
+        Err(RecvTimeoutError::Timeout) => {
+            slow();
+            // Do not call an entered, unreturned Win32 turn complete.
+            done.recv().ok()
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
     }
 }

@@ -196,7 +196,7 @@ impl WindowManager {
         message: SocketMessage,
         reply: impl std::io::Write,
     ) -> eyre::Result<()> {
-        self.process_command_from(message, reply, None)
+        self.process_command_from(message, reply, None, None)
     }
 
     /// Only for a rule whose source selection was checked under the same WM lock.
@@ -206,7 +206,11 @@ impl WindowManager {
         hwnd: isize,
     ) -> eyre::Result<()> {
         superseded_workspace_focus(&message);
-        self.process_command_from(message, std::io::sink(), Some(hwnd))
+        self.process_command_from(message, std::io::sink(), Some(hwnd), None)
+    }
+
+    pub(crate) fn replay_desktop_press(&mut self, input_revision: u64) -> eyre::Result<()> {
+        self.process_command_from(SocketMessage::ToggleDesktop, std::io::sink(), None, Some(input_revision))
     }
 
     fn process_command_from(
@@ -214,6 +218,7 @@ impl WindowManager {
         message: SocketMessage,
         mut reply: impl std::io::Write,
         selected_rule_hwnd: Option<isize>,
+        desktop_input_revision: Option<u64>,
     ) -> eyre::Result<()> {
         if crate::quit::requested() {
             return Ok(());
@@ -978,6 +983,7 @@ impl WindowManager {
                     tracing::info!("pausing");
                 }
 
+                self.clear_desktop_reveal();
                 self.is_paused = !self.is_paused;
                 self.retile_all(true)?;
             }
@@ -1188,6 +1194,11 @@ impl WindowManager {
                 );
 
                 self.focus_workspace(workspace_idx)?;
+            }
+            SocketMessage::ToggleDesktop => {
+                if !self.toggle_desktop(desktop_input_revision)? {
+                    return Ok(());
+                }
             }
             SocketMessage::CycleFocusEmptyWorkspace(direction) => {
                 // This is to ensure that even on an empty workspace on a secondary monitor, the
@@ -1832,6 +1843,12 @@ impl WindowManager {
                     // This is equivalent to StaticConfig::postload for this use case
                     StaticConfig::reload(config, &mut wm)?;
 
+                    // Replacement enumerates its own members. Carry the tracking
+                    // mode, not the old HWND/owner map, into the new manager.
+                    if self.desktop_presentation_owners.is_some() {
+                        wm.track_desktop_presentation_owners();
+                    }
+
                     // Set self to the new wm instance
                     *self = wm;
 
@@ -2392,7 +2409,9 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
             | SocketMessage::IdentifyBorderOverflowApplication(_, _) => {}
         };
 
-        self.tidy_dynamic_workspaces();
+        if !matches!(message, SocketMessage::ToggleDesktop) {
+            self.tidy_dynamic_workspaces();
+        }
 
         // Update list of known_hwnds and their monitor/workspace index pair
         self.update_known_hwnds();

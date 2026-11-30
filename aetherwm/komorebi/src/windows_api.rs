@@ -734,13 +734,40 @@ impl WindowsApi {
 
     pub(crate) fn reserve_park_placement(
         hwnd: isize,
+        owner: (u32, u32),
+        stale_repair: bool,
         inline: bool,
         place: impl FnOnce(&dyn Fn(i32, i32) -> eyre::Result<()>) -> eyre::Result<()> + Send + 'static,
         on_error: impl FnOnce() + Send + 'static,
     ) -> impl FnOnce() {
-        let owner = Self::window_thread_process_id(hwnd);
+        let repair = stale_repair.then(|| crate::desktop_reveal::stale_repair_ticket(hwnd, owner));
         let write = native_placement(hwnd, owner, move || {
-            place(&|x, y| Self::move_outer_origin_now(hwnd, x, y, false))
+            if repair
+                .as_ref()
+                .is_some_and(|ticket| !Self::stale_repair_should_run(hwnd, owner, ticket))
+            {
+                // Release any provisional park bookkeeping without moving it.
+                return Err(eyre::eyre!("stale presentation repair vetoed"));
+            }
+            place(&|x, y| {
+                // The ledger callback can wait or persist a row after writer admission.
+                if Self::window_thread_process_id(hwnd) != owner {
+                    return Err(eyre::eyre!("park target changed: {hwnd}"));
+                }
+                let marker = if let Some(ticket) = repair.as_deref() {
+                    if !Self::stale_repair_should_run(hwnd, owner, ticket) {
+                        return Err(eyre::eyre!("stale presentation repair vetoed"));
+                    }
+                    Some(Window::begin_stale_hide_marker(hwnd, owner, ticket)
+                        .ok_or_else(|| eyre::eyre!("stale presentation repair superseded"))?)
+                } else { None };
+                let moved = Self::move_outer_origin_now(hwnd, x, y, false);
+                if let Some(inserted) = marker {
+                    Window::finish_stale_hide_marker(hwnd, owner, inserted,
+                        moved.is_ok() && crate::park::is_physically_parked(hwnd));
+                }
+                moved
+            })
         });
         placement_lane::reserve(hwnd, inline, move || {
             if let Err(error) = write() {
@@ -954,33 +981,222 @@ impl WindowsApi {
         command: SHOW_WINDOW_CMD,
         may_inline: bool,
     ) -> impl FnOnce() {
+        Self::reserve_show_window_owned(hwnd, None, command, may_inline)
+    }
+
+    pub(crate) fn reserve_show_window_owned(
+        hwnd: isize,
+        owner: Option<(u32, u32)>,
+        command: SHOW_WINDOW_CMD,
+        may_inline: bool,
+    ) -> impl FnOnce() {
+        Self::reserve_show_window_with_owner(hwnd, owner, command, may_inline, owner.is_some())
+    }
+
+    pub(crate) fn reserve_show_window_for_owner(
+        hwnd: isize,
+        command: SHOW_WINDOW_CMD,
+        may_inline: bool,
+        owner: Option<(u32, u32)>,
+    ) -> impl FnOnce() {
+        Self::reserve_show_window_with_owner(hwnd, owner, command, may_inline, false)
+    }
+
+    fn reserve_show_window_with_owner(
+        hwnd: isize,
+        owner: Option<(u32, u32)>,
+        command: SHOW_WINDOW_CMD,
+        may_inline: bool,
+        stale_repair: bool,
+    ) -> impl FnOnce() {
         let inline = may_inline
             && matches!(
                 WINDOW_HANDLING_BEHAVIOUR.load(),
                 WindowHandlingBehaviour::Sync
             );
-        Self::reserve_visibility(hwnd, inline, move || {
+        use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+        Self::reserve_visibility(hwnd, owner, inline, stale_repair, move |repair| {
+            let marker = if let Some((owner, ticket)) = repair {
+                let Some(inserted) = Window::begin_stale_hide_marker(hwnd, owner, ticket) else { return; };
+                Some(inserted)
+            } else { None };
             // BOOL reports the prior visibility, not operation success.
             unsafe {
                 let _ = ShowWindow(HWND(as_ptr!(hwnd)), command);
             }
+            if let (Some((owner, _)), Some(inserted)) = (repair, marker) {
+                let applied = if command == SW_MINIMIZE { Self::is_iconic(hwnd) }
+                    else { !Self::is_window_visible(hwnd) };
+                Window::finish_stale_hide_marker(hwnd, owner, inserted, applied);
+            }
         })
     }
 
-    pub(crate) fn reserve_cloak_window(hwnd: isize, flags: i32, inline: bool) -> impl FnOnce() {
-        Self::reserve_visibility(hwnd, inline, move || {
-            crate::com::SetCloak(HWND(as_ptr!(hwnd)), 1, flags);
+    /// Unlike ShowWindow(SW_HIDE/SW_SHOWNORMAL) and parking, this changes only
+    /// visibility. Use the same ordered HWND lane as ordinary visibility.
+    pub(crate) fn reserve_desktop_visibility(
+        hwnd: isize,
+        owner: (u32, u32),
+        show: bool,
+        inline: bool,
+        visit: Option<std::num::NonZeroU64>,
+        turn: Option<crate::desktop_settlement::Turn>,
+        done: impl FnOnce(crate::desktop_settlement::Visibility) + Send + 'static,
+    ) -> impl FnOnce() {
+        Self::reserve_desktop_visibility_guarded(
+            hwnd, owner, show, inline, visit, turn, false, done,
+        )
+    }
+
+    pub(crate) fn reserve_desktop_visibility_guarded(
+        hwnd: isize,
+        owner: (u32, u32),
+        show: bool,
+        inline: bool,
+        visit: Option<std::num::NonZeroU64>,
+        turn: Option<crate::desktop_settlement::Turn>,
+        repair: bool,
+        done: impl FnOnce(crate::desktop_settlement::Visibility) + Send + 'static,
+    ) -> impl FnOnce() {
+        use crate::desktop_settlement::Visibility;
+
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        };
+        let repair = repair.then(|| crate::desktop_reveal::stale_repair_ticket(hwnd, owner));
+        let write = native_placement(hwnd, owner, move || {
+            if repair
+                .as_ref()
+                .is_some_and(|ticket| !Self::stale_repair_should_run(hwnd, owner, ticket))
+            {
+                // This reassert did not hide; the original inverse remains.
+                return Ok(Visibility::Failed);
+            }
+            let foreground_turn = visit.filter(|&id| {
+                crate::desktop_foreground::enter(id, hwnd, Self::foreground_window().ok())
+            });
+            let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+            if Self::window_thread_process_id(hwnd) != owner {
+                if let Some(id) = foreground_turn {
+                    crate::desktop_foreground::finish(id, false, None);
+                }
+                return Ok(Visibility::OwnerRetired);
+            }
+            let result = unsafe {
+                SetWindowPos(
+                    HWND(as_ptr!(hwnd)),
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    visibility
+                        | SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOACTIVATE
+                        | SWP_NOZORDER
+                        | SWP_NOOWNERZORDER,
+                )
+            }
+            .process();
+
+            let applied = result.is_ok() && Self::is_window_visible(hwnd) == show;
+            if let Some(id) = foreground_turn {
+                let after = Self::foreground_window().ok().filter(|&target| {
+                    Self::is_window_visible(target) && WindowManager::desktop_foreground_app(target)
+                });
+                crate::desktop_foreground::finish(id, applied, after);
+            }
+            if Self::window_thread_process_id(hwnd) != owner {
+                return Ok(Visibility::OwnerRetired);
+            }
+            if let Err(error) = result {
+                tracing::warn!(hwnd = hwnd, %error, "desktop reveal visibility failed");
+                Ok(Visibility::Failed)
+            } else if applied {
+                Ok(Visibility::Applied)
+            } else {
+                tracing::warn!(
+                    hwnd = hwnd,
+                    "desktop reveal native write did not reach requested visibility"
+                );
+                Ok(Visibility::Failed)
+            }
+        });
+        placement_lane::reserve(hwnd, inline && turn.is_none(), move || {
+            if let Some(turn) = &turn {
+                turn.enter();
+            }
+            let outcome = write().unwrap_or(Visibility::OwnerRetired);
+            done(outcome);
+            if let Some(turn) = turn {
+                turn.finish(outcome);
+            }
+        })
+    }
+
+    pub(crate) fn reserve_cloak_window_owned(
+        hwnd: isize,
+        owner: Option<(u32, u32)>,
+        flags: i32,
+        inline: bool,
+    ) -> impl FnOnce() {
+        Self::reserve_cloak_window_with_owner(hwnd, owner, flags, inline, owner.is_some())
+    }
+
+    pub(crate) fn reserve_cloak_window_for_owner(
+        hwnd: isize,
+        flags: i32,
+        inline: bool,
+        owner: Option<(u32, u32)>,
+    ) -> impl FnOnce() {
+        Self::reserve_cloak_window_with_owner(hwnd, owner, flags, inline, false)
+    }
+
+    fn reserve_cloak_window_with_owner(
+        hwnd: isize,
+        owner: Option<(u32, u32)>,
+        flags: i32,
+        inline: bool,
+        stale_repair: bool,
+    ) -> impl FnOnce() {
+        Self::reserve_visibility(hwnd, owner, inline, stale_repair, move |repair| {
+            let mut marker = None;
+            crate::com::set_cloak_if(HWND(as_ptr!(hwnd)), 1, flags, || {
+                if let Some((owner, ticket)) = repair {
+                    if !Self::stale_repair_should_run(hwnd, owner, ticket) {
+                        return false;
+                    }
+                    marker = Window::begin_stale_hide_marker(hwnd, owner, ticket);
+                    marker.is_some()
+                } else {
+                    owner.is_none_or(|expected| Self::window_thread_process_id(hwnd) == expected)
+                }
+            });
+            if let (Some((owner, _)), Some(inserted)) = (repair, marker) {
+                Window::finish_stale_hide_marker(hwnd, owner, inserted,
+                    Window::from(hwnd).is_cloaked().unwrap_or(false));
+            }
         })
     }
 
     fn reserve_visibility(
         hwnd: isize,
+        owner: Option<(u32, u32)>,
         inline: bool,
-        write: impl FnOnce() + Send + 'static,
+        stale_repair: bool,
+        write: impl FnOnce(Option<((u32, u32), &std::sync::atomic::AtomicBool)>) + Send + 'static,
     ) -> impl FnOnce() {
-        let owner = Self::window_thread_process_id(hwnd);
+        let owner = owner.unwrap_or_else(|| Self::window_thread_process_id(hwnd));
+        // A launcher inverse owns the same HWND but must not inherit the stale-hide veto.
+        let repair = stale_repair.then(|| crate::desktop_reveal::stale_repair_ticket(hwnd, owner));
         let write = native_placement(hwnd, owner, move || {
-            write();
+            if repair
+                .as_ref()
+                .is_none_or(|ticket| Self::stale_repair_should_run(hwnd, owner, ticket))
+            {
+                write(repair.as_deref().map(|ticket| (owner, ticket)));
+            }
             Ok(())
         });
         placement_lane::reserve(hwnd, inline, move || {
@@ -988,6 +1204,43 @@ impl WindowsApi {
                 tracing::debug!(hwnd, %error, "native visibility placement failed");
             }
         })
+    }
+
+    fn stale_repair_should_run(
+        hwnd: isize,
+        owner: (u32, u32),
+        ticket: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        crate::desktop_reveal::stale_repair_can_run(
+            (hwnd, owner),
+            Some(ticket),
+            Self::live_repair_foreground,
+        ) && Self::window_thread_process_id(hwnd) == owner
+    }
+
+    pub(crate) fn live_repair_foreground() -> crate::desktop_reveal::RepairForeground {
+        use crate::desktop_reveal::RepairForeground;
+
+        let first = Self::foreground_window().ok().filter(|&hwnd| hwnd != 0);
+        let sampled = match first {
+            Some(hwnd) if Self::is_window_visible(hwnd) && !Self::is_iconic(hwnd) => {
+                let owner = Self::window_thread_process_id(hwnd);
+                if owner.0 == 0 || owner.1 == 0 {
+                    RepairForeground::Indeterminate
+                } else {
+                    RepairForeground::Present((hwnd, owner))
+                }
+            }
+            _ => RepairForeground::Absent,
+        };
+        // Even a hidden, minimized or null first read may have lost foreground
+        // to the window we are about to hide. Only a stable pair can authorize it.
+        let second = Self::foreground_window().ok().filter(|&hwnd| hwnd != 0);
+        if first == second {
+            sampled
+        } else {
+            RepairForeground::Indeterminate
+        }
     }
 
     pub fn minimize_window(hwnd: isize) {

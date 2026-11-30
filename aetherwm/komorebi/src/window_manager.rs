@@ -105,6 +105,7 @@ pub struct WindowManager {
     pub uncloack_to_ignore: usize,
     /// Maps each known window hwnd to the (monitor, workspace) index pair managing it
     pub known_hwnds: HashMap<isize, (usize, usize)>,
+    pub(crate) desktop_presentation_owners: Option<HashMap<isize, (u32, u32)>>,
 }
 
 impl AsRef<Self> for WindowManager {
@@ -181,6 +182,7 @@ impl WindowManager {
             already_moved_window_handles: Arc::new(Mutex::new(HashSet::new())),
             uncloack_to_ignore: 0,
             known_hwnds: HashMap::new(),
+            desktop_presentation_owners: None,
         })
     }
 
@@ -805,7 +807,9 @@ impl WindowManager {
     #[tracing::instrument(skip(self))]
     pub fn unmanage_focused_window(&mut self) -> eyre::Result<()> {
         let hwnd = WindowsApi::foreground_window()?;
-        let event = WindowManagerEvent::Unmanage(Window::from(hwnd));
+        let event = WindowManagerEvent::UnmanageExplicit(
+            Window::from(hwnd), WindowsApi::window_thread_process_id(hwnd),
+        );
         Ok(winevent_listener::event_tx().send(event)?)
     }
 
@@ -1368,12 +1372,14 @@ impl WindowManager {
     }
 
     /// Main owns both command and Ctrl-C exit. Ingress never waits under its WM guard.
-    pub fn finish_shutdown(wm: &Mutex<Self>, request: quit::Request, state_path: &Path) {
+    pub fn finish_shutdown(wm: &Mutex<Self>, request: quit::Request, state_path: &Path) -> bool {
         tracing::info!(?request, "shutting down window manager");
-        let (state, windows) = {
+        let (state, windows, animation_policy, global_animation) = {
             let wm = wm.lock();
             quit::begin_final_visibility();
-            (State::from(&*wm), wm.windows_for_restoration())
+            let animation_policy = std::mem::take(&mut *ANIMATION_ENABLED_PER_ANIMATION.lock());
+            let global_animation = ANIMATION_ENABLED_GLOBAL.swap(false, Ordering::SeqCst);
+            (State::from(&*wm), wm.windows_for_restoration(), animation_policy, global_animation)
         };
         if let Err(error) = serde_json::to_string_pretty(&state)
             .map_err(eyre::Report::from)
@@ -1382,17 +1388,67 @@ impl WindowManager {
             tracing::warn!(%error, "could not write shutdown state");
         }
 
-        ANIMATION_ENABLED_PER_ANIMATION.lock().clear();
-        ANIMATION_ENABLED_GLOBAL.store(false, Ordering::SeqCst);
         let mut restores = quit::Restores::default();
-        // Quit-mode style errors are reported per window and cannot cut off
-        // admission or the settlement of any already-accepted restoration.
-        let _ = Self::restore_windows(windows, request.ignore_restore(), Some(&mut restores));
-        restores.settle(
+        // The desktop phase can refuse exit. Leave ordinary visibility and
+        // decoration alone until that phase commits, so rollback is bounded
+        // to the owner-checked desktop inverses rather than every workspace.
+        let desktop = if request.ignore_restore() {
+            Default::default()
+        } else {
+            Window::restore_desktop_orphans(&Default::default(), Some(&mut restores))
+        };
+        let mut shown = std::collections::HashSet::new();
+        let restored = restores.settle(
             |hwnd| tracing::error!(hwnd, "quit is still waiting for a window restoration turn"),
             |hwnd| tracing::error!(hwnd, "window restoration writer exited without settling"),
+            |hwnd, result| match result {
+                crate::desktop_settlement::Visibility::Applied => {
+                    shown.insert(hwnd);
+                    tracing::info!(hwnd, "quit restored desktop-hidden window");
+                }
+                crate::desktop_settlement::Visibility::OwnerRetired =>
+                    tracing::info!(hwnd, "desktop-hidden window owner retired; no restoration needed"),
+                crate::desktop_settlement::Visibility::Failed =>
+                    tracing::error!(hwnd, "quit could not show desktop-hidden window; keeping the inverse for an explicit retry"),
+            },
         );
+        if !restored {
+            let keep_hidden = wm.lock().windows_to_rehide_after_quit();
+            let mut rollback = quit::Restores::default();
+            for hwnd in desktop {
+                Window::from(hwnd).settle_quit_show(
+                    shown.contains(&hwnd), keep_hidden.contains(&hwnd), &mut rollback,
+                );
+            }
+            let _ = rollback.settle(
+                |hwnd| tracing::error!(hwnd, "declined quit is waiting for an inactive window to hide"),
+                |hwnd| tracing::error!(hwnd, "declined quit rollback writer exited without settling"),
+                |hwnd, outcome| {
+                    if outcome == crate::desktop_settlement::Visibility::Failed {
+                        tracing::error!(hwnd, "declined quit could not re-hide inactive window; inverse retained");
+                    }
+                },
+            );
+            let mut wm = wm.lock();
+            crate::desktop_reveal::note_app_input();
+            wm.clear_desktop_reveal();
+            *ANIMATION_ENABLED_PER_ANIMATION.lock() = animation_policy;
+            ANIMATION_ENABLED_GLOBAL.store(global_animation, Ordering::SeqCst);
+            quit::resume_after_failed_restore();
+            crate::hypr::launch_workspace::wake_retirements();
+            return false;
+        }
 
+        let mut ordinary = quit::Restores::default();
+        for hwnd in shown {
+            Window::from(hwnd).settle_quit_show(true, false, &mut ordinary);
+        }
+        let _ = Self::restore_windows(windows, request.ignore_restore(), Some(&mut ordinary), &desktop);
+        let _ = ordinary.settle(
+            |hwnd| tracing::error!(hwnd, "quit is still waiting for a window restoration turn"),
+            |hwnd| tracing::error!(hwnd, "window restoration writer exited without settling"),
+            |_, _| {},
+        );
         if let Err(error) = WindowsApi::focus_follows_mouse().and_then(|enabled| {
             if enabled {
                 WindowsApi::disable_focus_follows_mouse()?;
@@ -1412,6 +1468,17 @@ impl WindowManager {
         }
 
         let _ = std::fs::remove_file(DATA_DIR.join("komorebi.sock"));
+        true
+    }
+
+    fn windows_to_rehide_after_quit(&self) -> std::collections::HashSet<isize> {
+        self.monitors().iter().enumerate().flat_map(|(m, monitor)| {
+            monitor.workspaces().iter().enumerate().flat_map(move |(w, workspace)| {
+                workspace.member_windows().filter_map(move |window| {
+                    self.managed_slot_is_stale(window, (m, w)).then_some(window.hwnd)
+                })
+            })
+        }).collect()
     }
 
     fn windows_for_restoration(&self) -> Vec<(Window, bool)> {
@@ -1424,6 +1491,12 @@ impl WindowManager {
                 for container in workspace.containers() {
                     windows.extend(container.windows().iter().map(|&window| (window, false)));
                 }
+                // These layers normally do not need this restore pass, but a
+                // desktop reveal can have visibility-only custody of them too.
+                windows.extend(workspace.floating_windows().iter().copied()
+                    .chain(workspace.maximized_window)
+                    .filter(|window| window.has_desktop_visibility())
+                    .map(|window| (window, false)));
             }
         }
         windows
@@ -1431,15 +1504,20 @@ impl WindowManager {
 
     #[tracing::instrument(skip(self))]
     pub fn restore_all_windows(&mut self, ignore_restore: bool) -> eyre::Result<()> {
-        Self::restore_windows(self.windows_for_restoration(), ignore_restore, None)
+        Self::restore_windows(self.windows_for_restoration(), ignore_restore, None, &Default::default())
     }
 
     fn restore_windows(
         windows: Vec<(Window, bool)>,
         ignore_restore: bool,
         mut quit: Option<&mut quit::Restores>,
+        desktop_restored: &std::collections::HashSet<isize>,
     ) -> eyre::Result<()> {
         tracing::info!("restoring all hidden windows");
+        if !ignore_restore && quit.is_none() {
+            let managed = windows.iter().map(|(window, _)| window.hwnd).collect();
+            Window::restore_desktop_orphans(&managed, quit.as_deref_mut());
+        }
         let no_titlebar = NO_TITLEBAR.lock().clone();
         let regex_identifiers = REGEX_IDENTIFIERS.lock().clone();
         let known_transparent_hwnds = transparency_manager::known_hwnds();
@@ -1474,7 +1552,9 @@ impl WindowManager {
                 }
                 tracing::warn!(hwnd = window.hwnd, %error, "could not restore window decoration");
             }
-            if !monocle && !ignore_restore {
+            if !ignore_restore && !desktop_restored.contains(&window.hwnd)
+                && (!monocle || window.has_desktop_visibility())
+            {
                 if let Some(restores) = quit.as_deref_mut() {
                     window.restore_for_quit(restores);
                 } else {
@@ -1848,7 +1928,7 @@ impl WindowManager {
             }
 
             if monitor.workspaces().back().is_none_or(|w| !w.is_empty()) {
-                monitor.workspaces_mut().push_back(Workspace::default());
+                monitor.append_dynamic_workspace(Workspace::default());
             }
         }
     }
@@ -3771,17 +3851,341 @@ impl WindowManager {
             .work_area_size)
     }
 
+    pub(crate) fn clear_desktop_reveal(&mut self) {
+        for monitor in self.monitors_mut() {
+            monitor.desktop_reveal.clear();
+        }
+    }
+
+    pub(crate) fn desktop_foreground_app(hwnd: isize) -> bool {
+        hwnd != 0
+            && WindowsApi::desktop_window().ok() != Some(hwnd)
+            && !matches!(
+                Window::from(hwnd).class().as_deref(),
+                Ok("Progman" | "WorkerW" | "SHELLDLL_DefView")
+            )
+    }
+
+    /// Resolve all origins before committing any restore. The marker on each
+    /// live monitor also refuses removed, replaced or newly connected outputs.
+    fn desktop_restore_targets<'a>(
+        &self,
+        group: &'a std::sync::Arc<crate::desktop_reveal::GroupVisit>,
+    ) -> Option<Vec<(usize, usize, &'a [Window])>> {
+        use crate::modifier_drag_route::unique_monitor_index;
+        if self.monitors().len() != group.routes.len() {
+            return None;
+        }
+        let mut restore = Vec::new();
+        for route in &group.routes {
+            let index = unique_monitor_index(
+                self.monitors().iter().map(|monitor| monitor.id),
+                route.monitor,
+            )?;
+            let monitor = &self.monitors()[index];
+            let current = monitor.focused_workspace()?;
+            let reserved = crate::hypr::launch_workspace::reserves_for_launcher;
+            if reserved(current)
+                || !monitor
+                    .desktop_reveal
+                    .group()
+                    .is_some_and(|candidate| std::sync::Arc::ptr_eq(candidate, group))
+                || !current.is_empty()
+                || current.drag_route_identity.get() != Some(route.shown)
+            {
+                return None;
+            }
+            if let Some((origin, windows)) = &route.origin {
+                if crate::hypr::special::overlays_monitor(index, monitor.id)
+                    || crate::animation::workspace::is_switching_workspace(monitor.id)
+                {
+                    return None;
+                }
+                let origin = monitor
+                    .workspaces()
+                    .iter()
+                    .position(|ws| ws.drag_route_identity.get() == Some(*origin))?;
+                if reserved(&monitor.workspaces()[origin]) {
+                    return None;
+                }
+
+                restore.push((index, origin, windows.as_slice()));
+            }
+        }
+        Some(restore)
+    }
+
+    /// One model transaction: preflight every output, commit all selections on
+    /// the same WM lock, then enqueue visibility writes for owned windows only.
+    pub(crate) fn toggle_desktop(&mut self, expected_input: Option<u64>) -> eyre::Result<bool> {
+        use crate::desktop_reveal::{DisplayRoute, GroupVisit};
+        use crate::modifier_drag_route::{WorkspaceRouteIdentity, unique_monitor_index};
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        // Reveal inverses require owner-aware presentation, including after quit refusal.
+        if self.desktop_presentation_owners.is_none() {
+            bail!("desktop reveal requires --hyprland without --niri");
+        }
+        if self.is_paused || self.focused_monitor().is_none() {
+            return Ok(false);
+        }
+        let input_revision = crate::desktop_reveal::input_revision();
+        if expected_input.is_some_and(|expected| expected != input_revision) {
+            return Ok(false);
+        }
+        match crate::desktop_settlement::defer_press(input_revision) {
+            Ok(true) => return Ok(false),
+            Err(_) => { bail!("desktop reveal input queue is full"); }
+            Ok(false) => {}
+        }
+        let foreground_app = WindowsApi::foreground_window().ok().filter(|hwnd| {
+            WindowsApi::is_window_visible(*hwnd) && Self::desktop_foreground_app(*hwnd)
+        });
+        let existing = self
+            .monitors()
+            .iter()
+            .find_map(|monitor| monitor.desktop_reveal.group().cloned());
+        if let Some(group) = existing {
+            if group.unchanged_input(input_revision)
+                && let Some(targets) = self.desktop_restore_targets(&group)
+            {
+                if crate::desktop_foreground::accepts(group.id, foreground_app) == Some(true) {
+                    self.clear_desktop_reveal();
+                    crate::desktop_reveal::route_changed();
+                    for &(monitor_index, origin, _) in &targets {
+                        let monitor = &mut self.monitors_mut()[monitor_index];
+                        monitor.focus_existing_workspace(origin);
+                        crate::animation::workspace::workspace_shown_immediately(
+                            monitor.id, origin,
+                        );
+                    }
+                    *LAST_WORKSPACE_FOCUS.lock() = Some(Instant::now());
+                    let mut restore = Vec::new();
+                    for (monitor_index, workspace_index, windows) in targets {
+                        let origin = &self.monitors()[monitor_index].workspaces()[workspace_index];
+                        restore.extend(windows.iter().copied().filter(|window| origin.contains_window(window.hwnd)));
+                    }
+                    if !restore.is_empty() {
+                        let turns = crate::desktop_settlement::begin_return(group.id, restore.len(), Self::desktop_reveal_wake);
+                        for (window, turn) in restore.into_iter().zip(turns) {
+                            window.restore_for_desktop(Some(turn));
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+            // A new invocation after any invalidation only considers the
+            // workspaces currently shown; old empty outputs stay untouched.
+            self.clear_desktop_reveal();
+        }
+
+        let ids = self
+            .monitors()
+            .iter()
+            .map(|monitor| monitor.id)
+            .collect::<Vec<_>>();
+        if ids
+            .iter()
+            .enumerate()
+            .any(|(index, &id)| unique_monitor_index(ids.iter().copied(), id) != Some(index))
+        {
+            return Ok(false);
+        }
+        let mut routes = Vec::with_capacity(ids.len());
+        let mut selections = Vec::new();
+        let mut hwnds = HashSet::new();
+        for (index, monitor) in self.monitors_mut().iter_mut().enumerate() {
+            let origin_idx = monitor.focused_workspace_idx();
+            let Some(origin) = monitor.focused_workspace() else {
+                return Ok(false);
+            };
+            let reserved = crate::hypr::launch_workspace::reserves_for_launcher;
+            if reserved(origin) {
+                return Ok(false);
+            }
+            if origin.is_empty() {
+                let Some(shown) = monitor.workspaces_mut()[origin_idx]
+                    .drag_route_identity
+                    .capture()
+                else {
+                    return Ok(false);
+                };
+                routes.push(DisplayRoute {
+                    monitor: monitor.id,
+                    shown,
+                    origin: None,
+                });
+                continue;
+            }
+            if crate::hypr::special::overlays_monitor(index, monitor.id)
+                || crate::animation::workspace::is_switching_workspace(monitor.id)
+            {
+                return Ok(false);
+            }
+            let mut windows = Vec::new();
+            for window in origin.member_windows() {
+                let physical = WindowsApi::monitor_from_window(window.hwnd);
+                if window.can_hide_for_desktop(physical) {
+                    if !ids.contains(&physical) || !hwnds.insert(window.hwnd) {
+                        return Ok(false);
+                    }
+                    windows.push(window);
+                }
+            }
+            if windows.is_empty() {
+                return Ok(false);
+            }
+            let allowed = |slot| {
+                slot < crate::hypr::ipc::IDS_PER_MONITOR
+                    && !crate::hypr::rules::opens_on_empty(crate::hypr::ipc::workspace_id(
+                        index, slot,
+                    ))
+            };
+            let append = monitor.new_workspace_idx();
+            let existing =
+                monitor.workspaces().iter().enumerate().find_map(|(slot, ws)| {
+                    (allowed(slot) && ws.is_empty() && !reserved(ws)).then_some(slot)
+                });
+            let (destination, mut fresh) = if let Some(slot) = existing {
+                (slot, None)
+            } else if allowed(append)
+                && !monitor.workspace_names.contains_key(&append)
+                && !crate::hypr::rules::has_workspace_rule(crate::hypr::ipc::workspace_id(
+                    index, append,
+                ))
+            {
+                (append, Some(Workspace::default()))
+            } else {
+                return Ok(false);
+            };
+            let Some(origin) = monitor.workspaces_mut()[origin_idx]
+                .drag_route_identity
+                .capture()
+            else {
+                return Ok(false);
+            };
+            let identity = if let Some(ws) = fresh.as_mut() {
+                &mut ws.drag_route_identity
+            } else {
+                &mut monitor.workspaces_mut()[destination].drag_route_identity
+            };
+            let Some(shown) = identity.capture() else {
+                return Ok(false);
+            };
+            routes.push(DisplayRoute {
+                monitor: monitor.id,
+                shown,
+                origin: Some((origin, windows)),
+            });
+            selections.push((index, destination, fresh));
+        }
+        if selections.is_empty() {
+            return Ok(false);
+        }
+        let Some(visit) = WorkspaceRouteIdentity::default().capture() else {
+            return Ok(false);
+        };
+        let group = Arc::new(GroupVisit::new(visit, routes, input_revision));
+        crate::desktop_reveal::use_managed_presentation();
+        crate::desktop_reveal::route_changed();
+        for (index, destination, fresh) in selections {
+            let monitor = &mut self.monitors_mut()[index];
+            if let Some(workspace) = fresh {
+                monitor.append_dynamic_workspace(workspace);
+            }
+            monitor.focus_existing_workspace(destination);
+            crate::animation::workspace::workspace_shown_immediately(monitor.id, destination);
+        }
+        *LAST_WORKSPACE_FOCUS.lock() = Some(Instant::now());
+        crate::desktop_foreground::start(visit, foreground_app);
+        for monitor in self.monitors_mut() {
+            monitor.desktop_reveal.begin(&group);
+        }
+        let mut windows = group
+            .routes
+            .iter()
+            .filter_map(|route| route.origin.as_ref())
+            .flat_map(|(_, windows)| windows.iter().copied())
+            .collect::<Vec<_>>();
+        // Actual native turns, not just submissions, are sequenced. Try the
+        // starting foreground last so USER has fewer fallback candidates.
+        windows.sort_by_key(|window| Some(window.hwnd) == foreground_app);
+        let turns = crate::desktop_settlement::begin(visit, windows.len(), Self::desktop_reveal_wake);
+        for (window, turn) in windows.into_iter().zip(turns) {
+            window.hide_for_desktop(Some(visit), Some(turn));
+        }
+        Ok(true)
+    }
+
+    fn desktop_reveal_wake(visit: std::num::NonZeroU64) {
+        let _ = crate::winevent_listener::event_tx()
+            .send(crate::window_manager_event::WindowManagerEvent::DesktopRevealSettled(visit));
+    }
+
+    pub(crate) fn desktop_reveal_settled(&mut self, visit: std::num::NonZeroU64) -> eyre::Result<()> {
+        let Some((phase, failed, presses)) = crate::desktop_settlement::take_settled(visit) else { return Ok(()); };
+        if crate::quit::requested() {
+            return Ok(());
+        }
+        if failed && phase == crate::desktop_settlement::Phase::Return {
+            // The native writer reports each affected HWND and retains its
+            // inverse. Do not interpret an already queued press as a fresh
+            // reveal of a partially restored selection.
+            bail!("desktop return could not show all windows; reselect the affected workspace or use Stop to retry");
+        }
+        let input = crate::desktop_reveal::input_revision();
+        let failed_current = failed && self.monitors().iter().any(|monitor| {
+            monitor.desktop_reveal.group().is_some_and(|group| group.id == visit && group.unchanged_input(input))
+        });
+        if failed_current {
+            // Only an uninterrupted, still-admissible visit can roll back.
+            // Use the real command path so peer workspace notifications are published.
+            let actual = WindowsApi::foreground_window().ok().filter(|hwnd| {
+                WindowsApi::is_window_visible(*hwnd) && Self::desktop_foreground_app(*hwnd)
+            });
+            let return_safe = self.monitors().iter().any(|monitor| {
+                monitor.desktop_reveal.group().is_some_and(|group| {
+                    group.id == visit && self.desktop_restore_targets(group).is_some()
+                })
+            }) && crate::desktop_foreground::accepts(visit, actual) == Some(true);
+            if return_safe {
+                self.replay_desktop_press(input)?;
+            } else {
+                self.clear_desktop_reveal();
+                tracing::warn!("desktop reveal failed after its return was interrupted; retaining native visibility recovery");
+            }
+            return Ok(());
+        }
+        for revision in presses {
+            self.replay_desktop_press(revision)?;
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(skip(self))]
     pub fn focus_monitor(&mut self, idx: usize) -> eyre::Result<()> {
         tracing::info!("focusing monitor");
 
         if self.monitors().get(idx).is_some() {
-            self.monitors.focus(idx);
+            self.focus_existing_monitor(idx);
         } else {
             bail!("this is not a valid monitor index");
         }
 
         Ok(())
+    }
+
+    /// Apply an index already validated under the WM lock, without native focus.
+    pub(crate) fn focus_existing_monitor(&mut self, idx: usize) {
+        debug_assert!(idx < self.monitors().len());
+        if idx != self.focused_monitor_idx() {
+            crate::desktop_reveal::note_app_input();
+            crate::desktop_reveal::route_changed();
+            crate::hypr::launch_workspace::navigation_changed();
+            self.clear_desktop_reveal();
+        }
+        self.monitors.focus(idx);
     }
 
     pub fn monitor_idx_from_window(&mut self, window: Window) -> Option<usize> {
@@ -3887,11 +4291,19 @@ impl WindowManager {
     pub fn focus_workspace(&mut self, idx: usize) -> eyre::Result<()> {
         tracing::info!("focusing workspace");
 
-        *LAST_WORKSPACE_FOCUS.lock() = Some(Instant::now());
-
         self.focused_monitor_mut()
             .ok_or_eyre("there is no workspace")?
             .focus_workspace(idx)?;
+        self.load_selected_workspace()
+    }
+
+    // Publish the actual selection, including an inverse that must neither allocate nor focus a HWND.
+    pub(crate) fn publish_selected_workspace(&self) {
+        let Some(monitor) = self.focused_monitor() else {
+            return;
+        };
+        let idx = monitor.focused_workspace_idx();
+        *LAST_WORKSPACE_FOCUS.lock() = Some(Instant::now());
 
         // subscribers (eg. status bars) learn about the new workspace and the window which is
         // about to be focused on it right away, instead of after the switch has been carried out
@@ -3900,13 +4312,16 @@ impl WindowManager {
                 event: crate::NotificationEvent::Socket(
                     crate::SocketMessage::FocusWorkspaceNumber(idx),
                 ),
-                state: State::from(&*self),
+                state: State::from(self),
             },
             true,
         ) {
             tracing::warn!("could not notify subscribers of the workspace switch: {error}");
         }
+    }
 
+    pub(crate) fn load_selected_workspace(&mut self) -> eyre::Result<()> {
+        self.publish_selected_workspace();
         let mouse_follows_focus = self.mouse_follows_focus;
         let monitor = self
             .focused_monitor_mut()
@@ -4006,6 +4421,20 @@ impl WindowManager {
             }
         }
 
+        if let Some(owners) = &mut self.desktop_presentation_owners {
+            // Reindex/move does not renew native custody. A reused HWND is
+            // not a new managed owner until its old membership is retired.
+            owners.retain(|hwnd, _| known_hwnds.contains_key(hwnd));
+            for &hwnd in known_hwnds.keys() {
+                owners.entry(hwnd).or_insert_with(|| {
+                    // An unverified member must not adopt a future reuse of
+                    // this HWND on a reindex. Keep an inert entry until removal.
+                    let owner = WindowsApi::window_thread_process_id(hwnd);
+                    if owner.0 != 0 && owner.1 != 0 { owner } else { (0, 0) }
+                });
+            }
+        }
+
         if self.known_hwnds != known_hwnds {
             // Update reaper cache
             {
@@ -4036,6 +4465,12 @@ impl WindowManager {
             // Store new hwnds
             self.known_hwnds = known_hwnds;
         }
+    }
+
+    /// Called by the Hyprland startup path before starting event/command consumers.
+    pub fn track_desktop_presentation_owners(&mut self) {
+        self.desktop_presentation_owners.get_or_insert_with(HashMap::new);
+        self.update_known_hwnds();
     }
 }
 

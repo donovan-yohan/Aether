@@ -582,7 +582,15 @@ pub fn workspace_rule_messages() -> Vec<SocketMessage> {
     out
 }
 
+pub(crate) fn has_workspace_rule(id: i64) -> bool {
+    WORKSPACE_RULES.read().iter().any(|rule| rule.id == id)
+}
+
 /// the focused workspace changed (ipc::on_state): run on-created-empty when it is empty
+pub(crate) fn opens_on_empty(id: i64) -> bool {
+    WORKSPACE_RULES.read().iter().any(|rule| rule.id == id && rule.on_created_empty.is_some())
+}
+
 pub fn workspace_shown(id: i64, empty: bool) {
     let mut last = LAST_EMPTY.lock();
     if !empty {

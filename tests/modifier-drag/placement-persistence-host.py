@@ -35,6 +35,14 @@ def run():
     harness = HARNESS.replace("LANE_PATH", json.dumps(str(src / "placement_lane.rs"), ensure_ascii=False))
     harness = harness.replace("PARK_PATH", json.dumps(str(src / "park.rs"), ensure_ascii=False))
     harness = harness.replace("RESERVE_PARK", item(api, "    pub(crate) fn reserve_park_placement("))
+    window = (src / "window.rs").read_text()
+    marker_impl = ''
+    if "pub(crate) fn begin_stale_hide_marker(" in window:
+        marker_impl = '\n'.join(item(window, declaration) for declaration in (
+            "    pub(crate) fn begin_stale_hide_marker(", "    pub(crate) fn finish_stale_hide_marker(",
+        ))
+    harness = harness.replace("STALE_MARKER_IMPL", marker_impl)
+    harness = harness.replace("HAS_MARKER", "true" if marker_impl else "false")
     for marker, declaration in [("SAME_TARGETS", "    fn has_same_targets("), ("PLACE", "    fn place(&mut self)")]:
         harness = harness.replace(marker, item(animation, declaration))
     harness = harness.replace("TRANSFER_AUTHORITY", rotate[0])
@@ -146,6 +154,21 @@ mod Win32 {
     } }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+mod desktop_reveal {
+    pub fn stale_repair_ticket(_: isize, _: (u32, u32)) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))
+    }
+}
+static REPAIR_CAN_RUN: AtomicBool = AtomicBool::new(true);
+static HIDDEN_HWNDS: LazyLock<Mutex<Vec<isize>>> = LazyLock::new(Default::default);
+struct DesktopHide { owner: (u32, u32) }
+static DESKTOP_HIDDEN: LazyLock<Mutex<HashMap<isize, DesktopHide>>> = LazyLock::new(Default::default);
+static STALE_HIDE_WRITES: LazyLock<std::sync::Mutex<std::collections::HashSet<isize>>> = LazyLock::new(Default::default);
+struct Window;
+impl Window {
+STALE_MARKER_IMPL
+}
 struct WindowsApi;
 fn native_placement(hwnd: isize, owner: (u32, u32), write: impl FnOnce() -> eyre::Result<()> + Send + 'static)
     -> impl FnOnce() -> eyre::Result<()> + Send + 'static {
@@ -157,6 +180,10 @@ fn native_placement(hwnd: isize, owner: (u32, u32), write: impl FnOnce() -> eyre
     }
 }
 impl WindowsApi {
+    #[allow(dead_code)]
+    fn stale_repair_should_run(_: isize, _: (u32, u32), _: &std::sync::atomic::AtomicBool) -> bool {
+        REPAIR_CAN_RUN.load(Ordering::Acquire)
+    }
     fn window_thread_process_id(hwnd: isize) -> (u32, u32) {
         if NATIVE.lock().contains_key(&hwnd) { (1, 1) } else { (0, 0) }
     }
@@ -223,6 +250,41 @@ mod tests {
         running.place();
         assert_eq!(NATIVE.lock().get(&staying), Some(&(200, 300)), "same target still places using fresh authority");
         assert_eq!(NATIVE.lock().get(&departing), Some(&(20, 30)), "removed layout must not place the old tile");
+    }
+
+    #[test]
+    fn stale_park_applies_marker_only_after_native_offscreen_readback() {
+        let hwnd = 241;
+        let origin = (240, 340);
+        NATIVE.lock().insert(hwnd, origin);
+        REPAIR_CAN_RUN.store(false, Ordering::Release);
+        park::reserve_park_owned(hwnd, Some((1, 1)), false)();
+        settled(hwnd);
+        assert_eq!(NATIVE.lock().get(&hwnd), Some(&origin));
+        assert!(!HIDDEN_HWNDS.lock().contains(&hwnd));
+        assert!(!park::is_parked(hwnd));
+        REPAIR_CAN_RUN.store(true, Ordering::Release);
+        park::reserve_park_owned(hwnd, Some((1, 1)), false)();
+        settled(hwnd);
+        assert_eq!(NATIVE.lock().get(&hwnd), Some(&PARK));
+        assert!(HIDDEN_HWNDS.lock().contains(&hwnd), "applied park did not publish its marker");
+        assert!(HAS_MARKER);
+    }
+
+    #[test]
+    fn stale_presentation_park_cannot_replace_current_owners_ledger_row() {
+        let hwnd = 240;
+        let origin = (240, 340);
+        NATIVE.lock().insert(hwnd, origin);
+        park::park(hwnd);
+        let before = WRITES.lock().len();
+        park::reserve_park_owned(hwnd, Some((2, 2)), false)();
+        settled(hwnd);
+        assert_eq!(WRITES.lock().len(), before);
+        assert_eq!(journal(hwnd), Some(origin));
+        park::unpark(hwnd);
+        assert_eq!(NATIVE.lock().get(&hwnd), Some(&origin));
+        assert_eq!(journal(hwnd), None);
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub struct Monitor {
     pub window_based_work_area_offset: Option<Rect>,
     pub window_based_work_area_offset_limit: isize,
     pub workspaces: Ring<Workspace>,
+    #[serde(skip)]
+    pub(crate) desktop_reveal: crate::desktop_reveal::DesktopReveal,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_focused_workspace: Option<usize>,
     pub workspace_names: HashMap<usize, String>,
@@ -99,6 +101,7 @@ pub fn new(
         window_based_work_area_offset: None,
         window_based_work_area_offset_limit: 1,
         workspaces,
+        desktop_reveal: Default::default(),
         last_focused_workspace: None,
         workspace_names: HashMap::default(),
         container_padding: None,
@@ -142,6 +145,7 @@ impl Monitor {
             window_based_work_area_offset: None,
             window_based_work_area_offset_limit: 0,
             workspaces: Default::default(),
+            desktop_reveal: Default::default(),
             last_focused_workspace: None,
             workspace_names: Default::default(),
             container_padding: None,
@@ -486,33 +490,35 @@ impl Monitor {
     #[tracing::instrument(skip(self))]
     pub fn focus_workspace(&mut self, idx: usize) -> eyre::Result<()> {
         tracing::info!("focusing workspace");
-
-        {
-            let workspaces = self.workspaces_mut();
-
-            if workspaces.get(idx).is_none() {
-                workspaces.resize(idx + 1, Workspace::default());
-            }
-            self.last_focused_workspace = Some(self.workspaces.focused_idx());
-            self.workspaces.focus(idx);
+        crate::desktop_reveal::note_app_input();
+        if self.focused_workspace_idx() != idx {
+            crate::desktop_reveal::route_changed();
         }
-
-        // Always set the latest known name when creating the workspace for the first time
-        {
-            let name = { self.workspace_names.get(&idx).cloned() };
-            if name.is_some() {
-                self.workspaces_mut()
-                    .get_mut(idx)
-                    .ok_or_eyre("there is no workspace")?
-                    .name = name;
-            }
-        }
-
+        self.ensure_workspace_count(idx + 1);
+        self.focus_existing_workspace(idx);
         Ok(())
+    }
+
+    /// Commit a preflighted selection without allocating or entering Win32.
+    pub(crate) fn focus_existing_workspace(&mut self, idx: usize) {
+        debug_assert!(idx < self.workspaces().len());
+        if self.workspaces.focused_idx() != idx {
+            crate::hypr::launch_workspace::navigation_changed();
+        }
+        self.desktop_reveal.clear();
+        self.last_focused_workspace = Some(self.workspaces.focused_idx());
+        self.workspaces.focus(idx);
+        if let Some(name) = self.workspace_names.get(&idx).cloned() {
+            self.workspaces_mut()[idx].name = Some(name);
+        }
     }
 
     pub fn new_workspace_idx(&self) -> usize {
         self.workspaces().len()
+    }
+
+    pub(crate) fn append_dynamic_workspace(&mut self, workspace: Workspace) {
+        self.workspaces_mut().push_back(workspace);
     }
 
     pub fn update_focused_workspace(&mut self, offset: Option<Rect>) -> eyre::Result<()> {
@@ -523,6 +529,11 @@ impl Monitor {
         };
 
         let focused_workspace_idx = self.focused_workspace_idx();
+        if self.desktop_reveal.is_active()
+            && self.focused_workspace().is_some_and(|workspace| !workspace.is_empty())
+        {
+            self.desktop_reveal.clear();
+        }
         self.update_workspace_globals(focused_workspace_idx, offset);
         self.focused_workspace_mut()
             .ok_or_eyre("there is no workspace")?

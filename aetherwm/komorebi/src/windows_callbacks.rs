@@ -12,6 +12,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Foundation::WPARAM;
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
+use windows::Win32::UI::WindowsAndMessaging::GA_ROOT;
+use windows::Win32::UI::WindowsAndMessaging::GetAncestor;
 use windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE;
 use windows::Win32::UI::WindowsAndMessaging::GWL_STYLE;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowLongW;
@@ -83,7 +85,7 @@ pub extern "system" fn win_event_hook(
     event: u32,
     hwnd: HWND,
     id_object: i32,
-    _id_child: i32,
+    id_child: i32,
     _id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
@@ -125,13 +127,22 @@ pub extern "system" fn win_event_hook(
     //
     // so here we can just fire another event at the border manager when the system has finally
     // registered the new foreground window and this time the correct border colors will be applied
-    if matches!(winevent, WinEvent::SystemForeground) && !has_filtered_style(hwnd) {
-        border_manager::send_notification(Some(hwnd.0 as isize));
+    if matches!(winevent, WinEvent::SystemForeground) {
+        if crate::desktop_reveal::observes_app_input()
+            && crate::window_manager::WindowManager::desktop_foreground_app(window.hwnd)
+            && window.is_visible()
+            && (!crate::desktop_reveal::managed_presentation()
+                || WindowsApi::foreground_window().ok() == Some(window.hwnd))
+        {
+            crate::desktop_foreground::observe_app(window.hwnd);
+        }
+        if !has_filtered_style(hwnd) {
+            border_manager::send_notification(Some(hwnd.0 as isize));
+        }
     }
 
-    // windows which open themselves at application start (eg. the Steam friends list) are
-    // usually named while still hidden, so they are closed right here before they ever show
-    if matches!(winevent, WinEvent::ObjectNameChange | WinEvent::ObjectShow)
+    // Retained role: name-change driven rules may close before mapping an event.
+    if winevent == WinEvent::ObjectNameChange
         && window.closes_at_app_start()
     {
         tracing::info!("closing {} as it opened itself at application start", window.hwnd);
@@ -153,8 +164,40 @@ pub extern "system" fn win_event_hook(
         }
         Some(event) => event,
     };
+    let event_type = observe_top_level(event_type, id_child);
+    if matches!(event_type, WindowManagerEvent::Show(WinEvent::ObjectShow, _))
+        || matches!(event_type, WindowManagerEvent::TopLevelObservation(WinEvent::ObjectShow, ..))
+            && !crate::desktop_reveal::managed_presentation()
+    {
+        if window.closes_at_app_start() {
+            tracing::info!("closing {} as it opened itself at application start", window.hwnd);
+            let _ = window.close();
+            return;
+        }
+    }
 
     winevent_listener::event_tx()
         .send(event_type)
         .expect("could not send message on winevent_listener::event_tx");
+}
+
+fn observe_top_level(event: WindowManagerEvent, child: i32) -> WindowManagerEvent {
+    if let (WindowManagerEvent::Show(kind @ (WinEvent::ObjectShow | WinEvent::ObjectNameChange), window)
+        | WindowManagerEvent::FocusChange(kind @ (WinEvent::SystemForeground | WinEvent::ObjectFocus), window)) = event
+        && (child == 0 || matches!(kind, WinEvent::ObjectFocus | WinEvent::ObjectNameChange))
+        && unsafe { GetAncestor(window.hwnd(), GA_ROOT) } == window.hwnd()
+    {
+        let owner = WindowsApi::window_thread_process_id(window.hwnd);
+        let activation = if kind == WinEvent::SystemForeground
+            && owner.0 != 0
+            && crate::desktop_reveal::managed_presentation()
+            && WindowsApi::foreground_window().ok() == Some(window.hwnd)
+        {
+            crate::desktop_reveal::observe_native_foreground(window.hwnd, owner)
+        } else {
+            0
+        };
+        return WindowManagerEvent::TopLevelObservation(kind, window, owner, activation);
+    }
+    event
 }

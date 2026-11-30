@@ -84,6 +84,15 @@ pub fn cloak_available() -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn SetCloak(hwnd: HWND, cloak_type: u32, flags: i32) {
+    set_cloak_if(hwnd, cloak_type, flags, || true);
+}
+
+pub(crate) fn set_cloak_if(
+    hwnd: HWND,
+    cloak_type: u32,
+    flags: i32,
+    still_owned: impl FnOnce() -> bool,
+) {
     COM_INIT.with(|_| {
         // Aether: never panic when Explorer's immersive shell isn't there
         let Ok(provider) = (unsafe { CoCreateInstance::<_, IServiceProvider>(&CLSID_ImmersiveShell, None, CLSCTX_ALL) }) else {
@@ -107,6 +116,10 @@ pub extern "C" fn SetCloak(hwnd: HWND, cloak_type: u32, flags: i32) {
                 tracing::error!("no view was found for {}", hwnd.0 as isize);
             },
             |view| {
+                // View lookup can block; check the admitted owner after resolving it.
+                if !still_owned() {
+                    return;
+                }
                 unsafe {
                     if view.set_cloak(cloak_type, flags).is_err() {
                         tracing::error!(

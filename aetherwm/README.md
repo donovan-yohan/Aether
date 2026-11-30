@@ -23,6 +23,7 @@ for Windows. Plan and status: [HYPRLAND-PLAN.md](./HYPRLAND-PLAN.md).
 - **Dispatchers**: exec, killactive, togglefloating, fullscreen 0/1, movefocus, movewindow, swapwindow,
   resizeactive, workspace / movetoworkspace(silent) (ids 1-10 first monitor, 11-20 second, ...),
   togglespecialworkspace, focusmonitor, togglesplit, layoutmsg, cyclenext, exit, and the extras
+  `toggledesktop` (all-monitor desktop reveal; see below),
   `overview`, `setlayout`, and the infinite canvas: `movetocanvas` pushes the active window onto InfiniteDesk's
   canvas, `canvas` goes there (an empty workspace, InfiniteDesk's pan/zoom keys live) and back; `movetoworkspace N` returns it.
 - **Layouts**: dwindle (Hyprland's split rule on the BSP layout; togglesplit flips one split, resizeactive
@@ -36,6 +37,37 @@ for Windows. Plan and status: [HYPRLAND-PLAN.md](./HYPRLAND-PLAN.md).
   windows; Hyprland's beziers), decoration:rounding as Windows 11 corners, inactive_opacity.
 - Not on Windows / not done: gradient borders (first colour), blur and shadows (Windows draws them),
   pseudotile, pin, several masters.
+
+### Reveal the desktop on all monitors
+
+`toggledesktop` is opt-in and requires `--hyprland` without `--niri`. Classic and Niri modes reject
+this action, including direct `ToggleDesktop` commands. For example, in a personal `hyprland.conf`:
+
+```ini
+bindd = SUPER, D, Show desktop, toggledesktop
+```
+
+`hyprctl dispatch toggledesktop` uses the same grouped action. One press switches all populated ordinary
+outputs to eligible empty workspaces without changing the focused monitor or touching outputs that were
+already empty. It reuses an empty workspace or appends one inside the display's workspace-ID block.
+If any populated output has no safe route, no output switches. The action hides only managed windows;
+it does not retile, minimize, park, invoke Windows Show Desktop, or touch unmanaged overlays.
+
+The next distinct press restores the exact live origins together, provided the visit is still active.
+A press during visibility settlement is deferred, not treated as a held-key repeat. Workspace navigation,
+app activation or click, ordinary physical typing or editing keys passed through to a visible app, window
+admission, or changed monitor topology can invalidate the return. A later press starts from the current
+workspaces. Modifier-only, repeated and synthetic keys are not typing evidence. IME, accessibility, and
+other input that bypasses the keyboard hook are not covered by the typing rule.
+Use a consuming non-repeating `bind`/`bindd` for Win+D; the fork supplies no default chord.
+
+After the first successful reveal with `--hyprland`, a show notification from a window Aether already
+manages does not switch monitors or workspaces. Aether reasserts the current placement if the window
+shows from an inactive workspace. Native foreground activation (for example, Alt+Tab) can still enter
+the window's workspace. First-time windows, minimize restoration, and Uncloak retain their own paths.
+
+If a normal stop cannot show a still-owned desktop-hidden window, Aether logs that HWND, stays running,
+and keeps the visibility inverse. A new Stop can retry; a destroyed or replaced target is not a failure.
 
 ## What it does
 

@@ -9,6 +9,8 @@ pub mod ipc;
 pub mod lua;
 pub mod rules;
 pub mod looks;
+pub(crate) mod launch_workspace;
+pub use launch_workspace::settle_creation_for_quit as settle_launcher_creation_for_quit;
 
 use std::path::PathBuf;
 

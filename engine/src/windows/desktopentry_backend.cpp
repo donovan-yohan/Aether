@@ -75,6 +75,7 @@ QMutex WindowsDesktopEntryBackend::sRegistryMutex;
 QHash<QString, QString> WindowsDesktopEntryBackend::sRegistry;    // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sTargets;     // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sLinkTargets; // NOLINT
+QHash<QString, QString> WindowsDesktopEntryBackend::sFilesystemPaths; // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sExeNames;    // NOLINT
 QMutex WindowsDesktopEntryBackend::sWindowExeMutex;
 QHash<QString, QString> WindowsDesktopEntryBackend::sWindowExes; // NOLINT
@@ -132,6 +133,11 @@ QString WindowsDesktopEntryBackend::idForParsingName(const QString& token) {
 QString WindowsDesktopEntryBackend::linkTargetForId(const QString& id) {
 	QMutexLocker locker(&WindowsDesktopEntryBackend::sRegistryMutex);
 	return WindowsDesktopEntryBackend::sLinkTargets.value(id);
+}
+
+QPair<QString, QString> WindowsDesktopEntryBackend::temporaryLaunchSourceForId(const QString& id) {
+	QMutexLocker locker(&WindowsDesktopEntryBackend::sRegistryMutex);
+	return {sFilesystemPaths.value(id), sLinkTargets.value(id)};
 }
 
 void WindowsDesktopEntryBackend::install() {
@@ -192,6 +198,7 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 	auto registry = QHash<QString, QString>();
 	auto targets = QHash<QString, QString>();
 	auto linkTargets = QHash<QString, QString>();
+	auto filesystemPaths = QHash<QString, QString>();
 	auto exeNames = QHash<QString, QString>();
 
 	ComPtr<IShellItem> item;
@@ -249,6 +256,7 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 		data.keywords = keywords;
 
 		registry.insert(id, token);
+		if (!packaged) filesystemPaths.insert(id, fsPath);
 		results.append(std::move(data));
 
 		auto target = linkTarget(current);
@@ -268,6 +276,7 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 		WindowsDesktopEntryBackend::sRegistry = registry;
 		WindowsDesktopEntryBackend::sTargets = targets;
 		WindowsDesktopEntryBackend::sLinkTargets = linkTargets;
+		WindowsDesktopEntryBackend::sFilesystemPaths = filesystemPaths;
 		WindowsDesktopEntryBackend::sExeNames = exeNames;
 	}
 

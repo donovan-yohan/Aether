@@ -791,6 +791,7 @@ where
                                     window_based_work_area_offset_limit: cached
                                         .window_based_work_area_offset_limit,
                                     workspaces: cached.workspaces.clone(),
+                                    desktop_reveal: Default::default(),
                                     last_focused_workspace: cached.last_focused_workspace,
                                     workspace_names: cached.workspace_names.clone(),
                                     container_padding: cached.container_padding,

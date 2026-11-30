@@ -196,6 +196,7 @@ fn find_orphans() -> color_eyre::Result<()> {
                     // We cannot execute this lovely hack if the user is using HidingBehaviour::Hide because
                     // it will result in legitimate hidden, non-visible windows being yeeted from the state
                     && !matches!(hiding_behaviour, HidingBehaviour::Hide)
+                    && !window.has_desktop_visibility()
                 )
             {
                 orphan_hwnds.insert(window.hwnd, (*m_idx, *w_idx));

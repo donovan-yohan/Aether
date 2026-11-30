@@ -10,6 +10,7 @@
 #include <qloggingcategory.h>
 #include <qmutex.h>
 #include <qobject.h>
+#include <qpointer.h>
 #include <qstring.h>
 #include <qstringlist.h>
 #include <quuid.h>
@@ -29,6 +30,7 @@
 #include "../../core/logcat.hpp"
 #include "../desktopentry_backend.hpp"
 #include "../util.hpp"
+#include "temporary_app_launch.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -351,6 +353,27 @@ AppActions::AppActions(QObject* parent): QObject(parent) {
 		    clearShortcutCache();
 	    }
 	);
+}
+
+bool AppActions::temporaryWorkspaceCandidate(const QString& entryId) const {
+	return temporaryAppLaunch::candidate(WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId));
+}
+
+bool AppActions::launchInTemporaryWorkspace(const QString& entryId, QuickshellScreenInfo* screen) {
+	const auto monitor = temporaryAppLaunch::selectedMonitor(screen);
+	const auto source = WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId);
+	if (monitor.handle == 0 || this->temporaryLaunchPending || !temporaryAppLaunch::candidate(source)) return false;
+	this->temporaryLaunchPending = true;
+	this->temporaryLaunchWorker.start([self = QPointer<AppActions>(this), entryId, source, monitor]() {
+		const auto result = temporaryAppLaunch::launch(entryId, source, monitor);
+		if (self == nullptr) return;
+		QMetaObject::invokeMethod(self.data(), [self, entryId, result]() {
+			if (self == nullptr) return;
+			self->temporaryLaunchPending = false;
+			emit self->temporaryWorkspaceFinished(entryId, result);
+		}, Qt::QueuedConnection);
+	});
+	return true;
 }
 
 AppActionInfo AppActions::details(const QString& entryId) {

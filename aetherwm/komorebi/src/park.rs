@@ -37,6 +37,8 @@ pub(crate) type ParkOrigin = Arc<Mutex<Option<(i32, i32)>>>;
 
 #[derive(Default)]
 struct ParkState {
+    // In-memory owner of these park/restore tickets. The disk recovery format is unchanged.
+    owner: Option<(u32, u32)>,
     // Logical park intent, reserved before sampling at the native turn.
     active: Option<ParkOrigin>,
     // The origin that can recover the physical window after a process exit.
@@ -98,23 +100,49 @@ pub fn is_parked(hwnd: isize) -> bool {
 }
 
 pub fn park(hwnd: isize) {
-    reserve_park(hwnd, true)();
+    reserve_park_owned(hwnd, None, true)();
 }
 
-pub(crate) fn reserve_park(hwnd: isize, inline: bool) -> impl FnOnce() {
+pub(crate) fn reserve_park_owned(hwnd: isize, expected: Option<(u32, u32)>, inline: bool) -> impl FnOnce() {
+    let run = reserve_park_for_current(hwnd, expected, inline);
+    move || {
+        if let Some(run) = run {
+            run();
+        }
+    }
+}
+
+fn reserve_park_for_current(
+    hwnd: isize,
+    expected: Option<(u32, u32)>,
+    inline: bool,
+) -> Option<impl FnOnce()> {
     let mut parked = PARKED.lock();
-    let origin = Arc::clone(
-        parked
-            .entry(hwnd)
-            .or_default()
-            .active
-            .get_or_insert_with(Default::default),
-    );
+    let owner = WindowsApi::window_thread_process_id(hwnd);
+    if expected.is_some_and(|expected| expected != owner || expected.0 == 0 || expected.1 == 0) {
+        return None;
+    }
+    let state = parked.entry(hwnd).or_default();
+    let mut retire_recovery = false;
+    if owner.0 != 0 && owner.1 != 0 {
+        if state.owner.is_some_and(|old| old != owner) {
+            // A new native owner cannot inherit a retired HWND's park coordinates.
+            retire_recovery = state.recovery.is_some();
+            *state = ParkState::default();
+        }
+        state.owner = Some(owner);
+    }
+    let origin = Arc::clone(state.active.get_or_insert_with(Default::default));
+    if retire_recovery {
+        save(&parked);
+    }
     let provisional = Arc::clone(&origin);
     // Keep the existing synchronous path when idle, but reserve under the
     // ledger lock so unpark/recovery cannot slip between state and admission.
     let run = WindowsApi::reserve_park_placement(
         hwnd,
+        owner,
+        expected.is_some(),
         inline,
         move |place| {
             {
@@ -179,7 +207,7 @@ pub(crate) fn reserve_park(hwnd: isize, inline: bool) -> impl FnOnce() {
         },
     );
     drop(parked);
-    run
+    Some(run)
 }
 
 /// Reassert an existing park without creating an entry or replacing its restore point.
@@ -209,16 +237,29 @@ pub fn unpark(hwnd: isize) {
 }
 
 pub(crate) fn unpark_with_mode(hwnd: isize, inline: bool) {
-    if let Some(run) = reserve_unpark(hwnd, inline) {
+    if let Ok(Some(run)) = reserve_unpark_for_owner(hwnd, inline, None) {
         run();
     }
 }
 
 /// Reserve a new restore or acknowledge an existing one. In either case,
 /// quit can place its completion marker after the accepted restore.
-pub(crate) fn reserve_unpark(hwnd: isize, inline: bool) -> Option<impl FnOnce()> {
+/// A conflicting park owner refuses the inverse, not just the park backend.
+pub(crate) fn reserve_unpark_for_owner(
+    hwnd: isize,
+    inline: bool,
+    expected_owner: Option<(u32, u32)>,
+) -> Result<Option<impl FnOnce()>, ()> {
     let mut parked = PARKED.lock();
-    let state = parked.get_mut(&hwnd)?;
+    let Some(state) = parked.get_mut(&hwnd) else {
+        return Ok(None);
+    };
+    if expected_owner.is_some_and(|owner| {
+        state.owner != Some(owner) || WindowsApi::window_thread_process_id(hwnd) != owner
+    }) {
+        // A conflicting ticket is not permission to use a different backend.
+        return Err(());
+    }
     let origin = state.active.take().or_else(|| {
         if state.restoring.is_none() {
             state.recovery.clone()
@@ -231,9 +272,11 @@ pub(crate) fn reserve_unpark(hwnd: isize, inline: bool) -> Option<impl FnOnce()>
         let failed = Arc::clone(&origin);
         Some(WindowsApi::reserve_park_placement(
             hwnd,
+            expected_owner.unwrap_or_else(|| WindowsApi::window_thread_process_id(hwnd)),
+            false,
             inline,
             move |place| {
-                if let Some(((x, y), recovery)) = prepare_restore(hwnd, &origin) {
+                if let Some(((x, y), recovery)) = prepare_restore(hwnd, &origin, expected_owner) {
                     // Never hold the park ledger through SetWindowPos or its callbacks.
                     place(x, y)?;
                     finish_restore(hwnd, &origin, Some(&recovery));
@@ -247,19 +290,26 @@ pub(crate) fn reserve_unpark(hwnd: isize, inline: bool) -> Option<impl FnOnce()>
     } else if state.restoring.is_some() {
         None // An earlier caller already owns the actual native turn.
     } else {
-        return None;
+        return Ok(None);
     };
     drop(parked);
-    Some(move || {
+    Ok(Some(move || {
         if let Some(run) = run {
             run();
         }
-    })
+    }))
 }
 
-fn prepare_restore(hwnd: isize, origin: &ParkOrigin) -> Option<((i32, i32), ParkOrigin)> {
+fn prepare_restore(
+    hwnd: isize,
+    origin: &ParkOrigin,
+    expected_owner: Option<(u32, u32)>,
+) -> Option<((i32, i32), ParkOrigin)> {
     let mut parked = PARKED.lock();
     let state = parked.get_mut(&hwnd)?;
+    if expected_owner.is_some_and(|owner| state.owner != Some(owner)) {
+        return None;
+    }
     let own_point = *origin.lock();
     if let Some(point) = own_point {
         // Canvas can supply a restore point before the park turn itself ran.
@@ -338,11 +388,12 @@ pub fn restore_left_over() {
         if !unsafe { IsWindow(Some(HWND(hwnd as _))) }.as_bool() {
             continue;
         }
+        let owner = WindowsApi::window_thread_process_id(hwnd);
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(HWND(hwnd as _), &mut rect) }.is_err()
             || offscreen(&rect) && move_to(hwnd, x, y).is_err()
         {
-            failed.push((hwnd, x, y));
+            failed.push((hwnd, x, y, owner));
         }
     }
     if failed.is_empty() {
@@ -351,11 +402,18 @@ pub fn restore_left_over() {
         // Startup failures remain eligible for recovery, including after a
         // later save for another HWND. They are not active park intents.
         let mut parked = PARKED.lock();
-        for (hwnd, x, y) in failed {
-            parked.entry(hwnd).or_default().recovery = Some(Arc::new(Mutex::new(Some((x, y)))));
+        for (hwnd, x, y, owner) in failed {
+            let state = parked.entry(hwnd).or_default();
+            state.owner = (owner.0 != 0 && owner.1 != 0).then_some(owner);
+            state.recovery = Some(Arc::new(Mutex::new(Some((x, y)))));
         }
         save(&parked);
     }
+}
+
+pub(crate) fn is_physically_parked(hwnd: isize) -> bool {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as _), &mut rect) }.is_ok() && offscreen(&rect)
 }
 
 fn offscreen(rect: &RECT) -> bool {
@@ -384,6 +442,7 @@ pub(crate) fn fixture_park(hwnd: isize, origin: (i32, i32)) -> windows::core::Re
             .insert(
                 hwnd,
                 ParkState {
+                    owner: Some(WindowsApi::window_thread_process_id(hwnd)),
                     active: Some(Arc::new(Mutex::new(Some(origin)))),
                     ..ParkState::default()
                 }

@@ -24,8 +24,13 @@ def main():
     window = (SRC / "window.rs").read_text()
     api = (SRC / "windows_api.rs").read_text()
     special = (SRC / "hypr/special.rs").read_text()
-    win_methods = between(window, "    pub fn hide_with_border(", "    pub fn minimize(")
+    win_methods = between(window, "    fn desktop_hide_for_reassert(", "    pub fn minimize(")
+    win_methods = win_methods.replace("    pub(crate) fn forget_desktop_hide(", "    #[allow(dead_code)]\n    pub(crate) fn forget_desktop_hide(")
+    hide_ledger = between(window, "struct DesktopHide {", "pub static MINIMUM_WIDTH")
+    hide_ledger = hide_ledger.replace("parking_lot::Mutex", "Lock").replace("Lock::new(HashMap::new())", "Lock(Mutex::default())")
     visibility_api = between(api, "    pub(crate) fn reserve_show_window(", "    pub fn minimize_window(")
+    # show_window (the ordinary wrapper's caller) is outside this span.
+    visibility_api = "    #[allow(dead_code)]\n" + visibility_api
     submission = between(api, "\nfn submit_placement(", "\nimpl WindowsApi {")
     placement_api = between(api, "    pub fn position_window(", "    pub(crate) fn position_window_when_changed(")
     placement_api += between(api, "    pub(crate) fn finish_direct_placement(", "    /// Nonblocking admission.")
@@ -37,7 +42,12 @@ def main():
     # Rust source accepts UTF-8 directly, not JSON's \uNNNN Unicode escapes.
     lane_path = json.dumps(str(SRC / "placement_lane.rs"), ensure_ascii=False)
     source = HARNESS.replace("LANE_PATH", lane_path)
+    focus_path = json.dumps(str(SRC / "desktop_foreground.rs"), ensure_ascii=False)
+    source = source.replace("FOREGROUND_PATH", focus_path)
+    source = source.replace("REVEAL_PATH", json.dumps(str(SRC / "desktop_reveal.rs"), ensure_ascii=False))
+    source = source.replace("SETTLEMENT_PATH", json.dumps(str(SRC / "desktop_settlement.rs"), ensure_ascii=False))
     source = source.replace("QUIT_PATH", json.dumps(str(SRC / "quit.rs"), ensure_ascii=False))
+    source = source.replace("DESKTOP_LEDGER", hide_ledger)
     source = source.replace("WINDOW_METHODS", win_methods).replace("VISIBILITY_API", visibility_api)
     source = source.replace("PLACEMENT_SUBMISSION", submission)
     source = source.replace("PLACEMENT_API", placement_api).replace("NAMED_SPECIAL", named_special)
@@ -49,17 +59,27 @@ def main():
         harness.write_text(source, encoding="utf-8")
         subprocess.run([*rustc, "--edition=2024", "-Dwarnings", "--test", str(harness),
                         "-o", str(binary)], check=True, timeout=30)
-        return subprocess.run([str(binary)], timeout=15).returncode
+        return subprocess.run([str(binary), "--test-threads=1"], timeout=15).returncode
 
 
 HARNESS = r'''
 #[path = LANE_PATH]
 mod placement_lane;
 #[allow(dead_code)]
+#[path = FOREGROUND_PATH]
+mod desktop_foreground;
+#[allow(dead_code)]
+#[path = SETTLEMENT_PATH]
+mod desktop_settlement;
+#[allow(dead_code)]
+#[path = REVEAL_PATH]
+mod desktop_reveal;
+#[allow(dead_code)]
 #[path = QUIT_PATH]
 mod quit;
 
 use std::cell::Cell;
+use std::sync::atomic::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex, mpsc::channel};
@@ -75,13 +95,21 @@ type Result<T> = std::result::Result<T, ()>;
 macro_rules! as_ptr { ($hwnd:expr) => { $hwnd }; }
 macro_rules! debug { ($hwnd:ident, %$err:ident, $message:literal) => {{ let _ = ($hwnd, $err); }}; }
 macro_rules! info { ($($args:tt)*) => {{ let _ = format_args!($($args)*); }}; }
-pub(crate) use {debug, info};
+macro_rules! fixture_warn {
+    (hwnd = $hwnd:expr, %$err:ident, $message:literal) => {{ let _ = ($hwnd, $err); }};
+    (hwnd = $hwnd:expr, $message:literal) => {{ let _ = $hwnd; }};
+}
+pub(crate) use {debug, info, fixture_warn as warn};
 
 #[allow(non_snake_case)]
 mod Win32 { pub mod UI { pub mod WindowsAndMessaging {
     pub const SW_HIDE: i32 = 0;
     pub const SW_MINIMIZE: i32 = 6;
     pub const SW_SHOWNOACTIVATE: i32 = 4;
+    pub const SWP_HIDEWINDOW: u32 = 0x80;
+    pub const SWP_NOACTIVATE: u32 = 0x10;
+    pub const SWP_NOOWNERZORDER: u32 = 0x200;
+    pub const SWP_NOZORDER: u32 = 0x4;
 } } }
 
 struct HWND(isize);
@@ -91,11 +119,18 @@ static LAYOUT_GATE: Mutex<Option<LayoutGate>> = Mutex::new(None);
 const LAYOUT: i32 = 3;
 const FOCUS: i32 = 4;
 const RAISE_SHOW: i32 = 5;
+thread_local! {
+    static DESKTOP_FALLBACK: Cell<Option<(isize, bool)>> = const { Cell::new(None) };
+}
 fn record(hwnd: isize, action: i32) {
     WRITES.lock().unwrap().push((hwnd, action, current().id()));
 }
 mod com {
     pub fn cloak_available() -> bool { true }
+    #[allow(dead_code)]
+    pub fn set_cloak_if(hwnd: super::HWND, kind: u32, flags: i32, owned: impl FnOnce() -> bool) {
+        if owned() { SetCloak(hwnd, kind, flags); }
+    }
     #[allow(non_snake_case)]
     pub fn SetCloak(hwnd: super::HWND, _kind: u32, flags: i32) {
         super::record(hwnd.0, flags);
@@ -105,8 +140,11 @@ mod com {
 #[allow(unused_imports)]
 use com::SetCloak;
 mod park {
+    #[allow(dead_code)]
     pub fn reserve_unpark(_: isize, _: bool) -> Option<impl FnOnce()> { None::<fn()> }
-    pub fn reserve_park(_: isize, _: bool) -> impl FnOnce() { || panic!("unexpected park") }
+    #[allow(dead_code)]
+    pub fn reserve_unpark_for_owner(_: isize, _: bool, _: Option<(u32, u32)>) -> std::result::Result<Option<impl FnOnce()>, ()> { Ok(None::<fn()>) }
+    pub fn reserve_park_owned(_: isize, _: Option<(u32, u32)>, _: bool) -> impl FnOnce() { || panic!("unexpected park") }
 }
 mod border_manager {
     pub fn hide_border(_: isize) {}
@@ -128,20 +166,34 @@ impl<T> Lock<T> {
 enum HidingBehaviour { Hide, Minimize, Cloak }
 static HIDING_BEHAVIOUR: Lock<HidingBehaviour> = Lock(Mutex::new(HidingBehaviour::Cloak));
 static HIDDEN_HWNDS: Lock<Vec<isize>> = Lock(Mutex::new(Vec::new()));
+use std::collections::HashMap;
+DESKTOP_LEDGER
+#[derive(Debug, Clone, Copy)]
 struct Window { hwnd: isize }
 impl From<isize> for Window { fn from(hwnd: isize) -> Self { Self { hwnd } } }
 #[allow(dead_code)] // The quit-specific caller is exercised in quit-host.py.
 impl Window {
     #[allow(dead_code)]
     fn hwnd(&self) -> HWND { HWND(self.hwnd) }
+    #[allow(dead_code)]
+    fn is_window(&self) -> bool { self.hwnd != 0 }
+    #[allow(dead_code)]
+    fn is_visible(&self) -> bool { true }
+    #[allow(dead_code)]
+    fn is_miminized(&self) -> bool { false }
+    #[allow(dead_code)]
+    fn is_cloaked(&self) -> Result<bool> { Ok(false) }
 WINDOW_METHODS
 }
 
 struct WindowsApi;
 struct WindowPlacementAnimation { owner: (u32, u32), ticket: placement_lane::Animation }
-fn native_placement<F: FnOnce() -> Result<()> + Send + 'static>(_: isize, _: (u32, u32), write: F) -> F { write }
+static VISIBILITY: LazyLock<Mutex<HashMap<isize, bool>>> = LazyLock::new(Mutex::default);
+fn native_placement<T, F: FnOnce() -> Result<T> + Send + 'static>(_: isize, _: (u32, u32), write: F) -> F { write }
 PLACEMENT_SUBMISSION
 impl WindowsApi {
+    fn is_window_visible(hwnd: isize) -> bool { *VISIBILITY.lock().unwrap().get(&hwnd).unwrap_or(&true) }
+    fn is_iconic(_: isize) -> bool { false }
     fn window_thread_process_id(_: isize) -> (u32, u32) { (1, 1) }
     fn foreground_window() -> Result<isize> { Ok(FOREGROUND.with(Cell::get)) }
     fn is_window(hwnd: isize) -> bool { hwnd != 0 }
@@ -180,6 +232,7 @@ impl Workspace {
     fn remove_window(&mut self, _: isize) -> Result<()> { unreachable!() }
 }
 impl WindowManager {
+    fn desktop_foreground_app(hwnd: isize) -> bool { hwnd != 0 }
     fn focused_monitor(&self) -> Option<&Monitor> { Some(&self.0) }
     fn focused_workspace(&self) -> Result<&Workspace> { Err(()) }
     fn focused_workspace_mut(&mut self) -> Result<&mut Workspace> { unreachable!() }
@@ -220,11 +273,30 @@ mod win32 {
     pub(super) const HWND_TOP: HWND = HWND(0);
     pub(super) const SWP_NOMOVE: u32 = 1;
     pub(super) const SWP_NOSIZE: u32 = 2;
-    pub(super) const SWP_SHOWWINDOW: u32 = 4;
+    pub(super) const SWP_SHOWWINDOW: u32 = 0x40;
     pub(super) const SWP_ASYNCWINDOWPOS: u32 = 8;
     pub(super) unsafe fn SendInput(inputs: &[INPUT], _: i32) { assert_eq!(inputs[0].r#type + inputs[0].padding, 0); }
-    pub(super) unsafe fn SetWindowPos(hwnd: HWND, _: Option<HWND>, _: i32, _: i32, _: i32, _: i32, _: u32) -> Native {
-        record(hwnd.0, RAISE_SHOW);
+    pub(super) unsafe fn SetWindowPos(hwnd: HWND, after: Option<HWND>, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Native {
+        use Win32::UI::WindowsAndMessaging::*;
+        if flags & SWP_NOACTIVATE != 0 {
+            let visibility = flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW);
+            assert!(after.is_none());
+            assert_eq!((x, y, w, h), (0, 0, 0, 0));
+            assert_eq!(flags, visibility | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+            assert!(matches!(visibility, SWP_SHOWWINDOW | SWP_HIDEWINDOW));
+            assert!(HIDDEN_HWNDS.is_unlocked());
+            record(hwnd.0, visibility as i32);
+            VISIBILITY.lock().unwrap().insert(hwnd.0, visibility == SWP_SHOWWINDOW);
+            if visibility == SWP_HIDEWINDOW
+                && let Some((after, delivered_during_write)) = DESKTOP_FALLBACK.take()
+            {
+                assert_eq!(FOREGROUND.get(), hwnd.0);
+                FOREGROUND.set(after);
+                if delivered_during_write { desktop_foreground::observe_app(after); }
+            }
+        } else {
+            record(hwnd.0, RAISE_SHOW);
+        }
         Native
     }
     pub(super) unsafe fn SetForegroundWindow(hwnd: HWND) -> Native {
@@ -321,6 +393,53 @@ fn canvas_hide_then_named_restore_finishes_visible() {
 #[test]
 fn canvas_restore_then_named_hide_finishes_hidden() {
     overlapping_intents(102, false, [0, 2]);
+}
+
+#[test]
+fn exact_native_visibility_turn_accounts_for_early_and_delayed_focus_fallback() {
+    let id = std::num::NonZeroU64::new(4000).unwrap();
+    let app = 112;
+    let peer = 130;
+    for early in [true, false] {
+        FOREGROUND.set(app);
+        desktop_foreground::start(id, Some(app));
+        DESKTOP_FALLBACK.set(Some((peer, early)));
+        let (completed, done) = channel();
+        let owner = WindowsApi::window_thread_process_id(app);
+        WindowsApi::reserve_desktop_visibility(app, owner, false, true, Some(id), None, move |ok| {
+            completed.send(ok).unwrap();
+        })();
+        assert_eq!(done.try_recv().unwrap(), desktop_settlement::Visibility::Applied);
+        if !early { desktop_foreground::observe_app(peer); }
+        assert_eq!(desktop_foreground::accepts(id, Some(peer)), Some(true));
+        assert!(desktop_foreground::suppress_model_follow(id, peer));
+        desktop_foreground::observe_app(peer + 1);
+        desktop_foreground::observe_app(peer);
+        assert_eq!(desktop_foreground::accepts(id, Some(peer)), Some(false));
+        desktop_foreground::retire(id);
+    }
+    assert_eq!(actions(app), [0x80, 0x80]);
+    assert!(actions(peer).is_empty());
+}
+
+#[test]
+fn desktop_visibility_survives_navigation_and_restores_behind_pending_hide() {
+    let app = Window { hwnd: 110 };
+    let other = Window { hwnd: 111 };
+    let held = while_busy(app.hwnd, || {
+        app.hide_for_desktop(None, None);
+        assert!(app.desktop_hide_for_reassert().is_some());
+        // Ordinary navigation must not convert this to a different backend.
+        app.hide();
+        assert!(app.desktop_hide_for_reassert().is_some());
+        app.restore();
+        assert!(app.desktop_hide_for_reassert().is_none());
+        other.restore_for_desktop(None); // Not owned by the reveal.
+    });
+    assert!(held.is_empty());
+    assert_eq!(actions(app.hwnd), [0x80, 0x80, 0x40]);
+    assert!(!app.has_desktop_visibility());
+    assert!(actions(other.hwnd).is_empty());
 }
 
 #[test]

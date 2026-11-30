@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import Quickshell
 import Caelestia
 import Caelestia.Config
 import Caelestia.I18n
@@ -14,6 +15,7 @@ Item {
     id: root
 
     required property ScreenState screenState
+    required property ShellScreen screen
     required property var panels
     required property real maxHeight
 
@@ -24,6 +26,17 @@ Item {
     implicitWidth: listWrapper.width + padding * 2
     implicitHeight: search.height + Math.max(listWrapper.height, resultMenu.opened ? resultMenu.implicitHeight + padding : 0)
                     + padding + search.anchors.bottomMargin
+
+    function launchApp(entry: DesktopEntry, normally: bool): void {
+        if (!normally && Apps.usesTemporaryWorkspace(entry)) {
+            const targetScreen = screen;
+            screenState.launcher = false;
+            Apps.launch(entry, targetScreen, false);
+        } else {
+            Apps.launch(entry, screen, normally);
+            screenState.launcher = false;
+        }
+    }
 
     function activateResult(item): void {
         if (!item)
@@ -36,15 +49,14 @@ Item {
         } else if (resultKind === "calc") {
             item.onClicked();
         } else if (resultKind === "apps") {
-            Apps.launch(item.modelData);
-            screenState.launcher = false;
+            launchApp(item.modelData, false);
         } else {
             item.modelData.onClicked(list.currentList);
         }
     }
 
     function resultActions(item): var {
-        return actions.forItem(resultKind, item, () => root.activateResult(item));
+        return actions.forItem(resultKind, item, () => root.activateResult(item), entry => root.launchApp(entry, true));
     }
 
     function openResultMenu(item, position): void {

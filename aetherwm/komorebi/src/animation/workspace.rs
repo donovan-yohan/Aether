@@ -1000,6 +1000,15 @@ pub fn is_running() -> bool {
     ANIMATION_RUNNING.load()
 }
 
+/// Record a visibility-only switch without starting a workspace slide.
+pub(crate) fn workspace_shown_immediately(monitor: isize, index: usize) {
+    SHOWN_WORKSPACES.lock().insert(monitor, index);
+}
+
+pub(crate) fn is_switching_workspace(monitor: isize) -> bool {
+    SWITCHING_MONITORS.lock().contains(&monitor)
+}
+
 /// Called whenever a monitor shows one of its workspaces. Starts an animation when the
 /// shown workspace changes, and blocks until the overlay covers the work area (or a short
 /// timeout elapses) so that the real workspace switch can safely happen underneath it.

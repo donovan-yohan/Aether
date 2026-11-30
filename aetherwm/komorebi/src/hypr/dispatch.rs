@@ -192,6 +192,7 @@ pub fn translate(dispatcher: &str, arg: &str) -> Action {
             workspace_messages(target, mode).map_or_else(|| Action::Unsupported(format!("{dispatcher} {arg}")), Action::Wm)
         }
         "togglespecialworkspace" => Action::ToggleSpecial(arg.to_string()),
+        "toggledesktop" if arg.is_empty() => wm(SocketMessage::ToggleDesktop),
         "focusmonitor" => match arg {
             "l" | "u" | "-1" => wm(SocketMessage::CycleFocusMonitor(CycleDirection::Previous)),
             "r" | "d" | "+1" => wm(SocketMessage::CycleFocusMonitor(CycleDirection::Next)),

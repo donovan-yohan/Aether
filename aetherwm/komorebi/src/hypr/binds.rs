@@ -684,6 +684,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     let mods = MODS.load(Ordering::SeqCst);
+    // Input attribution is physical-only; synthetic down/up must not prime
+    // or rearm it. Leave the existing binding-repeat policy untouched.
+    static APP_HELD: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+    let physical_press = !injected && {
+        let mut keys = APP_HELD.lock();
+        let keys = keys.get_or_insert_with(HashSet::new);
+        if up {
+            keys.remove(&vk);
+            false
+        } else {
+            keys.insert(vk)
+        }
+    };
     let mut held_guard = HELD.lock();
     let held = held_guard.get_or_insert_with(HashSet::new);
 
@@ -711,6 +724,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     drop(held_guard);
 
     let binds = matching(Trigger::Key(vk), mods, false);
+    if physical_press && crate::desktop_reveal::observes_app_input()
+        && !binds.iter().any(|bind| bind.dispatcher.eq_ignore_ascii_case("toggledesktop"))
+        && (desktop_switch_key(vk, mods)
+            || (binds.iter().all(|bind| bind.flags.non_consuming)
+                && desktop_app_key(vk, mods)
+                && WindowsApi::foreground_window().ok().is_some_and(|hwnd| {
+                    WindowsApi::is_window_visible(hwnd) && WindowManager::desktop_foreground_app(hwnd)
+                })))
+    {
+        crate::desktop_reveal::note_app_input();
+    }
     if binds.is_empty() {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
@@ -726,6 +750,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         inject_mask();
     }
     LRESULT(1)
+}
+
+fn desktop_switch_key(vk: u32, mods: u8) -> bool {
+    (mods & ALT != 0 && matches!(vk, 0x09 | 0x1b))
+        || (mods & SUPER != 0 && matches!(vk, 0x09 | 0x30..=0x39))
+}
+
+fn desktop_app_key(vk: u32, mods: u8) -> bool {
+    mods & (SUPER | ALT | CTRL) == 0
+        && matches!(vk, 0x08 | 0x09 | 0x0d | 0x1b | 0x20..=0x28 | 0x2e
+            | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x6f | 0xba..=0xc0 | 0xdb..=0xdf | 0xe2)
 }
 
 /// a window bindm may drag: titled, not a tool/no-activate window (the shell's wallpaper, bars, the desktop are not)
@@ -776,6 +811,11 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
         _ if button != 0 && down => {
+            if crate::desktop_reveal::observes_app_input()
+                && WindowManager::desktop_foreground_app(root_window_at(info.pt))
+            {
+                crate::desktop_reveal::note_app_input();
+            }
             let binds = matching(Trigger::Button(button), mods, false);
             if let Some(bind) = binds.first() {
                 OTHER_KEY.store(true, Ordering::SeqCst);
