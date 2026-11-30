@@ -9,7 +9,10 @@ rustc --edition=2024 --test tests/launcher-workspace/policy.rs -o "$TMPDIR/aethe
 node tests/launcher-workspace/prepared-child.mjs "$TMPDIR"
 node tests/launcher-workspace/wm-custody.mjs "$TMPDIR"
 python3 tests/launcher-workspace/reservation-host.py
+python3 tests/launcher-workspace/reservation-host.py --retirement
 ```
+
+The retirement check holds the WM lock after the real event loop receives the exact exit message, refuses quit, then verifies replay behind native input with a fresh route and foreground.
 
 The Node tests execute shipping QML JavaScript bodies with recording DesktopEntry/Win.AppActions facades and verify native source call sites. The Rust policy probe runs lease policy and framing, including a Unix socket pair. The C++ and Rust custody probes compile the production creation and release/drop bodies against recording Win32 facades. The reservation probe runs production selection, monitor loading, workspace restore, and final-release admission with an injected palette error and intervening foreign workspace contents. The palette-failure controls separately destroy and replace one origin HWND after hide, while a distinct sampled stack head survives; only that survivor may be restored. The quit host additionally holds the real placement lane across a native-owner change and exercises matching/stale park custody and reveal ticket isolation. These are not Windows or mounted-QML tests.
 

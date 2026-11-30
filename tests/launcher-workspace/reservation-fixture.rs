@@ -32,7 +32,14 @@ thread_local! {
 }
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Fault { None, Palette, ChangedForeground, Canvas, ConfigureTail, ReplaceOriginHwnd, DestroyOriginHwnd }
+#[cfg(not(retirement_probe))]
 mod quit { pub fn requested() -> bool { false } }
+#[cfg(retirement_probe)]
+mod quit {
+    use std::sync::{Condvar, Mutex, atomic::{AtomicBool, Ordering}};
+    QUIT_INGRESS
+}
+RETIREMENT_FIXTURE
 mod desktop_reveal {
     pub fn note_app_input() { crate::REVEAL_INPUT.update(|revision| revision + 1); }
     pub fn route_changed() { crate::FOREGROUND_ROUTE.update(|revision| revision + 1); }
@@ -45,6 +52,7 @@ mod special {
     pub fn with_canvas_selection<T>(f: impl FnOnce(Option<(usize, usize)>) -> T) -> T { f(crate::CANVAS.get()) }
 }
 mod hypr { pub mod launch_workspace {
+    #[cfg(retirement_probe)] pub(crate) use crate::{Retirement, prod::apply_retirement, retirement::wake_retirements};
     pub fn navigation_changed() { crate::EPOCH.update(|e| e + 1); }
 } }
 mod animation {
@@ -201,7 +209,9 @@ struct Running { lease: Lease }
 struct Active(Mutex<Vec<Running>>);
 impl Active { fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Running>> { self.0.lock().unwrap() } }
 static ACTIVE: Active = Active(Mutex::new(Vec::new()));
-struct Retirement { lease: Lease, device: String, owned: Option<(u32, ())> }
+struct Retirement { lease: Lease, device: String, owned: Option<(u32, std::sync::Arc<ProcessCustody>)> }
+struct ProcessCustody(std::sync::mpsc::Sender<()>);
+impl Drop for ProcessCustody { fn drop(&mut self) { let _ = self.0.send(()); } }
 const WAIT_TIMEOUT: u32 = 258;
 unsafe fn WaitForSingleObject(_: u32, _: u32) -> u32 { WAIT_TIMEOUT }
 fn raw(_: &u32) -> u32 { 1 }
@@ -237,7 +247,7 @@ mod prod {
 
 mod schedule {
     use super::*;
-    fn setup() -> WindowManager {
+    pub(super) fn setup() -> WindowManager {
         EPOCH.set(1); REVEAL_INPUT.set(0); FOREGROUND_ROUTE.set(0); FOREGROUND.set(11); CANVAS.set(None); PALETTE.set(Fault::None); CONFIGURED.set(None);
         FOCUS_EFFECTS.with_borrow_mut(|v| v.clear()); VISIBILITY.with_borrow_mut(|v| v.clear());
         PALETTE_ERRORS.set(0); NATIVE_RESUME.set(0);

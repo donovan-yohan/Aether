@@ -111,7 +111,7 @@ impl Restores {
         self,
         slow: impl Fn(isize),
         failed: impl Fn(isize),
-        desktop: impl Fn(isize, Visibility),
+        mut desktop: impl FnMut(isize, Visibility),
     ) -> bool {
         let mut restored = true;
         for (hwnd, done) in self.0 {

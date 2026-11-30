@@ -8,8 +8,9 @@ extern crate self as tracing;
 extern crate self as color_eyre;
 macro_rules! debug { ($($tt:tt)*) => {}; }
 macro_rules! info { ($($tt:tt)*) => {}; }
+macro_rules! trace { ($($tt:tt)*) => {}; }
 macro_rules! eyre_error { ($($tt:tt)*) => { () }; }
-pub(crate) use {debug, eyre_error, info};
+pub(crate) use {debug, eyre_error, info, trace};
 mod eyre { pub(crate) use crate::eyre_error as eyre; pub(crate) type Result<T> = crate::Result<T>; }
 mod window_manager_event { pub(crate) use super::WindowManagerEvent; }
 
@@ -31,6 +32,20 @@ impl<T> Shared<T> {
     fn take(&self) -> T where T: Default { self.with_borrow_mut(std::mem::take) }
 }
 static OWNER: Shared<(u32, u32)> = Shared::new((10, 11));
+static OWNER_OVERRIDES: LazyLock<Shared<HashMap<isize, (u32, u32)>>> = LazyLock::new(|| Shared::new(Default::default()));
+struct FixtureMutex<T>(std::sync::Mutex<T>);
+impl<T> FixtureMutex<T> {
+    const fn new(value: T) -> Self { Self(std::sync::Mutex::new(value)) }
+    fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
+}
+static OBJECT_NAME_CHANGE_ON_LAUNCH: FixtureMutex<bool> = FixtureMutex::new(true);
+struct TitleIgnore;
+impl TitleIgnore { fn is_match(&self, _: &str) -> bool { false } }
+static OBJECT_NAME_CHANGE_TITLE_IGNORE_LIST: FixtureMutex<Vec<TitleIgnore>> = FixtureMutex::new(Vec::new());
+static REGEX_IDENTIFIERS: FixtureMutex<()> = FixtureMutex::new(());
+fn should_act(_: &str, _: &str, _: &str, _: &str, rule: &bool, _: &()) -> Option<()> {
+    (*rule).then_some(())
+}
 static FG: Shared<isize> = Shared::new(17);
 static FG_SCRIPT: LazyLock<Shared<std::collections::VecDeque<isize>>> = LazyLock::new(|| Shared::new(Default::default()));
 static ICONIC: Shared<isize> = Shared::new(0);
@@ -53,6 +68,7 @@ static QUEUE: LazyLock<(std::sync::mpsc::SyncSender<WindowManagerEvent>, Shared<
 });
 mod winevent_listener {
     pub fn event_tx() -> std::sync::mpsc::SyncSender<super::WindowManagerEvent> { super::QUEUE.0.clone() }
+    pub fn event_rx() {}
 }
 mod animation { pub mod workspace {
     pub fn window_closing(_: isize) {}
@@ -61,6 +77,8 @@ mod animation { pub mod workspace {
 thread_local! {
     static SPECIAL: Cell<isize> = const { Cell::new(0) };
     static RAW_TICK: Cell<u32> = const { Cell::new(0) };
+    static DETACH_CUSTODY: RefCell<HashMap<isize, (u32,u32)>> = RefCell::new(HashMap::new());
+    static DETACH_RELEASES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static NOTICES: RefCell<Vec<WindowManagerEvent>> = const { RefCell::new(Vec::new()) };
     static MATCHED: RefCell<Vec<Bind>> = const { RefCell::new(Vec::new()) };
     static DELIVERED: Cell<usize> = const { Cell::new(0) };
@@ -72,11 +90,19 @@ impl Window {
     fn is_visible(self) -> bool { WindowsApi::is_window_visible(self.hwnd) }
     fn is_miminized(self) -> bool { false }
     fn is_cloaked(self) -> Result<bool> { Ok(false) }
-    fn has_desktop_visibility(self) -> bool { false }
+    fn has_desktop_visibility(self) -> bool { DETACH_CUSTODY.with_borrow(|m| m.get(&self.hwnd) == Some(&OWNER.get())) }
+    fn release_desktop_unmanaged(self, owner: (u32,u32)) {
+        assert_eq!(owner, OWNER.get());
+        assert!(self.has_desktop_visibility());
+        DETACH_RELEASES.with_borrow_mut(|v| v.push(self.hwnd));
+    }
     fn class(self) -> Result<&'static str> { Ok("App") }
+    fn title(self) -> Result<&'static str> { Ok("title") }
+    fn exe(self) -> Result<&'static str> { Ok("app.exe") }
+    fn path(self) -> Result<&'static str> { Ok("app.exe") }
     fn closes_at_app_start(self) -> bool { self.hwnd == STARTUP.get() }
     fn hide_stale_show(self, owner: (u32, u32)) {
-        WindowsApi::reserve_visibility(self.hwnd, Some(owner), false, /* STALE_REPAIR_ARG */ move || self.native_hide())();
+        WindowsApi::reserve_visibility(self.hwnd, Some(owner), false, /* STALE_REPAIR_ARG */ move |/* VISIBILITY_CALLBACK_ARG */| self.native_hide())();
     }
     fn native_hide(self) {
         if HIDDEN.with_borrow_mut(|hidden| hidden.insert(self.hwnd)) {
@@ -101,7 +127,9 @@ impl WindowsApi {
         Ok(FG.get())
     }
     fn is_window_visible(hwnd: isize) -> bool { hwnd != 0 && !HIDDEN.with_borrow(|h| h.contains(&hwnd)) }
-    fn window_thread_process_id(_: isize) -> (u32, u32) { OWNER.get() }
+    fn window_thread_process_id(hwnd: isize) -> (u32, u32) {
+        OWNER_OVERRIDES.with_borrow(|owners| owners.get(&hwnd).copied()).unwrap_or_else(|| OWNER.get())
+    }
     fn is_window(hwnd: isize) -> bool { hwnd != 0 && hwnd == LIVE_CLOSE.get() }
     fn is_iconic(hwnd: isize) -> bool { ICONIC.get() == hwnd }
     fn close_window(hwnd: isize) -> Result<()> { CLOSE_REQUESTS.with_borrow_mut(|requests| requests.push(hwnd)); Ok(()) }
@@ -112,12 +140,13 @@ unsafe fn GetThreadDpiAwarenessContext() -> DPI_AWARENESS_CONTEXT { DPI_AWARENES
 unsafe fn SetThreadDpiAwarenessContext(ctx: DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT { ctx }
 /* NATIVE_PLACEMENT */
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum WinEvent { ObjectShow, SystemMinimizeEnd, ObjectUncloaked, SystemForeground, ObjectFocus }
+enum WinEvent { ObjectShow, ObjectNameChange, SystemMinimizeEnd, ObjectUncloaked, SystemForeground, ObjectFocus }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum WindowManagerEvent {
     Show(WinEvent, Window), DesktopPassiveShow(Window, (u32, u32)),
-    TopLevelObservation(WinEvent, Window, (u32, u32), u64), Manage(Window), Unmanage(Window),
+    TopLevelObservation(WinEvent, Window, (u32, u32), u64), Manage(Window), Unmanage(Window), UnmanageExplicit(Window, (u32,u32)),
     Uncloak(WinEvent, Window), FocusChange(WinEvent, Window), MoveResizeEnd(WinEvent, Window), Destroy(WinEvent, Window),
+    TitleUpdate(WinEvent, Window),
 }
 impl WindowManagerEvent {
     fn map(winevent: WinEvent, window: Window) -> Option<Self> {
@@ -126,7 +155,7 @@ impl WindowManagerEvent {
         }
     }
     fn hwnd(self) -> isize {
-        match self { Self::Show(_, w) | Self::FocusChange(_, w) => w.hwnd, _ => 0 }
+        match self { Self::Show(_, w) | Self::FocusChange(_, w) | Self::TitleUpdate(_, w) => w.hwnd, _ => 0 }
     }
     /* SUBSCRIBER_MAP */
 }
@@ -160,6 +189,7 @@ fn current_virtual_desktop() -> Option<Vec<u8>> { Some(vec![1]) }
 struct Container { windows: Vec<Window>, focused: usize }
 impl Container {
     fn contains_window(&self, hwnd: isize) -> bool { self.idx_for_window(hwnd).is_some() }
+    fn windows(&self) -> &[Window] { &self.windows }
     fn idx_for_window(&self, hwnd: isize) -> Option<usize> { self.windows.iter().position(|w| w.hwnd == hwnd) }
     fn focused_window(&self) -> Option<&Window> { self.windows.get(self.focused) }
     fn focus_window(&mut self, idx: usize) { self.focused = idx; }
@@ -173,6 +203,12 @@ struct Workspace {
     maximized_window: Option<Window>, layer: WorkspaceLayer,
 }
 impl Workspace {
+    fn remove_window(&mut self, hwnd: isize) -> Result<()> {
+        for container in &mut self.containers { container.windows.retain(|w| w.hwnd != hwnd); }
+        self.floating.retain(|w| w.hwnd != hwnd);
+        Ok(())
+    }
+    fn remove_desktop_hidden_window(&mut self, hwnd: isize) -> Result<()> { self.remove_window(hwnd) }
     /* MONOCLE_POLICY */
     fn contains_window(&self, hwnd: isize) -> bool {
         self.container_idx_for_window(hwnd).is_some() || self.floating.iter().any(|w| w.hwnd == hwnd)
@@ -202,6 +238,7 @@ impl Monitor {
     fn workspaces(&self) -> &[Workspace] { &self.workspaces }
     fn focused_workspace_idx(&self) -> usize { self.selected }
     fn focused_workspace_mut(&mut self) -> Option<&mut Workspace> { self.workspaces.get_mut(self.selected) }
+    fn focused_workspace(&self) -> Option<&Workspace> { self.workspaces.get(self.selected) }
     fn focus_workspace(&mut self, index: usize) -> Result<()> {
         if index != self.selected { desktop_reveal::route_changed(); }
         self.selected = index;
@@ -216,7 +253,17 @@ impl Monitor {
 struct WindowManager {
     monitor: usize, monitors: Vec<Monitor>, desktop_presentation_owners: Option<HashMap<isize, (u32,u32)>>,
     virtual_desktop_id: Option<Vec<u8>>, known_hwnds: HashMap<isize, (usize,usize)>,
+    already_moved_window_handles: Mutex<HashSet<isize>>,
     mouse_follows_focus: bool, work_area_offset: Option<()>, admissions: Vec<isize>, unmanages: Vec<isize>,
+    command_listener: Listener,
+}
+#[derive(Clone, Copy)]
+struct Listener;
+impl Listener { fn try_clone(self) -> Result<Self> { Ok(self) } }
+struct StaticConfig;
+impl StaticConfig {
+    fn preload(_: &std::path::PathBuf, _: (), _: Option<Listener>) -> Result<WindowManager> { Ok(new_model(false)) }
+    fn reload(_: &std::path::PathBuf, _: &mut WindowManager) -> Result<()> { Ok(()) }
 }
 impl AsRef<()> for WindowManager { fn as_ref(&self) -> &() { &() } }
 impl WindowManager {
@@ -234,8 +281,21 @@ impl WindowManager {
     }
     fn clear_desktop_reveal(&self) {}
     fn tidy_dynamic_workspaces(&self) {}
-    fn update_known_hwnds(&self) {}
+    /* PRESENTATION_REINDEX */
+    fn replace_configuration_for_host(&mut self, config: &std::path::PathBuf) -> Result<()> {
+        /* REPLACE_CONFIGURATION */
+        Ok(())
+    }
+    fn init(&mut self) -> Result<()> {
+        // New config discovers the current native windows, not the old model.
+        self.monitors[1].workspaces[2].containers[0].windows.extend([Window::from(72), Window::from(75)]);
+        Ok(())
+    }
+    fn restore_all_windows(&mut self, _: bool) -> Result<()> { Ok(()) }
     fn focused_window(&self) -> Result<Window> { Err(()) }
+    fn focused_workspace(&self) -> Result<&Workspace> { self.focused_monitor().and_then(Monitor::focused_workspace).ok_or(()) }
+    fn focused_workspace_mut(&mut self) -> Result<&mut Workspace> { self.focused_monitor_mut().and_then(Monitor::focused_workspace_mut).ok_or(()) }
+    fn update_focused_workspace(&mut self, _: bool, _: bool) -> Result<()> { Ok(()) }
     fn consume(&mut self, event: WindowManagerEvent) -> Result<()> {
         let result = self.process_event(event);
         settle(71);
@@ -246,9 +306,13 @@ impl WindowManager {
         /* DEFERRED */
         /* RESOLVE */
         /* STARTUP_CLOSE */
+        /* RELEASE_ADMISSION */
         /* MONITOR_FOLLOW */
         match event {
-            WindowManagerEvent::Unmanage(window) => self.unmanages.push(window.hwnd),
+            WindowManagerEvent::Unmanage(window) | WindowManagerEvent::UnmanageExplicit(window, _) => {
+                self.remove_event_window(event, window)?;
+                self.unmanages.push(window.hwnd);
+            }
             WindowManagerEvent::Show(_, window) | WindowManagerEvent::Uncloak(_, window) | WindowManagerEvent::Manage(window) => {
                 let mut needs_reconciliation = None;
                 let mut proceed = true;
@@ -276,6 +340,7 @@ fn setup(armed: bool, used: bool) -> WindowManager {
     LAUNCHER_STARTUP.set(0);
     CONTINUED_FOCUS.with_borrow_mut(Vec::clear);
     OWNER.set((10, 11));
+    OWNER_OVERRIDES.with_borrow_mut(HashMap::clear);
     FG.set(17);
     FG_SCRIPT.with_borrow_mut(|script| script.clear());
     ICONIC.set(0);
@@ -286,6 +351,11 @@ fn setup(armed: bool, used: bool) -> WindowManager {
     HIDDEN.with_borrow_mut(HashSet::clear);
     HIDES.with_borrow_mut(Vec::clear);
     NOTICES.with_borrow_mut(Vec::clear);
+    DETACH_CUSTODY.with_borrow_mut(HashMap::clear);
+    DETACH_RELEASES.with_borrow_mut(Vec::clear);
+    new_model(armed)
+}
+fn new_model(armed: bool) -> WindowManager {
     let mut monitors = (0..2).map(|_| Monitor {
         workspaces: (0..3).map(|_| Workspace::default()).collect(), selected: 0,
         last_focused_workspace: None, desktop_reveal: Reveal,
@@ -294,7 +364,8 @@ fn setup(armed: bool, used: bool) -> WindowManager {
     WindowManager {
         monitor: 0, monitors, desktop_presentation_owners: armed.then(|| [(71, OWNER.get())].into_iter().collect()),
         virtual_desktop_id: None, known_hwnds: [(71, (1,2))].into_iter().collect(),
-        mouse_follows_focus: false, work_area_offset: None, admissions: vec![], unmanages: vec![],
+        already_moved_window_handles: Mutex(std::sync::Mutex::new(HashSet::new())),
+        mouse_follows_focus: false, work_area_offset: None, admissions: vec![], unmanages: vec![], command_listener: Listener,
     }
 }
 fn observed(kind: WinEvent, hwnd: isize, child: i32, legacy_tick: u32) -> WindowManagerEvent {
@@ -303,6 +374,59 @@ fn observed(kind: WinEvent, hwnd: isize, child: i32, legacy_tick: u32) -> Window
 }
 fn route(wm: &WindowManager) -> (usize, usize) { (wm.monitor, wm.monitors[1].selected) }
 fn settle(hwnd: isize) { placement_lane::completion(hwnd).recv_timeout(WAIT).unwrap(); }
+
+#[test]
+fn managed_name_change_does_not_navigate_before_real_foreground() {
+    let mut wm = setup(true, true);
+    FG.set(71);
+    let fg = observed(WinEvent::SystemForeground, 71, 0, 0);
+    let route_before = route(&wm);
+    wm.consume(observed(WinEvent::ObjectNameChange, 71, 0, 0)).unwrap();
+    assert_eq!(route(&wm), route_before, "managed title change moved the route before foreground ingress");
+    assert!(HIDES.take().is_empty());
+    assert_eq!(NOTICES.take(), [WindowManagerEvent::TitleUpdate(WinEvent::ObjectNameChange, Window::from(71))]);
+    wm.consume(fg).unwrap();
+    assert_eq!(route(&wm), (1, 2), "title change must not mute corroborated native foreground");
+}
+
+#[test]
+fn managed_name_change_rejects_stale_owner_but_keeps_first_launcher_admission() {
+    let mut wm = setup(true, true);
+    let stale = observed(WinEvent::ObjectNameChange, 71, 1, 0);
+    OWNER.set((20, 22));
+    wm.consume(stale).unwrap();
+    assert_eq!(route(&wm), (0, 0), "stale owner name change moved the route");
+    assert!(NOTICES.take().is_empty());
+
+    LAUNCHER_STARTUP.set(72);
+    wm.consume(observed(WinEvent::ObjectNameChange, 72, 0, 0)).unwrap();
+    assert_eq!(route(&wm), (0, 0));
+    assert_eq!(wm.admissions, [72]);
+    assert!(wm.monitors[0].workspaces[0].contains_window(72));
+}
+
+#[test]
+fn configuration_replacement_rebuilds_desktop_presentation_owners() {
+    for enabled in [true, false] {
+        let mut wm = setup(enabled, enabled);
+        if let Some(owners) = &mut wm.desktop_presentation_owners { owners.insert(77, (17, 18)); }
+        OWNER_OVERRIDES.with_borrow_mut(|owners| owners.extend([(71, (51, 61)), (72, (52, 62)), (75, (0, 63))]));
+        wm.replace_configuration_for_host(&"fixture.json".into()).unwrap();
+        let expected = enabled.then(|| HashMap::from([(71, (51, 61)), (72, (52, 62)), (75, (0, 0))]));
+        assert_eq!(wm.desktop_presentation_owners, expected, "config swap dropped tracking or copied stale/invalid owners");
+        if enabled {
+            wm.consume(observed(WinEvent::ObjectShow, 71, 0, 0)).unwrap();
+            assert_eq!(route(&wm), (0, 0));
+            assert!(!WindowsApi::is_window_visible(71));
+            OWNER_OVERRIDES.with_borrow_mut(|owners| owners.insert(75, (55, 65)));
+            wm.update_known_hwnds();
+            NOTICES.take();
+            wm.consume(observed(WinEvent::ObjectNameChange, 75, 0, 0)).unwrap();
+            assert_eq!(route(&wm), (0, 0));
+            assert!(NOTICES.take().is_empty(), "reindex certified an unverified member's reuse");
+        }
+    }
+}
 
 #[cfg(repair_foreground_probe)]
 #[test]
@@ -779,4 +903,41 @@ fn purposeful_real_keys_reaching_visible_fallback_invalidate_but_control_events_
     key(0x47, 0x10); // synthetic down does not hide the next physical down
     key(0x47, 0);
     assert_eq!(desktop_reveal::input_revision() - initial, 2);
+}
+#[test]
+fn separate_maximized_member_restored_beside_monocle_is_not_rehidden() {
+    let mut wm = setup(true, true);
+    wm.monitors[1].focus_workspace(2).unwrap();
+    let ws = &mut wm.monitors[1].workspaces[2];
+    ws.monocle_container = Some(Container { windows: vec![Window::from(74)], focused: 0 });
+    ws.maximized_window = Some(Window::from(75));
+    ws.floating.push(Window::from(76));
+    for hwnd in [74, 75, 76] { wm.desktop_presentation_owners.as_mut().unwrap().insert(hwnd, OWNER.get()); }
+    for hwnd in [71, 74, 75, 76] {
+        wm.consume(observed(WinEvent::ObjectShow, hwnd, 0, 0)).unwrap();
+        settle(hwnd);
+    }
+    assert!(WindowsApi::is_window_visible(75), "passive Show re-hid restored separate maximized member");
+    assert!(WindowsApi::is_window_visible(74));
+    assert!(!WindowsApi::is_window_visible(71) && !WindowsApi::is_window_visible(76));
+    assert_eq!(route(&wm), (0, 2));
+}
+#[test]
+fn explicit_unmanage_hands_off_inverse_only_after_last_membership_and_matching_owner() {
+    for (explicit, replaced, peer_member) in [(true, false, false), (false, false, false), (true, true, false), (true, false, true)] {
+        let mut wm = setup(true, true);
+        wm.focus_monitor(1).unwrap();
+        wm.monitors[1].focus_workspace(2).unwrap();
+        let window = Window::from(71);
+        let owner = OWNER.get();
+        DETACH_CUSTODY.with_borrow_mut(|m| m.insert(71, owner));
+        if peer_member { wm.monitors[0].workspaces[0].floating.push(window); }
+        let event = if explicit { WindowManagerEvent::UnmanageExplicit(window, owner) }
+            else { WindowManagerEvent::Unmanage(window) }; // the animated close producer
+        if replaced { OWNER.set((20, 21)); }
+        wm.consume(event).unwrap();
+        let expected = if explicit && !replaced && !peer_member { vec![71] } else { vec![] };
+        assert_eq!(DETACH_RELEASES.take(), expected, "explicit Unmanage did not hand off its desktop inverse");
+        assert_eq!(wm.focused_workspace().unwrap().contains_window(71), replaced);
+    }
 }

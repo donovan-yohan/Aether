@@ -22,6 +22,10 @@ def between(text, start, end):
 
 
 def main():
+    args = sys.argv[1:]
+    composed = "--composed-retirement" in args
+    if composed:
+        args.remove("--composed-retirement")
     window = (SRC / "window.rs").read_text()
     api = (SRC / "windows_api.rs").read_text()
     win_methods = between(window, "    pub(crate) fn restore_desktop_orphans(", "    pub fn minimize(")
@@ -42,7 +46,7 @@ def main():
     exit_tail = between(main_source, "        if WindowManager::finish_shutdown(", "\n    }")
     exit_tail = exit_tail.replace("std::process::exit", "exit_at_main_boundary") + " else { exit_at_main_boundary(-1); }"
     wm = (SRC / "window_manager.rs").read_text()
-    finish = between(wm, "    pub fn finish_shutdown(", "    fn windows_for_restoration(")
+    finish = between(wm, "    pub fn finish_shutdown(", "    fn windows_to_rehide_after_quit(" if "fn windows_to_rehide_after_quit(" in wm else "    fn windows_for_restoration(")
     restore = between(wm, "    fn restore_windows(", "    #[tracing::instrument(skip(self))]")
     source = HARNESS.replace("DESKTOP_LEDGER", hide_ledger).replace("LANE_PATH", json.dumps(str(SRC / "placement_lane.rs"), ensure_ascii=False))
     focus_path = json.dumps(str(SRC / "desktop_foreground.rs"), ensure_ascii=False)
@@ -61,11 +65,43 @@ def main():
         harness = Path(temp) / "quit.rs"
         binary = Path(temp) / ("quit-host.exe" if os.name == "nt" else "quit-host")
         quit_fixture = Path(__file__).with_name("quit-fixture.rs").read_text()
+        if "fn release_desktop_unmanaged(" not in window:
+            # The new API-specific inverse control cannot compile on the old
+            # source. Keep the old consumer RED in run-input-event-host.py.
+            quit_fixture = quit_fixture.replace(
+                "#[test]\nfn explicit_detach_releases_exact_inverse", "#[cfg(any())]\n#[test]\nfn explicit_detach_releases_exact_inverse")
+        if "pub(crate) enum Phase" not in (SRC / "desktop_settlement.rs").read_text():
+            quit_fixture = quit_fixture.replace("desktop_settlement::Phase::Hide, ", "")
+        if composed:
+            events = (SRC / "process_event.rs").read_text()
+            launcher = (SRC / "hypr/launch_workspace.rs").read_text()
+            pieces = {
+                "COMPOSED_LISTENER": between(events, "fn run_event_loop(", "\nfn dispatch_event("),
+                "COMPOSED_MESSAGE": between(launcher, "pub(crate) struct Retirement {", "\nfn retirement_channel("),
+                "COMPOSED_RETIREMENT": between(launcher, "pub(crate) fn apply_retirement(", "\nfn retirement_destination("),
+                "COMPOSED_WAKE": between(launcher, "fn retirement_wake_channel(", "\nfn filetime(")
+                    .replace("pub(crate) fn wake_retirements()", "fn publish_retirement_wake()"),
+            }
+            for marker, body in pieces.items():
+                token = f"/* {marker} */"
+                assert quit_fixture.count(token) == 1, token
+                quit_fixture = quit_fixture.replace(token, body)
         harness.write_text(source + quit_fixture.replace("MAIN_EXIT_TAIL!();", exit_tail), encoding="utf-8")
+        env = os.environ | {"AETHER_QUIT_FIXTURE_DIR": temp}
+        if composed:
+            manifest = Path(temp) / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname="aether-quit-composed-host"\nversion="0.0.0"\nedition="2024"\n'
+                '[lib]\npath="quit.rs"\n[dependencies]\ncrossbeam-channel="=0.5.15"\ncrossbeam-utils="=0.8.21"\n'
+                '[lints.rust]\nunexpected_cfgs = { level = "warn", check-cfg = ["cfg(composed_retirement)"] }\n'
+            )
+            env |= {"RUSTFLAGS": "--cfg composed_retirement", "CARGO_TARGET_DIR": str(Path(temp) / "target")}
+            return subprocess.run(["cargo", "test", "--offline", "--manifest-path", str(manifest),
+                                   "--lib", "--", "--test-threads=1", "composed_retirement::", *args],
+                                  env=env, timeout=50).returncode
         subprocess.run([*rustc, "--edition=2024", "-Dwarnings", "--test", str(harness),
                         "-o", str(binary)], check=True, timeout=30)
-        env = os.environ | {"AETHER_QUIT_FIXTURE_DIR": temp}
-        return subprocess.run([str(binary), "--test-threads=1", *sys.argv[1:]], env=env, timeout=25).returncode
+        return subprocess.run([str(binary), "--test-threads=1", *args], env=env, timeout=25).returncode
 
 
 HARNESS = r'''
@@ -137,6 +173,9 @@ static OUTCOMES: Mutex<Vec<(isize, &'static str)>> = Mutex::new(Vec::new());
 static FOREGROUND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static VISIBILITY: std::sync::LazyLock<Mutex<HashMap<isize, bool>>> = std::sync::LazyLock::new(Mutex::default);
 static MISS_EFFECT: Mutex<Option<isize>> = Mutex::new(None);
+static ICONIC: Mutex<Option<isize>> = Mutex::new(None);
+static CLOAKED: Mutex<Option<isize>> = Mutex::new(None);
+static MISS_ORDINARY_HIDE: Mutex<Option<isize>> = Mutex::new(None);
 fn report_desktop_outcome(hwnd: isize, message: &'static str) {
     OUTCOMES.lock().unwrap().push((hwnd, message));
 }
@@ -192,6 +231,9 @@ mod com {
     impl View {
         unsafe fn set_cloak(self, _kind: u32, flags: i32) -> Result<()> {
             record_native(self.0, flags);
+            let mut cloaked = CLOAKED.lock().unwrap();
+            if flags == 2 { *cloaked = Some(self.0); }
+            else if *cloaked == Some(self.0) { *cloaked = None; }
             Ok(())
         }
     }
@@ -211,6 +253,8 @@ PARK_TYPES
         PARKED.lock().insert(hwnd, ParkState { owner: Some(WindowsApi::window_thread_process_id(hwnd)), active: Some(Arc::clone(&origin)), recovery: Some(origin), restoring: None });
     }
     pub fn ledger_is_available() -> bool { PARKED.0.try_lock().is_ok() }
+    #[allow(dead_code)]
+    pub fn is_physically_parked(_: isize) -> bool { panic!("unexpected park readback") }
     fn save(_: &Origins) {} // The journal durability slice is out of scope.
 UNPARK
 }
@@ -248,9 +292,9 @@ impl Window {
     fn exe(self) -> Result<String> { Ok(String::new()) }
     fn class(self) -> Result<String> { Ok(String::new()) }
     fn path(self) -> Result<String> { Ok(String::new()) }
-    fn is_visible(self) -> bool { true }
+    fn is_visible(self) -> bool { WindowsApi::is_window_visible(self.hwnd) }
     fn is_miminized(self) -> bool { false }
-    fn is_cloaked(self) -> Result<bool> { Ok(false) }
+    fn is_cloaked(self) -> Result<bool> { Ok(*CLOAKED.lock().unwrap() == Some(self.hwnd)) }
     fn add_title_bar(self) -> Result<()> { Ok(()) }
     fn remove_accent(self) -> Result<()> { Ok(()) }
     fn opaque(self) -> Result<()> { Ok(()) }
@@ -307,6 +351,16 @@ type SHOW_WINDOW_CMD = ShowCommand;
 #[allow(non_snake_case)]
 unsafe fn ShowWindow(hwnd: HWND, command: ShowCommand) -> bool {
     record_native(hwnd.0, command);
+    match command {
+        0 => {
+            let mut miss = MISS_ORDINARY_HIDE.lock().unwrap();
+            if *miss == Some(hwnd.0) { *miss = None; }
+            else { VISIBILITY.lock().unwrap().insert(hwnd.0, false); }
+        }
+        4 => { VISIBILITY.lock().unwrap().insert(hwnd.0, true); }
+        6 => { *ICONIC.lock().unwrap() = Some(hwnd.0); }
+        _ => {}
+    }
     false
 }
 #[derive(Clone, Copy)]
@@ -314,7 +368,7 @@ enum WindowHandlingBehaviour { Sync }
 static WINDOW_HANDLING_BEHAVIOUR: Value<WindowHandlingBehaviour> = Value(WindowHandlingBehaviour::Sync);
 impl WindowsApi {
     fn is_window_visible(hwnd: isize) -> bool { *VISIBILITY.lock().unwrap().get(&hwnd).unwrap_or(&true) }
-    fn is_iconic(_: isize) -> bool { false }
+    fn is_iconic(hwnd: isize) -> bool { *ICONIC.lock().unwrap() == Some(hwnd) }
     fn window_thread_process_id(hwnd: isize) -> WindowOwner {
         let mut owners = OWNER_SCRIPT.lock().unwrap();
         if let Some((target, sequence)) = owners.as_mut() && *target == hwnd {
@@ -377,6 +431,10 @@ impl WindowManager {
     #[allow(dead_code)]
     fn clear_desktop_reveal(&mut self) {}
     fn windows_for_restoration(&self) -> Vec<(Window, bool)> { self.0.clone() }
+    #[allow(dead_code)]
+    fn windows_to_rehide_after_quit(&self) -> std::collections::HashSet<isize> {
+        self.0.iter().filter_map(|(window, _)| (window.hwnd != 934).then_some(window.hwnd)).collect()
+    }
 FINISH_SHUTDOWN
 RESTORE_WINDOWS
 }
@@ -388,6 +446,14 @@ const WATCHDOG: Duration = Duration::from_secs(5);
 // fixture. This stand-in checks where the main exit tail calls that settlement boundary.
 static LAUNCH_DRAIN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LAUNCH_DRAIN: Lock<Option<(Sender<()>, Receiver<()>)>> = Lock(Mutex::new(None));
+mod hypr {
+    pub mod launch_workspace {
+        #[cfg(not(composed_retirement))]
+        pub fn wake_retirements() {}
+        #[cfg(composed_retirement)]
+        pub(crate) use crate::composed_retirement::{Retirement, apply_retirement, wake_retirements};
+    }
+}
 mod komorebi {
     pub mod hypr {
         pub fn settle_launcher_creation_for_quit() {

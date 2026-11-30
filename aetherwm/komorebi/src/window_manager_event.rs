@@ -49,6 +49,9 @@ pub enum WindowManagerEvent {
     MouseCapture(WinEvent, Window),
     Manage(Window),
     Unmanage(Window),
+    /// Explicit command, not animated close; retain the native owner across the queue.
+    #[serde(skip)]
+    UnmanageExplicit(Window, (u32, u32)),
     Raise(Window),
     TitleUpdate(WinEvent, Window),
 }
@@ -59,7 +62,7 @@ impl Display for WindowManagerEvent {
             Self::Manage(window) => {
                 write!(f, "Manage (Window: {window})")
             }
-            Self::Unmanage(window) => {
+            Self::Unmanage(window) | Self::UnmanageExplicit(window, _) => {
                 write!(f, "Unmanage (Window: {window})")
             }
             Self::Destroy(winevent, window) => {
@@ -129,6 +132,7 @@ impl WindowManagerEvent {
             | Self::Raise(window)
             | Self::Manage(window)
             | Self::Unmanage(window)
+            | Self::UnmanageExplicit(window, _)
             | Self::TitleUpdate(_, window) => window,
         }
     }
@@ -154,7 +158,7 @@ impl WindowManagerEvent {
             Self::TopLevelObservation(..) => "FocusChange",
             WindowManagerEvent::MouseCapture(_, _) => "MouseCapture",
             WindowManagerEvent::Manage(_) => "Manage",
-            WindowManagerEvent::Unmanage(_) => "Unmanage",
+            WindowManagerEvent::Unmanage(_) | Self::UnmanageExplicit(..) => "Unmanage",
             WindowManagerEvent::Raise(_) => "Raise",
             WindowManagerEvent::TitleUpdate(_, _) => "TitleUpdate",
         }
@@ -175,6 +179,7 @@ impl WindowManagerEvent {
             | WindowManagerEvent::TitleUpdate(event, _) => Some(event.to_string()),
             WindowManagerEvent::Manage(_)
             | WindowManagerEvent::Unmanage(_)
+            | Self::UnmanageExplicit(..)
             | WindowManagerEvent::ModifierDragEnd(..)
             | WindowManagerEvent::DesktopRevealSettled(_)
             | WindowManagerEvent::Raise(_) => None,
@@ -185,6 +190,7 @@ impl WindowManagerEvent {
     pub(crate) fn subscriber_event(self) -> Self {
         match self {
             Self::ModifierDragEnd(window, ..) => Self::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, window),
+            Self::UnmanageExplicit(window, _) => Self::Unmanage(window),
             event => event,
         }
     }

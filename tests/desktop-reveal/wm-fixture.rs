@@ -695,3 +695,24 @@ fn duplicate_monitor_and_pause_never_partially_apply() {
     assert_eq!(selection(&wm), (0, 0));
     assert!(effects().is_empty());
 }
+#[test]
+fn grouped_return_same_owner_failure_reaches_wm_result_without_replay() {
+    let mut wm = setup();
+    assert!(wm.toggle_desktop(None).unwrap());
+    HOLD_TURNS.set(true);
+    assert!(wm.toggle_desktop(None).unwrap());
+    assert!(!wm.toggle_desktop(None).unwrap(), "distinct press was queued during return");
+    HOLD_TURNS.set(false);
+    let turns = TURNS.take();
+    assert!(turns.len() >= 2 && turns.iter().all(|(_, show, _)| *show));
+    let failing = turns[0].0;
+    for (i, (hwnd, show, turn)) in turns.into_iter().enumerate() {
+        fixture_finish(hwnd, show, turn, if i == 0 { Visibility::Failed } else { Visibility::Applied });
+    }
+    let event = NATIVE_EVENTS.1.lock().unwrap().recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let result = wm.process_event(event);
+    assert!(result.is_err(), "failed desktop return was reported as successful");
+    assert!(!WindowsApi::is_window_visible(failing));
+    assert!(wm.monitors().iter().all(|m| m.desktop_reveal.group().is_none()));
+    assert!(wm.toggle_desktop(None).unwrap(), "failure left settlement ingress wedged");
+}

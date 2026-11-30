@@ -10,8 +10,15 @@ pub(crate) enum Visibility {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Phase {
+    Hide,
+    Return,
+}
+
 struct Flight {
     visit: NonZeroU64,
+    phase: Phase,
     result: Option<bool>, // all native turns returned; true if one failed
     presses: Vec<u64>,
 }
@@ -33,11 +40,11 @@ pub(crate) fn defer_press(revision: u64) -> Result<bool, &'static str> {
     Ok(true)
 }
 
-pub(crate) fn take_settled(visit: NonZeroU64) -> Option<(bool, Vec<u64>)> {
+pub(crate) fn take_settled(visit: NonZeroU64) -> Option<(Phase, bool, Vec<u64>)> {
     let mut flight = FLIGHT.lock().unwrap();
     let active = flight.as_ref().filter(|active| active.visit == visit)?;
     let failed = active.result?;
-    Some((failed, flight.take().unwrap().presses))
+    Some((active.phase, failed, flight.take().unwrap().presses))
 }
 
 type Wake = Box<dyn FnOnce(NonZeroU64) + Send>;
@@ -64,11 +71,29 @@ pub(crate) fn begin(
     count: usize,
     wake: impl FnOnce(NonZeroU64) + Send + 'static,
 ) -> Vec<Turn> {
+    begin_phase(Phase::Hide, visit, count, wake)
+}
+
+pub(crate) fn begin_return(
+    visit: NonZeroU64,
+    count: usize,
+    wake: impl FnOnce(NonZeroU64) + Send + 'static,
+) -> Vec<Turn> {
+    begin_phase(Phase::Return, visit, count, wake)
+}
+
+fn begin_phase(
+    phase: Phase,
+    visit: NonZeroU64,
+    count: usize,
+    wake: impl FnOnce(NonZeroU64) + Send + 'static,
+) -> Vec<Turn> {
     assert!(count > 0);
     let mut flight = FLIGHT.lock().unwrap();
     assert!(flight.is_none());
     *flight = Some(Flight {
         visit,
+        phase,
         result: None,
         presses: Vec::new(),
     });

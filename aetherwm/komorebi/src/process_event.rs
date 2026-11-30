@@ -70,22 +70,62 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
 
     std::thread::spawn(move || {
         tracing::info!("listening");
-        let retirements = crate::hypr::launch_workspace::retirement_receiver();
-        loop {
-            // Apply already-queued native events before an exit-driven focus change. The
-            // retirement path also rechecks native foreground for events not enqueued yet.
-            crossbeam_channel::select_biased! {
-                recv(receiver) -> result => {
-                    let Ok(event) = result else { break; };
-                    dispatch_event(&wm, event);
+        run_event_loop(
+            &wm,
+            receiver,
+            crate::hypr::launch_workspace::retirement_receiver(),
+            crate::hypr::launch_workspace::retirement_wake_receiver(),
+        );
+    });
+}
+
+fn run_event_loop(
+    wm: &Mutex<WindowManager>,
+    receiver: crossbeam_channel::Receiver<WindowManagerEvent>,
+    retirements: crossbeam_channel::Receiver<crate::hypr::launch_workspace::Retirement>,
+    reopened: crossbeam_channel::Receiver<()>,
+) {
+    use crossbeam_channel::TryRecvError;
+
+    let suspended = crossbeam_channel::never();
+    let mut deferred = None;
+    loop {
+        if !crate::quit::requested() && let Some(retirement) = deferred.take() {
+            // A dequeue can race the quit request. Keep that exact message at
+            // the head; native input gets the same priority on replay.
+            deferred = match receiver.try_recv() {
+                Ok(event) => {
+                    dispatch_event(wm, event);
+                    Some(retirement)
                 }
-                recv(retirements) -> result => {
-                    let Ok(retirement) = result else { break; };
-                    crate::hypr::launch_workspace::apply_retirement(&mut wm.lock(), retirement);
+                Err(TryRecvError::Empty) => {
+                    crate::hypr::launch_workspace::apply_retirement(&mut wm.lock(), retirement)
                 }
+                Err(TryRecvError::Disconnected) => break,
+            };
+            continue;
+        }
+        let retirement_rx = if crate::quit::requested() || deferred.is_some() {
+            &suspended
+        } else {
+            &retirements
+        };
+        // Keep native events flowing, including the visibility settlement on
+        // which quit can depend; only the retirement receiver is suspended.
+        crossbeam_channel::select_biased! {
+            recv(receiver) -> result => {
+                let Ok(event) = result else { break; };
+                dispatch_event(wm, event);
+            }
+            recv(reopened) -> result => {
+                if result.is_err() { break; }
+            }
+            recv(retirement_rx) -> result => {
+                let Ok(retirement) = result else { break; };
+                deferred = crate::hypr::launch_workspace::apply_retirement(&mut wm.lock(), retirement);
             }
         }
-    });
+    }
 }
 
 fn dispatch_event(wm: &Mutex<WindowManager>, event: WindowManagerEvent) {
@@ -229,9 +269,15 @@ impl WindowManager {
         {
             return Ok(());
         }
+        let explicit_release = if let WindowManagerEvent::UnmanageExplicit(window, owner) = event {
+            if owner.0 == 0 || WindowsApi::window_thread_process_id(window.hwnd) != owner {
+                return Ok(());
+            }
+            window.has_desktop_visibility()
+        } else { false };
         let mut rule_debug = RuleDebug::default();
 
-        let should_manage = event.window().should_manage(Some(event), &mut rule_debug)?;
+        let should_manage = explicit_release || event.window().should_manage(Some(event), &mut rule_debug)?;
 
         // All event handlers below this point should only be processed if the event is
         // related to a window that should be managed by the WindowManager.
@@ -410,15 +456,10 @@ impl WindowManager {
                 window.focus(false)?;
                 self.has_pending_raise_op = false;
             }
-            WindowManagerEvent::Destroy(_, window) | WindowManagerEvent::Unmanage(window) => {
-                if self.focused_workspace()?.contains_window(window.hwnd) {
-                    self.focused_workspace_mut()?.remove_window(window.hwnd)?;
-                    self.update_focused_workspace(false, false)?;
-
-                    let mut already_moved_window_handles = self.already_moved_window_handles.lock();
-
-                    already_moved_window_handles.remove(&window.hwnd);
-                }
+            WindowManagerEvent::Destroy(_, window)
+            | WindowManagerEvent::Unmanage(window)
+            | WindowManagerEvent::UnmanageExplicit(window, _) => {
+                self.remove_event_window(event, window)?;
             }
             WindowManagerEvent::Minimize(_, window) => {
                 // During transient display connection changes (e.g. monitor
@@ -1060,7 +1101,9 @@ impl WindowManager {
         drop(modifier_drag_completion);
 
         // If we unmanaged a window, it shouldn't be immediately hidden behind managed windows
-        if let WindowManagerEvent::Unmanage(mut window) = event {
+        if let WindowManagerEvent::Unmanage(mut window) | WindowManagerEvent::UnmanageExplicit(mut window, _) = event
+            && !explicit_release && !window.has_desktop_visibility()
+        {
             window.center(&self.focused_monitor_work_area()?, true)?;
         }
 
@@ -1265,7 +1308,8 @@ impl WindowManager {
         let WindowManagerEvent::TopLevelObservation(kind, window, owner, activation) = event else {
             return Ok(Some((event, None, false)));
         };
-        let show = kind == WinEvent::ObjectShow;
+        let title_admission = kind == WinEvent::ObjectNameChange;
+        let show = kind == WinEvent::ObjectShow || title_admission;
         let event = if show {
             WindowManagerEvent::Show(kind, window)
         } else {
@@ -1300,6 +1344,12 @@ impl WindowManager {
         }) {
             return Ok(None);
         }
+        if title_admission {
+            // A title can discover a new client, but it cannot activate an
+            // already admitted one. Preserve the independently queued foreground.
+            self.publish_managed_observation(WindowManagerEvent::TitleUpdate(kind, window), false)?;
+            return Ok(None);
+        }
         if kind == WinEvent::ObjectFocus {
             // Accessibility focus can precede the genuine foreground receipt.
             // Keep in-view focus handling, but do not move a route (and thereby
@@ -1316,6 +1366,28 @@ impl WindowManager {
         self.reassert_managed_presentation(window, owner, location);
         self.publish_managed_observation(event, false)?;
         Ok(None)
+    }
+
+    fn remove_event_window(&mut self, event: WindowManagerEvent, window: Window) -> eyre::Result<()> {
+        if !self.focused_workspace()?.contains_window(window.hwnd) {
+            return Ok(());
+        }
+        let desktop_hidden = !matches!(event, WindowManagerEvent::Destroy(..)) && window.has_desktop_visibility();
+        if desktop_hidden {
+            self.focused_workspace_mut()?.remove_desktop_hidden_window(window.hwnd)?;
+            if let WindowManagerEvent::UnmanageExplicit(_, owner) = event
+                && self.presentation_locations(window).next().is_none()
+            {
+                // Release the existing exact inverse without activation. Close
+                // disowns membership but must not resurrect a closing app.
+                window.release_desktop_unmanaged(owner);
+            }
+        } else {
+            self.focused_workspace_mut()?.remove_window(window.hwnd)?;
+        }
+        self.update_focused_workspace(false, false)?;
+        self.already_moved_window_handles.lock().remove(&window.hwnd);
+        Ok(())
     }
 
     fn presentation_locations(&self, window: Window) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -1432,14 +1504,17 @@ impl WindowManager {
         }
     }
 
-    fn managed_slot_is_stale(&self, window: Window, location: (usize, usize)) -> bool {
+    pub(crate) fn managed_slot_is_stale(&self, window: Window, location: (usize, usize)) -> bool {
         let monitor = &self.monitors()[location.0];
         let workspace = &monitor.workspaces()[location.1];
         if monitor.focused_workspace_idx() != location.1 {
             return true;
         }
         if let Some(presented) = workspace.presented_monocle() {
-            return presented != &window;
+            // Maximizing one member of a multi-window monocle can retain a
+            // separate, natively maximized member alongside the monocle head.
+            // Do not re-hide it after a grouped reveal restored pre-hide visibility.
+            return presented != &window && workspace.maximized_window != Some(window);
         }
         workspace
             .container_idx_for_window(window.hwnd)

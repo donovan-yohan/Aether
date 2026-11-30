@@ -754,7 +754,19 @@ impl WindowsApi {
                 if Self::window_thread_process_id(hwnd) != owner {
                     return Err(eyre::eyre!("park target changed: {hwnd}"));
                 }
-                Self::move_outer_origin_now(hwnd, x, y, false)
+                let marker = if let Some(ticket) = repair.as_deref() {
+                    if !Self::stale_repair_should_run(hwnd, owner, ticket) {
+                        return Err(eyre::eyre!("stale presentation repair vetoed"));
+                    }
+                    Some(Window::begin_stale_hide_marker(hwnd, owner, ticket)
+                        .ok_or_else(|| eyre::eyre!("stale presentation repair superseded"))?)
+                } else { None };
+                let moved = Self::move_outer_origin_now(hwnd, x, y, false);
+                if let Some(inserted) = marker {
+                    Window::finish_stale_hide_marker(hwnd, owner, inserted,
+                        moved.is_ok() && crate::park::is_physically_parked(hwnd));
+                }
+                moved
             })
         });
         placement_lane::reserve(hwnd, inline, move || {
@@ -1002,10 +1014,20 @@ impl WindowsApi {
                 WINDOW_HANDLING_BEHAVIOUR.load(),
                 WindowHandlingBehaviour::Sync
             );
-        Self::reserve_visibility(hwnd, owner, inline, stale_repair, move || {
+        use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+        Self::reserve_visibility(hwnd, owner, inline, stale_repair, move |repair| {
+            let marker = if let Some((owner, ticket)) = repair {
+                let Some(inserted) = Window::begin_stale_hide_marker(hwnd, owner, ticket) else { return; };
+                Some(inserted)
+            } else { None };
             // BOOL reports the prior visibility, not operation success.
             unsafe {
                 let _ = ShowWindow(HWND(as_ptr!(hwnd)), command);
+            }
+            if let (Some((owner, _)), Some(inserted)) = (repair, marker) {
+                let applied = if command == SW_MINIMIZE { Self::is_iconic(hwnd) }
+                    else { !Self::is_window_visible(hwnd) };
+                Window::finish_stale_hide_marker(hwnd, owner, inserted, applied);
             }
         })
     }
@@ -1138,10 +1160,23 @@ impl WindowsApi {
         inline: bool,
         stale_repair: bool,
     ) -> impl FnOnce() {
-        Self::reserve_visibility(hwnd, owner, inline, stale_repair, move || {
+        Self::reserve_visibility(hwnd, owner, inline, stale_repair, move |repair| {
+            let mut marker = None;
             crate::com::set_cloak_if(HWND(as_ptr!(hwnd)), 1, flags, || {
-                owner.is_none_or(|expected| Self::window_thread_process_id(hwnd) == expected)
+                if let Some((owner, ticket)) = repair {
+                    if !Self::stale_repair_should_run(hwnd, owner, ticket) {
+                        return false;
+                    }
+                    marker = Window::begin_stale_hide_marker(hwnd, owner, ticket);
+                    marker.is_some()
+                } else {
+                    owner.is_none_or(|expected| Self::window_thread_process_id(hwnd) == expected)
+                }
             });
+            if let (Some((owner, _)), Some(inserted)) = (repair, marker) {
+                Window::finish_stale_hide_marker(hwnd, owner, inserted,
+                    Window::from(hwnd).is_cloaked().unwrap_or(false));
+            }
         })
     }
 
@@ -1150,7 +1185,7 @@ impl WindowsApi {
         owner: Option<(u32, u32)>,
         inline: bool,
         stale_repair: bool,
-        write: impl FnOnce() + Send + 'static,
+        write: impl FnOnce(Option<((u32, u32), &std::sync::atomic::AtomicBool)>) + Send + 'static,
     ) -> impl FnOnce() {
         let owner = owner.unwrap_or_else(|| Self::window_thread_process_id(hwnd));
         // A launcher inverse owns the same HWND but must not inherit the stale-hide veto.
@@ -1160,7 +1195,7 @@ impl WindowsApi {
                 .as_ref()
                 .is_none_or(|ticket| Self::stale_repair_should_run(hwnd, owner, ticket))
             {
-                write();
+                write(repair.as_deref().map(|ticket| (owner, ticket)));
             }
             Ok(())
         });

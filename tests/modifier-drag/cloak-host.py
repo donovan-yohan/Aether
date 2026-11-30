@@ -79,6 +79,7 @@ mod desktop_reveal;
 mod quit;
 
 use std::cell::Cell;
+use std::sync::atomic::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex, mpsc::channel};

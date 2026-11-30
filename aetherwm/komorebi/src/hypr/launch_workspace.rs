@@ -100,6 +100,24 @@ pub(crate) fn retirement_receiver() -> crossbeam_channel::Receiver<Retirement> {
     retirement_channel().1.clone()
 }
 
+fn retirement_wake_channel() -> &'static (
+    crossbeam_channel::Sender<()>,
+    crossbeam_channel::Receiver<()>,
+) {
+    static CHANNEL: OnceLock<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)> =
+        OnceLock::new();
+    CHANNEL.get_or_init(|| crossbeam_channel::bounded(1))
+}
+
+pub(crate) fn retirement_wake_receiver() -> crossbeam_channel::Receiver<()> {
+    retirement_wake_channel().1.clone()
+}
+
+pub(crate) fn wake_retirements() {
+    // A wake is only a nudge to re-read quit admission; coalescing is safe.
+    let _ = retirement_wake_channel().0.try_send(());
+}
+
 fn filetime(time: FILETIME) -> u64 {
     (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
 }
@@ -913,51 +931,46 @@ fn native_focus(
     (actual, owner)
 }
 
-pub(crate) fn apply_retirement(wm: &mut WindowManager, message: Retirement) {
+pub(crate) fn apply_retirement(wm: &mut WindowManager, message: Retirement) -> Option<Retirement> {
     if crate::quit::requested() {
-        return;
+        return Some(message);
     }
-    let Retirement {
-        lease,
-        device,
-        owned,
-    } = message;
-    ACTIVE
-        .lock()
-        .retain(|s| s.lease.temporary != lease.temporary);
-    let owned_pid = owned.as_ref().map(|(pid, _process)| *pid);
-    let Some(index) = monitor_index(wm, lease.temporary.monitor, &device) else {
-        return;
-    };
+    let origin = retirement_destination(wm, &message);
+    if crate::quit::requested() {
+        // Quit can be requested while sampling the route or native foreground.
+        // Do not release ACTIVE or consume the one-shot decision yet.
+        return Some(message);
+    }
+    if let Some(origin) = origin
+        && let Err(error) = wm.focus_workspace(origin)
+    {
+        tracing::warn!(%error, "temporary app workspace: prior focus failed");
+    }
+    let Retirement { lease, device, .. } = &message;
+    ACTIVE.lock().retain(|s| s.lease.temporary != lease.temporary);
+    cleanup(wm, *lease, device);
+    None
+}
+
+fn retirement_destination(wm: &WindowManager, message: &Retirement) -> Option<usize> {
+    let lease = message.lease;
+    let index = monitor_index(wm, lease.temporary.monitor, &message.device)?;
     let monitor = &wm.monitors()[index];
-    let Some(slot) = index_of(monitor, lease.temporary) else {
-        return;
-    };
-    let origin = index_of(monitor, lease.origin);
+    let slot = index_of(monitor, lease.temporary)?;
+    let origin = index_of(monitor, lease.origin)?;
+    let owned_pid = message.owned.as_ref().map(|(pid, _process)| *pid);
     let foreign = super::special::with_canvas_selection(|canvas| {
         workspace_has_foreign_contents(wm, index, slot, owned_pid, canvas)
     });
-    if !wm.is_paused
-        && on_associated_desktop(wm)
-        && lease.may_restore(
-            focused(wm),
-            observe_wm(wm),
-            origin.and_then(|i| location(monitor, i)),
-            foreign,
-        )
-        && let Some(origin) = origin
-        // Sample the actual foreground last, under the same WM lock used by focus events.
-        && {
-            let (actual, owner) = native_focus(wm, lease, index, slot, owned_pid);
-            policy::native_restore_allowed(lease.temporary.monitor, actual, owner)
-        }
-        && !crate::quit::requested()
+    if wm.is_paused
+        || !on_associated_desktop(wm)
+        || !lease.may_restore(focused(wm), observe_wm(wm), location(monitor, origin), foreign)
     {
-        if let Err(error) = wm.focus_workspace(origin) {
-            tracing::warn!(%error, "temporary app workspace: prior focus failed");
-        }
+        return None;
     }
-    cleanup(wm, lease, &device);
+    // Sample the actual foreground last, under the same WM lock used by focus events.
+    let (actual, owner) = native_focus(wm, lease, index, slot, owned_pid);
+    policy::native_restore_allowed(lease.temporary.monitor, actual, owner).then_some(origin)
 }
 
 fn cleanup(wm: &mut WindowManager, lease: Lease, device: &str) {

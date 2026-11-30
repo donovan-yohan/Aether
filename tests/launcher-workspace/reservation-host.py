@@ -11,7 +11,9 @@ import tempfile
 
 args = argparse.ArgumentParser(description=__doc__)
 args.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[2])
-root = args.parse_args().source.resolve() / 'aetherwm/komorebi/src'
+args.add_argument('--retirement', action='store_true', help='run the event-consumer and reversible quit rendezvous')
+options = args.parse_args()
+root = options.source.resolve() / 'aetherwm/komorebi/src'
 
 
 def cut(path, start, end):
@@ -36,7 +38,27 @@ sections = {
     'MONITOR_LOAD': cut('monitor.rs', '    pub fn load_focused_workspace(', '    /// Updates the `globals` field of all workspaces'),
     'MONITOR_FOCUS': cut('monitor.rs', '    pub fn focus_workspace(', '    pub fn update_focused_workspace('),
     'WORKSPACE_RESTORE': cut('workspace.rs', '    pub fn restore(', '    pub fn update('),
+    'QUIT_INGRESS': cut('quit.rs', '#[derive(Debug, Clone, Copy, PartialEq, Eq)]', '// Seal ordinary visibility'),
+    'RETIREMENT_FIXTURE': '',
 }
+if options.retirement:
+    event_text = (root / 'process_event.rs').read_text()
+    if '\nfn run_event_loop(' in event_text:
+        listener = cut('process_event.rs', '\nfn run_event_loop(', '\nfn dispatch_event(')
+    else:
+        listener = '''fn run_event_loop(wm: &Mutex<WindowManager>, receiver: crossbeam_channel::Receiver<WindowManagerEvent>,
+                retirements: crossbeam_channel::Receiver<Retirement>, _: crossbeam_channel::Receiver<()>) {
+''' + cut('process_event.rs', '        loop {\n            // Apply already-queued', '    });\n}') + '\n}'
+        listener = listener.replace('dispatch_event(&wm, event)', 'dispatch_event(wm, event)')
+    launcher = (root / 'hypr/launch_workspace.rs').read_text()
+    reopen = cut('window_manager.rs', '            quit::resume_after_failed_restore();', '            return false;')
+    wake = cut('hypr/launch_workspace.rs', 'fn retirement_wake_channel(', 'fn filetime(') if 'fn retirement_wake_channel(' in launcher else '''fn retirement_wake_receiver() -> crossbeam_channel::Receiver<()> { crossbeam_channel::never() }
+pub(crate) fn wake_retirements() {}'''
+    retirement = Path(__file__).with_name('retirement-fixture.rs').read_text()
+    for marker, value in [('ACTUAL_LISTENER', listener), ('REOPEN_AFTER_REFUSAL', reopen), ('RESUME_WAKE', wake)]:
+        assert retirement.count(marker) == 1, marker
+        retirement = retirement.replace(marker, value)
+    sections['RETIREMENT_FIXTURE'] = retirement
 for marker, code in sections.items():
     assert fixture.count(marker) == 1, marker
     fixture = fixture.replace(marker, code)
@@ -44,6 +66,17 @@ for marker, code in sections.items():
 with tempfile.TemporaryDirectory(prefix='launcher-reservation-') as tmp:
     source = Path(tmp) / 'fixture.rs'
     binary = Path(tmp) / ('reservation.exe' if os.name == 'nt' else 'reservation')
+    if options.retirement:
+        project = Path(tmp)
+        (project / 'Cargo.toml').write_text(
+            '[package]\nname="aether-retirement-host"\nversion="0.0.0"\nedition="2024"\n'
+            '[lib]\npath="fixture.rs"\n[dependencies]\ncrossbeam-channel="=0.5.15"\ncrossbeam-utils="=0.8.21"\n'
+            '[lints.rust]\nunexpected_cfgs = { level = "warn", check-cfg = ["cfg(retirement_probe)"] }\n'
+        )
+        source.write_text(fixture)
+        env = os.environ | {'RUSTFLAGS': '--cfg retirement_probe', 'CARGO_TARGET_DIR': str(project / 'target')}
+        raise SystemExit(subprocess.run(['cargo', 'test', '--offline', '--manifest-path', str(project / 'Cargo.toml'),
+                                         '--lib', '--', '--test-threads=1', 'retirement::'], env=env, timeout=50).returncode)
     source.write_text(fixture)
     compiler = os.environ.get('RUSTC') or shutil.which('rustc')
     rustc = [compiler] if compiler else ['rustup', 'run', 'stable', 'rustc']

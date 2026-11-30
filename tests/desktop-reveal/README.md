@@ -22,6 +22,7 @@ The inverse and the queued native write carry the original thread/process owner.
 python3 tests/desktop-reveal/run-host.py
 python3 tests/desktop-reveal/run-input-event-host.py
 python3 tests/modifier-drag/quit-host.py
+python3 tests/modifier-drag/quit-host.py --composed-retirement
 cd aetherwm
 cargo check --locked --offline --target x86_64-pc-windows-msvc -p komorebi -p komorebic --tests
 ```
@@ -29,6 +30,8 @@ cargo check --locked --offline --target x86_64-pc-windows-msvc -p komorebi -p ko
 The host model exercises the dispatcher, grouped command, and monitor navigation/admission methods with recorded native effects. Positive coverage includes two populated monitors with four windows and two already-empty outputs. Negative coverage includes peer A→B→A, app admission followed by a fresh reveal/restore with no stale origin resurrection, clicks or activation on another output, replaced origins or topology, and refusal before any earlier output allocates or hides. The foreground model covers a visible fallback observed before or after the hide returns; it does not establish which fallback Windows actually chose.
 
 The host runner exercises launcher lease admission alongside grouped visibility settlement. Per-HWND visibility and actual-result ordering are covered by the modifier/quit host checks; this tree does not use the retired private FIFO.
+
+A failed grouped return reports a WM event error and keeps the exact failed inverse; reselect the affected workspace or use Stop to retry. If one desktop restoration fails during quit, the ordinary quit phase does not start: inactive clients that were exposed are re-hidden on their own lanes before normal ingress reopens. Explicit Unmanage hands the detached member's inverse to its native owner instead of waiting for a bulk restore; animated close does not reopen a closing app.
 
 The input/event fixture releases the real HWND lane before publishing a delayed foreground callback and verifies that a passive Show neither navigates nor removes live foreground. It checks focus-loss cleanup even without a claimant receipt, refuses stale routes and recycled owners, and keeps covered normal heads and floats behind a selected monocle. Foreground transitions between native reads and unknown visible owners defer the write and keep all pending repairs until a stable sample. For startup close, a full 20-slot event queue must not block animated first-Show consumption; ordinary unanimated close and canceled animated close are separate controls.
 

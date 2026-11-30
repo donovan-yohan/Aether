@@ -71,6 +71,11 @@ struct DesktopHide {
 static DESKTOP_HIDDEN: std::sync::LazyLock<parking_lot::Mutex<HashMap<isize, DesktopHide>>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
+// A provisional marker belongs to one entered lane turn, not every repair
+// with the same foreground ticket. Always mutate under HIDDEN_HWNDS.
+static STALE_HIDE_WRITES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<isize>>> =
+    std::sync::LazyLock::new(Default::default);
+
 
 pub static MINIMUM_WIDTH: AtomicI32 = AtomicI32::new(0);
 pub static MINIMUM_HEIGHT: AtomicI32 = AtomicI32::new(0);
@@ -515,18 +520,60 @@ impl Window {
     pub(crate) fn restore_desktop_orphans(
         managed: &std::collections::HashSet<isize>,
         mut quit: Option<&mut crate::quit::Restores>,
-    ) {
+    ) -> std::collections::HashSet<isize> {
         // Membership can be lost independently of visibility custody. Take
         // only ledger keys, then revalidate the owner in restore_visibility.
-        let orphans: Vec<_> = DESKTOP_HIDDEN
+        let orphans: std::collections::HashSet<_> = DESKTOP_HIDDEN
             .lock()
             .keys()
             .copied()
             .filter(|hwnd| !managed.contains(hwnd))
             .collect();
-        for hwnd in orphans {
-            Self::from(hwnd).restore_visibility(false, false, quit.as_deref_mut(), true, None);
+        for &hwnd in &orphans {
+            Self::from(hwnd).restore_visibility(quit.is_some(), false, quit.as_deref_mut(), true, None);
         }
+        orphans
+    }
+
+    // Quit is still holding ingress closed. Release a successful inverse, or
+    // compensate its own show without converting it to an ordinary hide.
+    pub(crate) fn settle_quit_show(
+        self,
+        shown: bool,
+        keep_hidden: bool,
+        rollback: &mut crate::quit::Restores,
+    ) {
+        use crate::desktop_settlement::Visibility;
+        let hwnd = self.hwnd;
+        let hidden = HIDDEN_HWNDS.lock();
+        let mut hides = DESKTOP_HIDDEN.lock();
+        let Some(hide) = hides.get_mut(&hwnd) else { return; };
+        let owner = hide.owner;
+        let ticket = hide.ticket.clone();
+        let owner_retired = WindowsApi::window_thread_process_id(hwnd) != owner;
+        if !keep_hidden || owner_retired {
+            drop(hides);
+            drop(hidden);
+            if owner_retired {
+                Self::settle_desktop_visibility(hwnd, &ticket, true, Visibility::OwnerRetired);
+            } else if shown {
+                Self::settle_desktop_visibility(hwnd, &ticket, true, Visibility::Applied);
+            }
+            return;
+        }
+        hide.restoring = false;
+        if !self.is_visible() {
+            return; // failed show left the existing inverse intact
+        }
+        let done = rollback.track_desktop(hwnd);
+        let run = WindowsApi::reserve_desktop_visibility(hwnd, owner, false, false, None, None, move |result| {
+            Self::settle_desktop_visibility(hwnd, &ticket, false, result);
+            let _ = done.send(result);
+        });
+        drop(hides);
+        drop(hidden);
+        run();
+        border_manager::hide_border(hwnd);
     }
 
     fn desktop_hide_for_reassert(self) -> Option<((u32, u32), std::sync::Arc<()>)> {
@@ -606,6 +653,10 @@ impl Window {
         }
     }
 
+    pub(crate) fn release_desktop_unmanaged(self, owner: (u32, u32)) {
+        self.restore_visibility_for_owner(false, false, None, true, None, Some(owner));
+    }
+
     pub(crate) fn restore_for_desktop(self, turn: Option<crate::desktop_settlement::Turn>) {
         self.restore_visibility(true, false, None, true, turn);
     }
@@ -624,6 +675,44 @@ impl Window {
         self.hide_with_owner(true, false, Some(owner));
     }
 
+    // Only a stale repair that enters its actual native write can publish a
+    // provisional marker (native Hide/Minimize may arrive before the call returns).
+    // Superseding model visibility revokes the ticket under the same hide lock.
+    pub(crate) fn begin_stale_hide_marker(
+        hwnd: isize, owner: (u32, u32), ticket: &std::sync::atomic::AtomicBool,
+    ) -> Option<bool> {
+        let mut hidden = HIDDEN_HWNDS.lock();
+        if !ticket.load(Ordering::Acquire) || WindowsApi::window_thread_process_id(hwnd) != owner {
+            return None;
+        }
+        // An earlier failed desktop show still owns the inverse. Do not
+        // replace it with a different native backend after a failed return.
+        let mut desktop = DESKTOP_HIDDEN.lock();
+        if let Some(hide) = desktop.get(&hwnd) {
+            if hide.owner == owner { return None; }
+            desktop.remove(&hwnd);
+            hidden.retain(|&entry| entry != hwnd);
+        }
+        let inserted = !hidden.contains(&hwnd);
+        if inserted {
+            hidden.push(hwnd);
+            STALE_HIDE_WRITES.lock().unwrap().insert(hwnd);
+        }
+        Some(inserted)
+    }
+
+    pub(crate) fn finish_stale_hide_marker(
+        hwnd: isize, owner: (u32, u32), inserted: bool, applied: bool,
+    ) {
+        if !inserted { return; }
+        let mut hidden = HIDDEN_HWNDS.lock();
+        if STALE_HIDE_WRITES.lock().unwrap().remove(&hwnd)
+            && (!applied || WindowsApi::window_thread_process_id(hwnd) != owner)
+        {
+            hidden.retain(|&entry| entry != hwnd);
+        }
+    }
+
     fn hide_with_owner(self, hide_border: bool, inline: bool, expected: Option<(u32, u32)>) {
         use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_MINIMIZE};
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
@@ -632,6 +721,10 @@ impl Window {
                 .is_some_and(|owner| WindowsApi::window_thread_process_id(self.hwnd) != owner)
         {
             return;
+        }
+        if expected.is_none() {
+            STALE_HIDE_WRITES.lock().unwrap().remove(&self.hwnd);
+            crate::desktop_reveal::cancel_stale_repairs(self.hwnd, WindowsApi::window_thread_process_id(self.hwnd));
         }
         if let Some((owner, ticket)) = self.desktop_hide_for_reassert() {
             if expected.is_some_and(|expected| expected != owner) {
@@ -659,9 +752,11 @@ impl Window {
         }
         // An already-admitted show is ahead of the ordinary hide below. This
         // new backend owns the subsequent restore, not the retiring reveal.
-        DESKTOP_HIDDEN.lock().remove(&self.hwnd);
-        if !programmatically_hidden_hwnds.contains(&self.hwnd) {
-            programmatically_hidden_hwnds.push(self.hwnd);
+        if expected.is_none() {
+            DESKTOP_HIDDEN.lock().remove(&self.hwnd);
+            if !programmatically_hidden_hwnds.contains(&self.hwnd) {
+                programmatically_hidden_hwnds.push(self.hwnd);
+            }
         }
 
         let hiding_behaviour = *HIDING_BEHAVIOUR.lock();
@@ -760,18 +855,24 @@ impl Window {
             expected.0 == 0
                 || expected.1 == 0
                 || WindowsApi::window_thread_process_id(hwnd) != expected
-                || !programmatically_hidden_hwnds.contains(&hwnd)
+                || (!desktop_only && !programmatically_hidden_hwnds.contains(&hwnd))
         }) {
             return;
         }
         let ticket = {
             let mut hides = DESKTOP_HIDDEN.lock();
             if let Some(hide) = hides.get_mut(&hwnd) {
-                // An ordinary workspace rollback cannot consume a separate reveal ticket.
-                if expected_owner.is_some() {
+                // A workspace rollback cannot consume this separate reveal
+                // ticket; explicit detach may release only the exact owner.
+                if expected_owner.is_some_and(|owner| !desktop_only || hide.owner != owner) {
                     return;
                 }
                 if hide.owner == WindowsApi::window_thread_process_id(hwnd) {
+                    if quit.is_some() {
+                        // A previously admitted show must not retire the inverse
+                        // now owned by the final visibility transaction.
+                        hide.ticket = std::sync::Arc::new(());
+                    }
                     hide.restoring = true;
                     Some((hide.owner, std::sync::Arc::clone(&hide.ticket)))
                 } else {
@@ -802,7 +903,11 @@ impl Window {
             (Some((owner, ticket)), _) => {
                 let done = quit.take().map(|quit| quit.track_desktop(hwnd));
                 Some(Box::new(WindowsApi::reserve_desktop_visibility(hwnd, owner, true, inline, None, turn.take(), move |result| {
-                    Self::settle_desktop_visibility(hwnd, &ticket, true, result);
+                    // Keep successful quit shows until the whole desktop phase
+                    // commits; mixed results may need this exact inverse back.
+                    if done.is_none() || result != Visibility::Applied {
+                        Self::settle_desktop_visibility(hwnd, &ticket, true, result);
+                    }
                     if let Some(done) = done { let _ = done.send(result); }
                 })))
             }
@@ -826,8 +931,13 @@ impl Window {
                 }
             }
         };
-        if expected_owner.is_some() && run.is_some() {
+        if expected_owner.is_some() && !desktop_only && run.is_some() {
             programmatically_hidden_hwnds.retain(|&entry| entry != hwnd);
+        }
+        if expected_owner.is_none() || run.is_some() {
+            STALE_HIDE_WRITES.lock().unwrap().remove(&hwnd);
+            let owner = expected_owner.unwrap_or_else(|| WindowsApi::window_thread_process_id(hwnd));
+            crate::desktop_reveal::cancel_stale_repairs(hwnd, owner);
         }
         // Reserve visibility and its marker under the hide ledger, but don't
         // enter Win32 or await an older turn while the ledger is held.
@@ -890,6 +1000,8 @@ impl Window {
 
     pub fn maximize(self) {
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
+        STALE_HIDE_WRITES.lock().unwrap().remove(&self.hwnd);
+        crate::desktop_reveal::cancel_stale_repairs(self.hwnd, WindowsApi::window_thread_process_id(self.hwnd));
         if let Some(idx) = programmatically_hidden_hwnds
             .iter()
             .position(|&hwnd| hwnd == self.hwnd)
@@ -902,6 +1014,8 @@ impl Window {
 
     pub fn unmaximize(self) {
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
+        STALE_HIDE_WRITES.lock().unwrap().remove(&self.hwnd);
+        crate::desktop_reveal::cancel_stale_repairs(self.hwnd, WindowsApi::window_thread_process_id(self.hwnd));
         if let Some(idx) = programmatically_hidden_hwnds
             .iter()
             .position(|&hwnd| hwnd == self.hwnd)

@@ -1177,6 +1177,14 @@ impl Workspace {
     }
 
     pub fn remove_window(&mut self, hwnd: isize) -> eyre::Result<()> {
+        self.remove_window_with_visibility(hwnd, true)
+    }
+
+    pub(crate) fn remove_desktop_hidden_window(&mut self, hwnd: isize) -> eyre::Result<()> {
+        self.remove_window_with_visibility(hwnd, false)
+    }
+
+    fn remove_window_with_visibility(&mut self, hwnd: isize, unmaximize: bool) -> eyre::Result<()> {
         border_manager::delete_border(hwnd);
 
         if self.floating_windows().iter().any(|w| w.hwnd == hwnd) {
@@ -1209,7 +1217,7 @@ impl Workspace {
         if let Some(window) = self.maximized_window
             && window.hwnd == hwnd
         {
-            window.unmaximize();
+            if unmaximize { window.unmaximize(); }
             self.maximized_window = None;
             self.maximized_window_restore_idx = None;
             return Ok(());

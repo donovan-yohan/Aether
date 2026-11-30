@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-root = Path(__file__).resolve().parents[2] / "aetherwm/komorebi/src"
+root = Path(os.environ.get("AETHER_PROBE_SOURCE", Path(__file__).resolve().parents[2])) / "aetherwm/komorebi/src"
 rustc = shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
 
 

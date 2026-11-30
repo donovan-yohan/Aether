@@ -182,9 +182,9 @@ pub extern "system" fn win_event_hook(
 }
 
 fn observe_top_level(event: WindowManagerEvent, child: i32) -> WindowManagerEvent {
-    if let (WindowManagerEvent::Show(kind @ WinEvent::ObjectShow, window)
+    if let (WindowManagerEvent::Show(kind @ (WinEvent::ObjectShow | WinEvent::ObjectNameChange), window)
         | WindowManagerEvent::FocusChange(kind @ (WinEvent::SystemForeground | WinEvent::ObjectFocus), window)) = event
-        && (child == 0 || kind == WinEvent::ObjectFocus)
+        && (child == 0 || matches!(kind, WinEvent::ObjectFocus | WinEvent::ObjectNameChange))
         && unsafe { GetAncestor(window.hwnd(), GA_ROOT) } == window.hwnd()
     {
         let owner = WindowsApi::window_thread_process_id(window.hwnd);

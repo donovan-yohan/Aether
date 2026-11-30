@@ -807,7 +807,9 @@ impl WindowManager {
     #[tracing::instrument(skip(self))]
     pub fn unmanage_focused_window(&mut self) -> eyre::Result<()> {
         let hwnd = WindowsApi::foreground_window()?;
-        let event = WindowManagerEvent::Unmanage(Window::from(hwnd));
+        let event = WindowManagerEvent::UnmanageExplicit(
+            Window::from(hwnd), WindowsApi::window_thread_process_id(hwnd),
+        );
         Ok(winevent_listener::event_tx().send(event)?)
     }
 
@@ -1387,15 +1389,23 @@ impl WindowManager {
         }
 
         let mut restores = quit::Restores::default();
-        // Quit-mode style errors are reported per window and cannot cut off
-        // admission or the settlement of any already-accepted restoration.
-        let _ = Self::restore_windows(windows, request.ignore_restore(), Some(&mut restores));
+        // The desktop phase can refuse exit. Leave ordinary visibility and
+        // decoration alone until that phase commits, so rollback is bounded
+        // to the owner-checked desktop inverses rather than every workspace.
+        let desktop = if request.ignore_restore() {
+            Default::default()
+        } else {
+            Window::restore_desktop_orphans(&Default::default(), Some(&mut restores))
+        };
+        let mut shown = std::collections::HashSet::new();
         let restored = restores.settle(
             |hwnd| tracing::error!(hwnd, "quit is still waiting for a window restoration turn"),
             |hwnd| tracing::error!(hwnd, "window restoration writer exited without settling"),
             |hwnd, result| match result {
-                crate::desktop_settlement::Visibility::Applied =>
-                    tracing::info!(hwnd, "quit restored desktop-hidden window"),
+                crate::desktop_settlement::Visibility::Applied => {
+                    shown.insert(hwnd);
+                    tracing::info!(hwnd, "quit restored desktop-hidden window");
+                }
                 crate::desktop_settlement::Visibility::OwnerRetired =>
                     tracing::info!(hwnd, "desktop-hidden window owner retired; no restoration needed"),
                 crate::desktop_settlement::Visibility::Failed =>
@@ -1403,15 +1413,42 @@ impl WindowManager {
             },
         );
         if !restored {
+            let keep_hidden = wm.lock().windows_to_rehide_after_quit();
+            let mut rollback = quit::Restores::default();
+            for hwnd in desktop {
+                Window::from(hwnd).settle_quit_show(
+                    shown.contains(&hwnd), keep_hidden.contains(&hwnd), &mut rollback,
+                );
+            }
+            let _ = rollback.settle(
+                |hwnd| tracing::error!(hwnd, "declined quit is waiting for an inactive window to hide"),
+                |hwnd| tracing::error!(hwnd, "declined quit rollback writer exited without settling"),
+                |hwnd, outcome| {
+                    if outcome == crate::desktop_settlement::Visibility::Failed {
+                        tracing::error!(hwnd, "declined quit could not re-hide inactive window; inverse retained");
+                    }
+                },
+            );
             let mut wm = wm.lock();
             crate::desktop_reveal::note_app_input();
             wm.clear_desktop_reveal();
             *ANIMATION_ENABLED_PER_ANIMATION.lock() = animation_policy;
             ANIMATION_ENABLED_GLOBAL.store(global_animation, Ordering::SeqCst);
             quit::resume_after_failed_restore();
+            crate::hypr::launch_workspace::wake_retirements();
             return false;
         }
 
+        let mut ordinary = quit::Restores::default();
+        for hwnd in shown {
+            Window::from(hwnd).settle_quit_show(true, false, &mut ordinary);
+        }
+        let _ = Self::restore_windows(windows, request.ignore_restore(), Some(&mut ordinary), &desktop);
+        let _ = ordinary.settle(
+            |hwnd| tracing::error!(hwnd, "quit is still waiting for a window restoration turn"),
+            |hwnd| tracing::error!(hwnd, "window restoration writer exited without settling"),
+            |_, _| {},
+        );
         if let Err(error) = WindowsApi::focus_follows_mouse().and_then(|enabled| {
             if enabled {
                 WindowsApi::disable_focus_follows_mouse()?;
@@ -1432,6 +1469,16 @@ impl WindowManager {
 
         let _ = std::fs::remove_file(DATA_DIR.join("komorebi.sock"));
         true
+    }
+
+    fn windows_to_rehide_after_quit(&self) -> std::collections::HashSet<isize> {
+        self.monitors().iter().enumerate().flat_map(|(m, monitor)| {
+            monitor.workspaces().iter().enumerate().flat_map(move |(w, workspace)| {
+                workspace.member_windows().filter_map(move |window| {
+                    self.managed_slot_is_stale(window, (m, w)).then_some(window.hwnd)
+                })
+            })
+        }).collect()
     }
 
     fn windows_for_restoration(&self) -> Vec<(Window, bool)> {
@@ -1457,16 +1504,17 @@ impl WindowManager {
 
     #[tracing::instrument(skip(self))]
     pub fn restore_all_windows(&mut self, ignore_restore: bool) -> eyre::Result<()> {
-        Self::restore_windows(self.windows_for_restoration(), ignore_restore, None)
+        Self::restore_windows(self.windows_for_restoration(), ignore_restore, None, &Default::default())
     }
 
     fn restore_windows(
         windows: Vec<(Window, bool)>,
         ignore_restore: bool,
         mut quit: Option<&mut quit::Restores>,
+        desktop_restored: &std::collections::HashSet<isize>,
     ) -> eyre::Result<()> {
         tracing::info!("restoring all hidden windows");
-        if !ignore_restore {
+        if !ignore_restore && quit.is_none() {
             let managed = windows.iter().map(|(window, _)| window.hwnd).collect();
             Window::restore_desktop_orphans(&managed, quit.as_deref_mut());
         }
@@ -1504,7 +1552,9 @@ impl WindowManager {
                 }
                 tracing::warn!(hwnd = window.hwnd, %error, "could not restore window decoration");
             }
-            if !ignore_restore && (!monocle || window.has_desktop_visibility()) {
+            if !ignore_restore && !desktop_restored.contains(&window.hwnd)
+                && (!monocle || window.has_desktop_visibility())
+            {
                 if let Some(restores) = quit.as_deref_mut() {
                     window.restore_for_quit(restores);
                 } else {
@@ -3913,7 +3963,7 @@ impl WindowManager {
                         restore.extend(windows.iter().copied().filter(|window| origin.contains_window(window.hwnd)));
                     }
                     if !restore.is_empty() {
-                        let turns = crate::desktop_settlement::begin(group.id, restore.len(), Self::desktop_reveal_wake);
+                        let turns = crate::desktop_settlement::begin_return(group.id, restore.len(), Self::desktop_reveal_wake);
                         for (window, turn) in restore.into_iter().zip(turns) {
                             window.restore_for_desktop(Some(turn));
                         }
@@ -4072,9 +4122,15 @@ impl WindowManager {
     }
 
     pub(crate) fn desktop_reveal_settled(&mut self, visit: std::num::NonZeroU64) -> eyre::Result<()> {
-        let Some((failed, presses)) = crate::desktop_settlement::take_settled(visit) else { return Ok(()); };
+        let Some((phase, failed, presses)) = crate::desktop_settlement::take_settled(visit) else { return Ok(()); };
         if crate::quit::requested() {
             return Ok(());
+        }
+        if failed && phase == crate::desktop_settlement::Phase::Return {
+            // The native writer reports each affected HWND and retains its
+            // inverse. Do not interpret an already queued press as a fresh
+            // reveal of a partially restored selection.
+            bail!("desktop return could not show all windows; reselect the affected workspace or use Stop to retry");
         }
         let input = crate::desktop_reveal::input_revision();
         let failed_current = failed && self.monitors().iter().any(|monitor| {
@@ -4368,7 +4424,12 @@ impl WindowManager {
             // not a new managed owner until its old membership is retired.
             owners.retain(|hwnd, _| known_hwnds.contains_key(hwnd));
             for &hwnd in known_hwnds.keys() {
-                owners.entry(hwnd).or_insert_with(|| WindowsApi::window_thread_process_id(hwnd));
+                owners.entry(hwnd).or_insert_with(|| {
+                    // An unverified member must not adopt a future reuse of
+                    // this HWND on a reindex. Keep an inert entry until removal.
+                    let owner = WindowsApi::window_thread_process_id(hwnd);
+                    if owner.0 != 0 && owner.1 != 0 { owner } else { (0, 0) }
+                });
             }
         }
 

@@ -1843,6 +1843,12 @@ impl WindowManager {
                     // This is equivalent to StaticConfig::postload for this use case
                     StaticConfig::reload(config, &mut wm)?;
 
+                    // Replacement enumerates its own members. Carry the tracking
+                    // mode, not the old HWND/owner map, into the new manager.
+                    if self.desktop_presentation_owners.is_some() {
+                        wm.track_desktop_presentation_owners();
+                    }
+
                     // Set self to the new wm instance
                     *self = wm;
 

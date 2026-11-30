@@ -28,12 +28,21 @@ mapping = (root / 'window_manager_event.rs').read_text()
 consume = (root / 'process_event.rs').read_text()
 keys = (root / 'hypr/binds.rs').read_text()
 callbacks = (root / 'windows_callbacks.rs').read_text()
+command = (root / 'process_command.rs').read_text()
+wm = (root / 'window_manager.rs').read_text()
 reveal = (root / 'desktop_reveal.rs').read_text()
 api = (root / 'windows_api.rs').read_text()
 window = (root / 'window.rs').read_text()
 workspace = (root / 'workspace.rs').read_text()
 modern = 'fn resolve_top_level_observation' in consume
 show = span(mapping, '            WinEvent::ObjectShow', '            WinEvent::SystemMoveSizeStart')
+show += span(mapping, '            WinEvent::ObjectNameChange =>', '            _ => None,')
+replace = span(command, '                    // Create a new wm from the config path',
+               '                    // check if there are any bars')
+# Keep real membership and owner admission; substitute only reaper/file publication.
+reindex = span(wm, '    pub fn update_known_hwnds(', '        if self.known_hwnds != known_hwnds {')
+reindex += '        self.known_hwnds = known_hwnds;\n    }'
+track = item(wm, '    pub fn track_desktop_presentation_owners(')
 monitor_follow = span(consume, '        // Make sure we have the most recently focused monitor', '        self.enforce_workspace_rules()?;')
 reconcile = span(consume, '                    // Check for potential `alt-tab` event',
                  '                    // Aether: a window komorebi has never seen grows in')
@@ -47,6 +56,12 @@ if modern:
     needs += '\n' + item(consume, '    fn needs_reconciliation_at(')
     observation = callbacks[callbacks.index('fn observe_top_level('):]
     helper = span(consume, '    fn resolve_top_level_observation(', '    /// Checks if this window')
+    if '    fn remove_event_window(' not in helper:
+        # Old event consumed both animated close and command Unmanage through
+        # this same branch. Wrap exactly its body for the shared test boundary.
+        old = span(consume, '            WindowManagerEvent::Destroy(_, window) | WindowManagerEvent::Unmanage(window) => {\n',
+                   '            WindowManagerEvent::Minimize(_, window) => {').splitlines()[1:-1]
+        helper += '\n    fn remove_event_window(&mut self, _: WindowManagerEvent, window: Window) -> Result<()> {\n' + '\n'.join(old) + '\n        Ok(())\n    }'
     scope = span(consume, '        let _activation = match event', '        if let WindowManagerEvent::DesktopRevealSettled')
     resolve = span(consume, '        let Some((event, first_show, owned_foreground))', '        if let WindowManagerEvent::Hide')
     setup_mode = 'pub fn set_mode(value: bool) { MANAGED_PRESENTATION.store(value, Ordering::Release); }'
@@ -58,7 +73,7 @@ fn observe_top_level(event: WindowManagerEvent, child: i32) -> WindowManagerEven
     attribute_desktop_show(event, child, RAW_TICK.get())
 }
 '''
-    helper, scope = '', ''
+    helper, scope = '    fn remove_event_window(&mut self, _: WindowManagerEvent, _: Window) -> Result<()> { Ok(()) }', ''
     resolve = span(consume, '        if let WindowManagerEvent::DesktopPassiveShow', '        if let WindowManagerEvent::Hide')
     setup_mode = '''pub fn set_mode(_: bool) {}
 pub fn route_changed() {}
@@ -101,8 +116,12 @@ parts = {'SHOW_MAPPING': show, 'MONITOR_FOLLOW': monitor_follow, 'RECONCILE': re
          'FOREGROUND': f'#[path = {focus_path}] mod desktop_foreground;', 'PREDECESSOR': compatibility,
          'LANE': f'#[path = {lane_path}] mod placement_lane;', 'PRESENTATION_API': presentation_api,
          'STALE_REPAIR_ARG': 'true,' if 'stale_repair: bool' in presentation_api else '',
+         'VISIBILITY_CALLBACK_ARG': '_' if 'write: impl FnOnce(Option<' in presentation_api else '',
          'NATIVE_PLACEMENT': span(api, 'fn native_placement<T>(', 'fn submit_placement('),
          'CLOSE': close, 'STARTUP_CLOSE': startup, 'DEFERRED': deferred,
+         'REPLACE_CONFIGURATION': replace, 'PRESENTATION_REINDEX': reindex + '\n' + track,
+         'RELEASE_ADMISSION': span(consume, '        let explicit_release =', '        let mut rule_debug = RuleDebug::default();')
+             if '        let explicit_release =' in consume else '',
          'MONOCLE_POLICY': item(workspace, '    pub(crate) fn presented_monocle(') if 'fn presented_monocle(' in workspace else ''}
 for marker in parts:
     assert fixture.count(f'/* {marker} */') == 1, marker

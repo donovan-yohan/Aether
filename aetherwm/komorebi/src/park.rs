@@ -411,6 +411,11 @@ pub fn restore_left_over() {
     }
 }
 
+pub(crate) fn is_physically_parked(hwnd: isize) -> bool {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as _), &mut rect) }.is_ok() && offscreen(&rect)
+}
+
 fn offscreen(rect: &RECT) -> bool {
     rect.left <= PARK_X / 2 && rect.top <= PARK_Y / 2
 }
