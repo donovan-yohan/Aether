@@ -220,8 +220,12 @@ ColumnLayout {
             DelegateChoice {
                 roleValue: "tray"
                 delegate: EntryWrapper {
+                    id: trayEntry
                     Tray {
                         objectName: "taskbarTray"
+                        // Keep space for the other sidebar entries when Windows has a long tray list.
+                        maximumHeight: Qt.platform.os === "windows" ? Math.floor(root.height / 3) : Infinity
+                        height: Qt.platform.os === "windows" ? trayEntry.height : implicitHeight
                         screenName: root.screen.name
                         onHintRequested: (anchor, content) => root.updateAppHint(anchor, content, true)
                     }

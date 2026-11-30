@@ -19,16 +19,15 @@ StyledRect {
 
     required property string screenName
     property bool expanded
+    property real maximumHeight: Infinity
     signal hintRequested(Item anchor, var content)
 
-    readonly property real nonAnimHeight: {
-        if (!Config.bar.tray.compact)
-            return layout.implicitHeight + padding * 2;
-        const pad = (Config.bar.tray.background ? Tokens.padding.extraSmall : 0) + padding;
-        if (expanded)
-            return expandIcon.implicitHeight + layout.implicitHeight + spacing + pad;
-        return Math.max(Config.bar.tray.background ? width : 0, expandIcon.implicitHeight + pad);
-    }
+    readonly property bool showIcons: expanded || !Config.bar.tray.compact
+    readonly property real footerPadding: Config.bar.tray.background ? Tokens.padding.extraSmall : 0
+    readonly property real footerHeight: Config.bar.tray.compact ? expandIcon.implicitHeight + spacing + footerPadding : padding
+    readonly property real nonAnimHeight: showIcons
+        ? Math.min(maximumHeight, layout.implicitHeight + padding + footerHeight)
+        : Math.max(Config.bar.tray.background ? width : 0, expandIcon.implicitHeight + padding + footerPadding)
 
     clip: true
     visible: height > 0
@@ -39,56 +38,68 @@ StyledRect {
     color: Qt.alpha(Colours.tPalette.m3surfaceContainer, (Config.bar.tray.background && items.count > 0) ? Colours.tPalette.m3surfaceContainer.a : 0)
     radius: Tokens.rounding.full
 
-    Column {
-        id: layout
+    Item {
+        id: viewport
 
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.top: parent.top
-        anchors.topMargin: root.padding
-        spacing: Tokens.spacing.small
+        readonly property real scrollLimit: root.maximumHeight < Infinity && root.showIcons
+            ? Math.max(0, layout.implicitHeight - height)
+            : 0
+        property real scrollOffset: 0
+        onScrollLimitChanged: scrollOffset = Math.min(scrollOffset, scrollLimit)
 
-        opacity: root.expanded || !Config.bar.tray.compact ? 1 : 0
-        enabled: root.expanded || !Config.bar.tray.compact
+        width: parent.width
+        y: root.padding
+        height: Math.max(0, root.height - y - root.footerHeight)
+        clip: root.maximumHeight < Infinity
 
-        add: Transition {
-            Anim {
-                properties: "scale"
-                from: 0
-                to: 1
-                easing: Tokens.anim.standardDecel
+        Column {
+            id: layout
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: -viewport.scrollOffset
+            spacing: Tokens.spacing.small
+
+            opacity: root.showIcons ? 1 : 0
+            enabled: root.showIcons
+
+            add: Transition {
+                Anim {
+                    properties: "scale"
+                    from: 0
+                    to: 1
+                    easing: Tokens.anim.standardDecel
+                }
             }
-        }
-
-        move: Transition {
-            Anim {
-                properties: "scale"
-                to: 1
-                easing: Tokens.anim.standardDecel
-            }
-            Anim {
-                properties: "x,y"
-            }
-        }
-
-        Repeater {
-            id: items
-
-            model: ScriptModel {
-                values: SystemTray.items.values.filter(i => i.status !== Status.Passive && !GlobalConfig.bar.tray.hiddenIcons.includes(i.id))
+            move: Transition {
+                Anim {
+                    properties: "scale"
+                    to: 1
+                    easing: Tokens.anim.standardDecel
+                }
+                Anim {
+                    properties: "x,y"
+                }
             }
 
-            TrayItem {
-                id: trayItem
-                menuOpen: contextMenu.visible
-                onModelDataChanged: contextMenu.dismissFor(trayItem)
-                onHintRequested: (anchor, content) => root.hintRequested(anchor, content)
-                onContextRequested: (anchor, item) => contextMenu.showFor(anchor, item, appName)
-            }
-        }
+            Repeater {
+                id: items
 
-        Behavior on opacity {
-            Anim {
-                type: Anim.DefaultEffects
+                model: ScriptModel {
+                    values: SystemTray.items.values.filter(i => i.status !== Status.Passive && !GlobalConfig.bar.tray.hiddenIcons.includes(i.id))
+                }
+
+                TrayItem {
+                    id: trayItem
+                    menuOpen: contextMenu.visible
+                    onModelDataChanged: contextMenu.dismissFor(trayItem)
+                    onHintRequested: (anchor, content) => root.hintRequested(anchor, content)
+                    onContextRequested: (anchor, item) => contextMenu.showFor(anchor, item, appName)
+                }
+            }
+
+            Behavior on opacity {
+                Anim {
+                    type: Anim.DefaultEffects
+                }
             }
         }
     }
@@ -141,6 +152,21 @@ StyledRect {
                     Anim {}
                 }
             }
+        }
+    }
+
+    MouseArea {
+        anchors.fill: parent
+        enabled: viewport.scrollLimit > 0
+        acceptedButtons: Qt.NoButton
+        onWheel: event => {
+            // The tray owns the entire hit area while it overflows. Consume even
+            // at either limit so the parent bar's brightness shortcut cannot run.
+            event.accepted = true;
+            const row = items.itemAt(0);
+            const rowPitch = (row?.implicitHeight ?? 0) + layout.spacing;
+            const delta = event.pixelDelta.y || event.angleDelta.y * rowPitch / 120;
+            viewport.scrollOffset = Math.max(0, Math.min(viewport.scrollLimit, viewport.scrollOffset - delta));
         }
     }
 
