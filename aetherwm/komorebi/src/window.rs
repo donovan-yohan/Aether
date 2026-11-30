@@ -497,23 +497,29 @@ impl Window {
     pub(crate) fn hide_with_mode(self, hide_border: bool, inline: bool) {
         use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_MINIMIZE};
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
+        if crate::quit::final_visibility() {
+            return;
+        }
         if !programmatically_hidden_hwnds.contains(&self.hwnd) {
             programmatically_hidden_hwnds.push(self.hwnd);
         }
 
-        let hiding_behaviour = HIDING_BEHAVIOUR.lock();
-
+        let hiding_behaviour = *HIDING_BEHAVIOUR.lock();
         #[allow(deprecated)]
-        match *hiding_behaviour {
-            HidingBehaviour::Hide => WindowsApi::show_window_with_mode(self.hwnd, SW_HIDE, inline),
+        let run: Box<dyn FnOnce()> = match hiding_behaviour {
+            HidingBehaviour::Hide => {
+                Box::new(WindowsApi::reserve_show_window(self.hwnd, SW_HIDE, inline))
+            }
             HidingBehaviour::Minimize => {
-                WindowsApi::show_window_with_mode(self.hwnd, SW_MINIMIZE, inline)
+                Box::new(WindowsApi::reserve_show_window(self.hwnd, SW_MINIMIZE, inline))
             }
             HidingBehaviour::Cloak if crate::com::cloak_available() => {
-                WindowsApi::cloak_window_with_mode(self.hwnd, 2, inline);
+                Box::new(WindowsApi::reserve_cloak_window(self.hwnd, 2, inline))
             }
-            HidingBehaviour::Cloak => park::park_with_mode(self.hwnd, inline),
-        }
+            HidingBehaviour::Cloak => Box::new(park::reserve_park(self.hwnd, inline)),
+        };
+        drop(programmatically_hidden_hwnds);
+        run();
         if hide_border {
             border_manager::hide_border(self.hwnd);
         }
@@ -528,8 +534,24 @@ impl Window {
     }
 
     pub(crate) fn restore_with_mode(self, restore_border: bool, inline: bool) {
+        self.restore_visibility(restore_border, inline, None);
+    }
+
+    pub(crate) fn restore_for_quit(self, restores: &mut crate::quit::Restores) {
+        self.restore_visibility(true, false, Some(restores));
+    }
+
+    fn restore_visibility(
+        self,
+        restore_border: bool,
+        inline: bool,
+        quit: Option<&mut crate::quit::Restores>,
+    ) {
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
         let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
+        if quit.is_none() && crate::quit::final_visibility() {
+            return;
+        }
         if let Some(idx) = programmatically_hidden_hwnds
             .iter()
             .position(|&hwnd| hwnd == self.hwnd)
@@ -537,21 +559,31 @@ impl Window {
             programmatically_hidden_hwnds.remove(idx);
         }
 
-        let hiding_behaviour = HIDING_BEHAVIOUR.lock();
-
+        let hiding_behaviour = *HIDING_BEHAVIOUR.lock();
         #[allow(deprecated)]
-        match *hiding_behaviour {
-            HidingBehaviour::Hide | HidingBehaviour::Minimize => {
-                WindowsApi::show_window_with_mode(self.hwnd, SW_SHOWNOACTIVATE, inline);
-            }
+        let run: Option<Box<dyn FnOnce()>> = match hiding_behaviour {
+            HidingBehaviour::Hide | HidingBehaviour::Minimize => Some(Box::new(
+                WindowsApi::reserve_show_window(self.hwnd, SW_SHOWNOACTIVATE, inline),
+            )),
             HidingBehaviour::Cloak => {
-                // Aether: a parked window (no Explorer to cloak with) goes back where it was
-                if park::is_parked(self.hwnd) {
-                    park::unpark_with_mode(self.hwnd, inline);
+                // An existing park takes precedence over Explorer visibility.
+                if let Some(run) = park::reserve_unpark(self.hwnd, inline) {
+                    Some(Box::new(run))
                 } else if crate::com::cloak_available() {
-                    WindowsApi::cloak_window_with_mode(self.hwnd, 0, inline);
+                    Some(Box::new(WindowsApi::reserve_cloak_window(self.hwnd, 0, inline)))
+                } else {
+                    None
                 }
             }
+        };
+        // Reserve visibility and its marker under the hide ledger, but don't
+        // enter Win32 or await an older turn while the ledger is held.
+        if let (Some(_), Some(restores)) = (&run, quit) {
+            restores.track(self.hwnd);
+        }
+        drop(programmatically_hidden_hwnds);
+        if let Some(run) = run {
+            run();
         }
         if restore_border {
             border_manager::show_border(self.hwnd);

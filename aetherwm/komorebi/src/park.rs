@@ -74,10 +74,10 @@ pub fn is_parked(hwnd: isize) -> bool {
 }
 
 pub fn park(hwnd: isize) {
-    park_with_mode(hwnd, true);
+    reserve_park(hwnd, true)();
 }
 
-pub(crate) fn park_with_mode(hwnd: isize, inline: bool) {
+pub(crate) fn reserve_park(hwnd: isize, inline: bool) -> impl FnOnce() {
     let mut parked = PARKED.lock();
     let origin = Arc::clone(parked.entry(hwnd).or_default());
     let provisional = Arc::clone(&origin);
@@ -124,7 +124,7 @@ pub(crate) fn park_with_mode(hwnd: isize, inline: bool) {
         },
     );
     drop(parked);
-    run();
+    run
 }
 
 /// Reassert an existing park without creating an entry or replacing its restore point.
@@ -150,17 +150,21 @@ pub(crate) fn repark_if_parked(
 }
 
 pub fn unpark(hwnd: isize) {
-    unpark_with_mode(hwnd, true);
-}
-
-pub(crate) fn unpark_with_mode(hwnd: isize, inline: bool) {
-    let mut parked = PARKED.lock();
-    if let Some(origin) = parked.remove(&hwnd) {
-        save(&parked);
-        let run = WindowsApi::reserve_park_placement(hwnd, inline, move || *origin.lock(), || {});
-        drop(parked);
+    if let Some(run) = reserve_unpark(hwnd, true) {
         run();
     }
+}
+
+pub(crate) fn reserve_unpark(hwnd: isize, inline: bool) -> Option<impl FnOnce()> {
+    let mut parked = PARKED.lock();
+    let origin = parked.remove(&hwnd)?;
+    save(&parked);
+    Some(WindowsApi::reserve_park_placement(
+        hwnd,
+        inline,
+        move || *origin.lock(),
+        || {},
+    ))
 }
 
 /// A stack callback can park between the event's first ledger read and rollback

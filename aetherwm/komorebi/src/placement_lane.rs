@@ -189,8 +189,9 @@ pub(crate) fn wait_for<T: Send + 'static>(
     receive.recv().ok()
 }
 
-#[cfg(test)]
-pub(crate) fn settled(hwnd: isize) -> std::sync::mpsc::Receiver<()> {
+/// A marker behind the work already admitted on this HWND (not a global drain).
+/// Receipt means prior turns returned, not that their native effects succeeded.
+pub(crate) fn completion(hwnd: isize) -> std::sync::mpsc::Receiver<()> {
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let job = Box::new(move || {
         let _ = send.send(());
@@ -199,6 +200,11 @@ pub(crate) fn settled(hwnd: isize) -> std::sync::mpsc::Receiver<()> {
         run_inline(hwnd, job);
     }
     receive
+}
+
+#[cfg(test)]
+pub(crate) fn settled(hwnd: isize) -> std::sync::mpsc::Receiver<()> {
+    completion(hwnd)
 }
 
 #[cfg(test)]
