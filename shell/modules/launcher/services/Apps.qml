@@ -1,6 +1,9 @@
 pragma Singleton
 
+import QtQuick
 import Quickshell
+import Quickshell.Windows as Win
+import Caelestia
 import Caelestia.Config
 import Caelestia.Models
 import qs.utils
@@ -8,7 +11,16 @@ import qs.utils
 Searcher {
     id: root
 
-    function launch(entry: DesktopEntry): void {
+    function usesTemporaryWorkspace(entry: DesktopEntry): bool {
+        return !entry.runInTerminal && Array.from(GlobalConfig.launcher.temporaryWorkspaceApps).includes(entry.id);
+    }
+
+    function launch(entry: DesktopEntry, screen: ShellScreen, normally: bool): void {
+        if (!normally && usesTemporaryWorkspace(entry)) {
+            if (!Win.AppActions.launchInTemporaryWorkspace(entry.id, screen))
+                temporaryWorkspaceNotice("unavailable");
+            return;
+        }
         appDb.incrementFrequency(entry.id);
 
         if (entry.runInTerminal)
@@ -18,6 +30,27 @@ Searcher {
             });
         else
             entry.execute();
+    }
+
+    function temporaryWorkspaceNotice(result: string): void {
+        const retry = "Use Run normally in the app’s actions.";
+        const message = result === "already-running" ? "An app with this executable is already running. " + retry
+            : result === "unsupported" ? "This app or shortcut does not support a tracked launch. " + retry
+            : result === "changed" ? "The launch display or workspace changed. Try again from the intended display."
+            : result === "failed" ? "Windows could not start the app. " + retry
+            : result === "unconfirmed" ? "Aether could not confirm the app’s window. Check whether it opened before retrying."
+            : "No temporary workspace is available for this launch. " + retry;
+        Toaster.toast("Temporary workspace launch", message, "open_in_new");
+    }
+
+    Connections {
+        target: Win.AppActions
+        function onTemporaryWorkspaceFinished(entryId, result): void {
+            if (result === "launched")
+                appDb.incrementFrequency(entryId);
+            else
+                root.temporaryWorkspaceNotice(result);
+        }
     }
 
     function search(search: string): var {

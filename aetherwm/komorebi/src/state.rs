@@ -237,6 +237,7 @@ impl From<&WindowManager> for State {
                 work_area_offset: monitor.work_area_offset,
                 window_based_work_area_offset: monitor.window_based_work_area_offset,
                 window_based_work_area_offset_limit: monitor.window_based_work_area_offset_limit,
+                desktop_reveal: Default::default(),
                 workspaces: {
                     let mut ws = Ring::default();
                     *ws.elements_mut() = monitor
@@ -245,6 +246,7 @@ impl From<&WindowManager> for State {
                         .map(|workspace| Workspace {
                             name: workspace.name.clone(),
                             drag_route_identity: Default::default(),
+                            launch_identity: Default::default(),
                             containers: workspace.containers.clone(),
                             monocle_container: workspace.monocle_container.clone(),
                             monocle_container_restore_idx: workspace.monocle_container_restore_idx,

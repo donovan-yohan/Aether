@@ -495,7 +495,7 @@ fn create_pipe(name: &[u16]) -> Option<HANDLE> {
     (handle != INVALID_HANDLE_VALUE && !handle.is_invalid()).then_some(handle)
 }
 
-fn write_all(handle: HANDLE, bytes: &[u8]) -> bool {
+pub(super) fn write_all(handle: HANDLE, bytes: &[u8]) -> bool {
     let mut offset = 0;
     while offset < bytes.len() {
         let mut written = 0u32;
@@ -538,8 +538,17 @@ fn on_request_client(raw: isize) {
     let mut read = 0u32;
     if unsafe { ReadFile(handle, Some(&mut buffer), Some(&mut read), None) }.is_ok() && read > 0 {
         let request = String::from_utf8_lossy(&buffer[..read as usize]).to_string();
-        let reply = handle_request(&request);
-        let _ = write_all(handle, reply.as_bytes());
+        if request.starts_with(super::launch_workspace::REQUEST_PREFIX) {
+            let wm = WM.lock().clone();
+            if let Some(wm) = wm {
+                super::launch_workspace::serve(handle, &wm, &request);
+            } else {
+                let _ = write_all(handle, b"unavailable\n");
+            }
+        } else {
+            let reply = handle_request(&request);
+            let _ = write_all(handle, reply.as_bytes());
+        }
     }
     close(raw);
 }
@@ -616,6 +625,7 @@ pub fn start(wm: Arc<Mutex<WindowManager>>) {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    super::launch_workspace::observe_wm(&wm.lock());
     *WM.lock() = Some(wm);
     *LAST.lock() = Some(current_model());
     let dir = socket_dir();

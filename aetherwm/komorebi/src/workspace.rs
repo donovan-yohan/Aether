@@ -62,6 +62,9 @@ pub struct Workspace {
     /// Live modifier-drop incarnation. Moved workspaces keep it; cloned/restored ones do not.
     #[serde(skip)]
     pub(crate) drag_route_identity: WorkspaceRouteIdentity,
+    /// Independently stamped by launcher leases. Clones and restored workspaces carry no lease.
+    #[serde(skip)]
+    pub(crate) launch_identity: WorkspaceRouteIdentity,
     pub containers: Ring<Container>,
     pub monocle_container: Option<Container>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,6 +134,7 @@ impl Default for Workspace {
         Self {
             name: None,
             drag_route_identity: WorkspaceRouteIdentity::default(),
+            launch_identity: WorkspaceRouteIdentity::default(),
             containers: Ring::default(),
             monocle_container: None,
             maximized_window: None,
@@ -542,25 +546,39 @@ impl Workspace {
         hmonitor: isize,
         monitor_wp: &Option<Wallpaper>,
     ) -> eyre::Result<()> {
-        if let Some(container) = &self.monocle_container
-            && let Some(window) = container.focused_window()
-        {
-            container.restore();
+        if let Some(window) = self.restore_visibility() {
             window.focus(mouse_follows_focus)?;
-            return self.apply_wallpaper(hmonitor, monitor_wp);
+        }
+        self.apply_wallpaper(hmonitor, monitor_wp)
+    }
+
+    /// Restore the visible stack members without native activation or palette work.
+    /// Return the usual focus candidate for callers which also own the native focus change.
+    pub(crate) fn restore_visibility(&mut self) -> Option<Window> {
+        self.restore_visibility_with(Window::restore)
+    }
+
+    /// Keep the same stack/monocle/floating/maximized selection and ordering
+    /// when an inverse has authority for only some of those windows.
+    pub(crate) fn restore_visibility_with(
+        &mut self,
+        mut restore: impl FnMut(Window),
+    ) -> Option<Window> {
+        if let Some(window) = self.presented_monocle() {
+            restore(*window);
+            return Some(*window);
         }
 
         let idx = self.focused_container_idx();
         let mut to_focus = None;
 
         for (i, container) in self.containers_mut().iter_mut().enumerate() {
-            if let Some(window) = container.focused_window_mut()
-                && idx == i
-            {
-                to_focus = Option::from(*window);
+            if let Some(&window) = container.focused_window() {
+                if idx == i {
+                    to_focus = Some(window);
+                }
+                restore(window);
             }
-
-            container.restore();
         }
 
         if let Some(container) = self.focused_container_mut() {
@@ -568,29 +586,24 @@ impl Workspace {
         }
 
         for window in self.floating_windows() {
-            window.restore();
+            restore(*window);
         }
 
         // Do this here to make sure that an error doesn't stop the restoration of other windows
         // Maximised windows and floating windows should always be drawn at the top of the Z order
         // when switching to a workspace
-        if let Some(window) = to_focus {
-            if self.maximized_window.is_none() && matches!(self.layer, WorkspaceLayer::Tiling) {
-                window.focus(mouse_follows_focus)?;
-            } else if let Some(maximized_window) = self.maximized_window {
-                maximized_window.restore();
-                maximized_window.focus(mouse_follows_focus)?;
-            } else if let Some(floating_window) = self.focused_floating_window() {
-                floating_window.focus(mouse_follows_focus)?;
-            }
-        } else if let Some(maximized_window) = self.maximized_window {
-            maximized_window.restore();
-            maximized_window.focus(mouse_follows_focus)?;
-        } else if let Some(floating_window) = self.focused_floating_window() {
-            floating_window.focus(mouse_follows_focus)?;
+        if let Some(maximized_window) = self.maximized_window {
+            restore(maximized_window);
+            return Some(maximized_window);
         }
+        to_focus
+            .filter(|_| matches!(self.layer, WorkspaceLayer::Tiling))
+            .or_else(|| self.focused_floating_window().copied())
+    }
 
-        self.apply_wallpaper(hmonitor, monitor_wp)
+    // A populated monocle is the only window group restored on selection.
+    pub(crate) fn presented_monocle(&self) -> Option<&Window> {
+        self.monocle_container.as_ref()?.focused_window()
     }
 
     pub fn update(&mut self) -> eyre::Result<()> {
@@ -2028,6 +2041,13 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    pub(crate) fn member_windows(&self) -> impl Iterator<Item = Window> + '_ {
+        self.floating_windows().iter().copied()
+            .chain(self.containers().iter().flat_map(|c| c.windows().iter().copied()))
+            .chain(self.maximized_window)
+            .chain(self.monocle_container.iter().flat_map(|c| c.windows().iter().copied()))
     }
 
     pub fn visible_windows(&self) -> Vec<Option<&Window>> {

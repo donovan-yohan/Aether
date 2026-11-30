@@ -8,6 +8,7 @@ import Caelestia.Config
 import Caelestia.Services
 import qs.services
 import qs.utils
+import qs.modules.launcher.services
 
 QtObject {
     id: root
@@ -55,9 +56,20 @@ QtObject {
         }));
     }
 
-    function appActions(entry, activate) {
-        const rows = [choice("Run", "play_arrow", Qt.Key_Return, activate)];
+    function appActions(entry, activate, runNormally) {
+        const temporary = Apps.usesTemporaryWorkspace(entry);
+        const rows = [choice(temporary ? "Run in temporary workspace" : "Run", "play_arrow", Qt.Key_Return, activate)];
         const id = entry.id;
+        if (temporary)
+            rows.push(choice("Run normally", "play_arrow", 0, () => runNormally(entry)));
+        if (id && (temporary || (!entry.runInTerminal && Win.AppActions.temporaryWorkspaceCandidate(id)))) {
+            rows.push(choice(temporary ? "Turn off temporary workspace" : "Prefer temporary workspace",
+                             "open_in_new", 0, () => {
+                const current = Array.from(GlobalConfig.launcher.temporaryWorkspaceApps);
+                GlobalConfig.launcher.temporaryWorkspaceApps = temporary ? current.filter(value => value !== id)
+                    : current.includes(id) ? current : [...current, id];
+            }));
+        }
         const info = Win.AppActions.info(id);
         const terminal = String(info.packageFamilyName ?? "").toLowerCase() === "microsoft.windowsterminal_8wekyb3d8bbwe";
         if (info.canRunAsAdmin || terminal) {
@@ -111,7 +123,7 @@ QtObject {
         return rows;
     }
 
-    function forItem(kind, item, activate) {
+    function forItem(kind, item, activate, runNormally) {
         if (!item)
             return [];
         if (kind === "calc")
@@ -120,7 +132,7 @@ QtObject {
         if (!entry)
             return [];
         if (kind === "apps")
-            return appActions(entry, activate);
+            return appActions(entry, activate, runNormally);
         if (kind === "wallpaper") {
             const rows = [choice("Set wallpaper", "wallpaper", Qt.Key_Return, activate)];
             const path = filePath(entry.path);

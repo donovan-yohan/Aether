@@ -250,6 +250,18 @@ struct Canvas {
 
 static CANVAS_WM: std::sync::OnceLock<Arc<Mutex<WindowManager>>> = std::sync::OnceLock::new();
 
+// A reveal never hides, moves or switches out a canvas or a shown scratchpad.
+pub(crate) fn overlays_monitor(index: usize, hmonitor: isize) -> bool {
+    if CANVAS.lock().at.is_some_and(|(monitor, _)| monitor == index) {
+        return true;
+    }
+    SPECIALS.lock().named.values().any(|special| {
+        special.shown && special.hwnds.iter().any(|&hwnd| {
+            WindowsApi::is_window(hwnd) && WindowsApi::monitor_from_window(hwnd) == hmonitor
+        })
+    })
+}
+
 /// the shown workspace changed (any way: keys, the bar, komorebic): leaving the canvas workspace hides the canvas
 pub fn canvas_workspace_shown(monitor: usize, workspace: usize) {
     let leave = {
@@ -594,6 +606,13 @@ pub fn canvas_adopt_marked() {
 pub fn canvas_snapshot() -> (Vec<isize>, Option<(usize, usize)>) {
     let canvas = CANVAS.lock();
     (canvas.hwnds.clone(), if canvas.shown { canvas.at } else { None })
+}
+
+/// Hold the canvas publication stable during a WM-owned admission decision.
+/// The callback must not enter canvas/WM routing; callers already own the WM lock.
+pub(super) fn with_canvas_selection<T>(apply: impl FnOnce(Option<(usize, usize)>) -> T) -> T {
+    let canvas = CANVAS.lock();
+    apply(if canvas.shown { canvas.at } else { None })
 }
 
 #[cfg(test)]

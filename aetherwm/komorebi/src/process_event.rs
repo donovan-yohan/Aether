@@ -70,8 +70,20 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
 
     std::thread::spawn(move || {
         tracing::info!("listening");
-        while let Ok(event) = receiver.recv() {
-            dispatch_event(&wm, event);
+        let retirements = crate::hypr::launch_workspace::retirement_receiver();
+        loop {
+            // Apply already-queued native events before an exit-driven focus change. The
+            // retirement path also rechecks native foreground for events not enqueued yet.
+            crossbeam_channel::select_biased! {
+                recv(receiver) -> result => {
+                    let Ok(event) = result else { break; };
+                    dispatch_event(&wm, event);
+                }
+                recv(retirements) -> result => {
+                    let Ok(retirement) = result else { break; };
+                    crate::hypr::launch_workspace::apply_retirement(&mut wm.lock(), retirement);
+                }
+            }
         }
     });
 }
@@ -102,10 +114,22 @@ struct ModifierSource {
     ordinary_tile: Option<usize>,
 }
 
+type ResolvedObservation = (WindowManagerEvent, Option<(u32, u32)>, bool);
+
 impl WindowManager {
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     #[tracing::instrument(skip(self, event), fields(event = event.title(), winevent = event.winevent(), hwnd = event.hwnd()))]
     pub fn process_event(&mut self, event: WindowManagerEvent) -> eyre::Result<()> {
+        let _activation = match event {
+            WindowManagerEvent::TopLevelObservation(WinEvent::SystemForeground, _, _, id) =>
+                Some(crate::desktop_reveal::NativeForegroundScope(id)),
+            _ => None,
+        };
+        if let WindowManagerEvent::DesktopRevealSettled(visit) = event {
+            // Retire the internal receipt even when a quit was requested; an
+            // explicit quit may decline and reopen command ingress.
+            return self.desktop_reveal_settled(visit);
+        }
         let mut modifier_drag_completion = match event {
             WindowManagerEvent::ModifierDragEnd(window, _, kind) => {
                 let completion = ModifierDragCompletion(window.hwnd, kind);
@@ -130,8 +154,22 @@ impl WindowManager {
         {
             return Ok(());
         }
+        if let WindowManagerEvent::Destroy(_, window) = event {
+            window.forget_desktop_hide();
+        }
         if self.is_paused {
             tracing::trace!("ignoring while paused");
+            return Ok(());
+        }
+        self.recheck_deferred_presentation();
+        let Some((event, first_show, owned_foreground)) = self.resolve_top_level_observation(event)? else {
+            return Ok(());
+        };
+        if let WindowManagerEvent::Hide(_, window) = event
+            && window.has_desktop_visibility()
+        {
+            // This is a presentation write, not a workspace mutation or
+            // an initial window-rule trigger.
             return Ok(());
         }
 
@@ -150,8 +188,16 @@ impl WindowManager {
         if let WindowManagerEvent::Show(_, window) = event
             && window.closes_at_app_start()
         {
+            if first_show.is_some_and(|owner| WindowsApi::window_thread_process_id(window.hwnd) != owner)
+            {
+                return Ok(());
+            }
             tracing::info!("closing {} as it opened itself at application start", window.hwnd);
-            let _ = window.close();
+            // The sole bounded-queue consumer already owns the model. Run
+            // animated Unmanage locally rather than sending to our own queue.
+            let _ = window.close_with_unmanage(|window| {
+                self.process_event(WindowManagerEvent::Unmanage(window))
+            });
             return Ok(());
         }
 
@@ -175,6 +221,14 @@ impl WindowManager {
             });
         }
 
+        // Do not let our own fallback (including one on another display)
+        // run ordinary focus reconciliation. Real native app focus is recorded
+        // at WinEvent ingress, before this asynchronously consumed event.
+        if let WindowManagerEvent::FocusChange(_, window) = event
+            && !owned_foreground && self.desktop_fallback_focus(window)
+        {
+            return Ok(());
+        }
         let mut rule_debug = RuleDebug::default();
 
         let should_manage = event.window().should_manage(Some(event), &mut rule_debug)?;
@@ -248,6 +302,7 @@ impl WindowManager {
 
                 *last_known_virtual_desktop_id = Some(id.clone());
                 if id != *virtual_desktop_id {
+                    crate::hypr::launch_workspace::navigation_changed();
                     tracing::info!(
                         "ignoring events and commands while not on virtual desktop {:?}",
                         virtual_desktop_id
@@ -303,12 +358,19 @@ impl WindowManager {
         // We don't have From implemented for &mut WindowManager
         let initial_state = State::from(self.as_ref());
 
+
         // Make sure we have the most recently focused monitor from any event
         match event {
             WindowManagerEvent::FocusChange(_, window)
             | WindowManagerEvent::Show(_, window)
-            | WindowManagerEvent::MoveResizeEnd(_, window) => {
-                if let Some(monitor_idx) = self.monitor_idx_from_window(window) {
+            | WindowManagerEvent::MoveResizeEnd(_, window) if !owned_foreground => {
+                let launcher_placement = matches!(
+                    event,
+                    WindowManagerEvent::FocusChange(..) | WindowManagerEvent::Show(..)
+                ) && crate::hypr::launch_workspace::owns_initial_placement(self, window.hwnd);
+                if !launcher_placement
+                    && let Some(monitor_idx) = self.monitor_idx_from_window(window)
+                {
                     // This is a hidden window apparently associated with COM support mechanisms (based
                     // on a post from http://www.databaseteam.org/1-ms-sql-server/a5bb344836fb889c.htm)
                     //
@@ -454,6 +516,7 @@ impl WindowManager {
 
                 already_moved_window_handles.remove(&window.hwnd);
             }
+
             WindowManagerEvent::FocusChange(_, window) => {
                 // Hyprland mode: a focused window komorebi does not hold anywhere gets tiled (hypr::adopt_unmanaged)
                 if crate::hypr::adopt_unmanaged(self, window) {
@@ -536,7 +599,9 @@ impl WindowManager {
                         event,
                         WindowManagerEvent::Uncloak(_, _) | WindowManagerEvent::Show(_, _)
                     ) {
-                        needs_reconciliation = self.needs_reconciliation(window)?;
+                        if first_show.is_none() {
+                            needs_reconciliation = self.needs_reconciliation(window)?;
+                        }
 
                         if needs_reconciliation.is_some()
                             && matches!(event, WindowManagerEvent::Uncloak(_, _))
@@ -564,12 +629,13 @@ impl WindowManager {
                     // Aether: a window komorebi has never seen grows in (windowsIn) on its first placement
                     if proceed
                         && !matches!(event, WindowManagerEvent::Uncloak(_, _))
-                        && !self.known_hwnds.contains_key(&window.hwnd)
+                        && (first_show.is_some() || !self.known_hwnds.contains_key(&window.hwnd))
                     {
                         crate::animation::workspace::note_new_window(window.hwnd);
                     }
 
-                    if let Some((m_idx, w_idx)) = self.known_hwnds.get(&window.hwnd)
+                    if first_show.is_none()
+                        && let Some((m_idx, w_idx)) = self.known_hwnds.get(&window.hwnd)
                         && let Some(focused_workspace_idx) = self
                             .monitors()
                             .get(*m_idx)
@@ -608,11 +674,22 @@ impl WindowManager {
                             focused_monitor_idx,
                             focused_workspace_idx,
                         );
-                        let workspace = self.focused_workspace_mut()?;
+                        let workspace = self.focused_workspace()?;
                         let workspace_contains_window = workspace.contains_window(window.hwnd);
                         let monocle_container = workspace.monocle_container.clone();
 
                         if !workspace_contains_window && needs_reconciliation.is_none() {
+                            if let Some(owner) = first_show {
+                                if WindowsApi::window_thread_process_id(window.hwnd) != owner {
+                                    return Ok(());
+                                }
+                                if let Some(owners) = &mut self.desktop_presentation_owners {
+                                    owners.insert(window.hwnd, owner);
+                                }
+                            }
+                            crate::desktop_reveal::note_app_input();
+                            self.clear_desktop_reveal();
+                            let workspace = self.focused_workspace_mut()?;
                             let floating_applications = FLOATING_APPLICATIONS.lock();
                             let mut should_float = false;
 
@@ -975,6 +1052,8 @@ impl WindowManager {
                 }
             }
             WindowManagerEvent::MouseCapture(..)
+            | WindowManagerEvent::DesktopRevealSettled(_)
+            | WindowManagerEvent::TopLevelObservation(..)
             | WindowManagerEvent::Cloak(..)
             | WindowManagerEvent::TitleUpdate(..) => {}
         };
@@ -1177,10 +1256,221 @@ impl WindowManager {
         })
     }
 
+    // Return the original admission path for an unknown client. Once a top-level
+    // client belongs to us, only native foreground can select its route.
+    fn resolve_top_level_observation(
+        &mut self,
+        event: WindowManagerEvent,
+    ) -> eyre::Result<Option<ResolvedObservation>> {
+        let WindowManagerEvent::TopLevelObservation(kind, window, owner, activation) = event else {
+            return Ok(Some((event, None, false)));
+        };
+        let show = kind == WinEvent::ObjectShow;
+        let event = if show {
+            WindowManagerEvent::Show(kind, window)
+        } else {
+            WindowManagerEvent::FocusChange(kind, window)
+        };
+        let Some(owners) = self
+            .desktop_presentation_owners
+            .as_ref()
+            .filter(|_| crate::desktop_reveal::managed_presentation())
+        else {
+            return Ok(Some((event, None, false)));
+        };
+        if crate::hypr::special::is_special(window.hwnd) {
+            return Ok(Some((event, None, false)));
+        }
+        if owner.0 == 0 || WindowsApi::window_thread_process_id(window.hwnd) != owner {
+            return Ok(None);
+        }
+
+        // Slots and the legacy placement cache can lag a move or a removal.
+        // Locate the actual member, refusing duplicate/uncertified membership.
+        let mut locations = self.presentation_locations(window);
+        let Some(location) = locations.next() else {
+            return Ok(Some((event, show.then_some(owner), false)));
+        };
+        if locations.next().is_some() || owners.get(&window.hwnd) != Some(&owner) {
+            return Ok(None);
+        }
+        drop(locations);
+        if self.virtual_desktop_id.as_ref().is_some_and(|expected| {
+            current_virtual_desktop().is_some_and(|actual| &actual != expected)
+        }) {
+            return Ok(None);
+        }
+        if kind == WinEvent::ObjectFocus {
+            // Accessibility focus can precede the genuine foreground receipt.
+            // Keep in-view focus handling, but do not move a route (and thereby
+            // invalidate the queued receipt) on behalf of an inactive HWND.
+            return Ok((location.0 == self.focused_monitor_idx()
+                && !self.managed_slot_is_stale(window, location)
+                && !self.desktop_fallback_focus(window)
+                && WindowsApi::foreground_window().ok() == Some(window.hwnd))
+                .then_some((event, None, true)));
+        }
+        if !show {
+            return self.resolve_observed_foreground(event, window, owner, activation, location);
+        }
+        self.reassert_managed_presentation(window, owner, location);
+        self.publish_managed_observation(event, false)?;
+        Ok(None)
+    }
+
+    fn presentation_locations(&self, window: Window) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.monitors().iter().enumerate().flat_map(move |(m, monitor)| {
+            monitor
+                .workspaces()
+                .iter()
+                .enumerate()
+                .filter_map(move |(w, workspace)| workspace.contains_window(window.hwnd).then_some((m, w)))
+        })
+    }
+
+    fn recheck_deferred_presentation(&self) {
+        if !crate::desktop_reveal::managed_presentation() {
+            return;
+        }
+        let Some(owners) = &self.desktop_presentation_owners else {
+            return;
+        };
+        // Run before event filtering so loss to an unmanaged or special app
+        // also drains the deferred claim. No callback receipt is needed.
+        for (hwnd, owner) in
+            crate::desktop_reveal::take_unprotected_repairs(WindowsApi::live_repair_foreground)
+        {
+            if owners.get(&hwnd) != Some(&owner)
+                || WindowsApi::window_thread_process_id(hwnd) != owner
+                || crate::hypr::special::is_special(hwnd)
+                || self.virtual_desktop_id.as_ref().is_some_and(|expected| {
+                    current_virtual_desktop().is_some_and(|actual| &actual != expected)
+                })
+            {
+                continue;
+            }
+            let window = Window::from(hwnd);
+            let mut locations = self.presentation_locations(window);
+            if let Some(location) = locations.next() && locations.next().is_none() {
+                self.reassert_managed_presentation(window, owner, location);
+            }
+        }
+    }
+
+    fn desktop_fallback_focus(&self, window: Window) -> bool {
+        self.focused_monitor()
+            .and_then(|monitor| {
+                let reveal = &monitor.desktop_reveal;
+                reveal
+                    .visit_id()
+                    .filter(|_| reveal.unchanged_input(crate::desktop_reveal::input_revision()))
+            })
+            .is_some_and(|visit| {
+                crate::desktop_foreground::suppress_model_follow(visit, window.hwnd)
+                    || (window.has_desktop_visibility() && !window.is_visible())
+            })
+    }
+
+    fn resolve_observed_foreground(
+        &mut self,
+        event: WindowManagerEvent,
+        window: Window,
+        owner: (u32, u32),
+        activation: u64,
+        location: (usize, usize),
+    ) -> eyre::Result<Option<ResolvedObservation>> {
+        if !crate::desktop_reveal::native_foreground_fresh(activation, window.hwnd, owner)
+            || WindowsApi::foreground_window().ok() != Some(window.hwnd)
+            || WindowsApi::window_thread_process_id(window.hwnd) != owner
+            || self.desktop_fallback_focus(window)
+        {
+            crate::desktop_reveal::retire_native_foreground(activation);
+            // If a visibility correction deferred to this witness, close the
+            // exposure when the witness does not actually own activation.
+            self.reassert_managed_presentation(window, owner, location);
+            return Ok(None);
+        }
+        let Some(pair) = self.needs_reconciliation_at(window, Some(location))? else {
+            if self.managed_slot_is_stale(window, location) {
+                self.reassert_managed_presentation(window, owner, location);
+            } else {
+                crate::desktop_reveal::cancel_stale_repairs(window.hwnd, owner);
+            }
+            return Ok(Some((event, None, true)));
+        };
+        crate::desktop_reveal::note_app_input();
+        self.clear_desktop_reveal();
+        self.perform_reconciliation(window, pair)?;
+        if !self.managed_slot_is_stale(window, pair) {
+            crate::desktop_reveal::cancel_stale_repairs(window.hwnd, owner);
+        }
+        self.tidy_dynamic_workspaces();
+        self.update_known_hwnds();
+        self.publish_managed_observation(event, true)?;
+        transparency_manager::send_notification();
+        stackbar_manager::send_notification();
+        Ok(None)
+    }
+
+    fn reassert_managed_presentation(
+        &self,
+        window: Window,
+        owner: (u32, u32),
+        location: (usize, usize),
+    ) {
+        if self.managed_slot_is_stale(window, location)
+            && window.is_visible()
+            && !window.is_miminized()
+            && !window.is_cloaked().unwrap_or(true)
+            && crate::desktop_reveal::stale_repair_can_run(
+                (window.hwnd, owner),
+                None,
+                WindowsApi::live_repair_foreground,
+            )
+        {
+            window.hide_stale_show(owner);
+        }
+    }
+
+    fn managed_slot_is_stale(&self, window: Window, location: (usize, usize)) -> bool {
+        let monitor = &self.monitors()[location.0];
+        let workspace = &monitor.workspaces()[location.1];
+        if monitor.focused_workspace_idx() != location.1 {
+            return true;
+        }
+        if let Some(presented) = workspace.presented_monocle() {
+            return presented != &window;
+        }
+        workspace
+            .container_idx_for_window(window.hwnd)
+            .and_then(|idx| workspace.containers().get(idx))
+            .is_some_and(|container| container.focused_window() != Some(&window))
+    }
+
+    fn publish_managed_observation(
+        &self,
+        event: WindowManagerEvent,
+        changed: bool,
+    ) -> eyre::Result<()> {
+        notify_subscribers(
+            Notification {
+                event: NotificationEvent::WindowManager(event),
+                state: self.as_ref().into(),
+            },
+            changed,
+        )?;
+        border_manager::send_notification(Some(event.hwnd()));
+        Ok(())
+    }
+
     /// Checks if this window is from another unfocused workspace or is an unfocused window on a
     /// stack container. If it is it will return the monitor/workspace index pair of this window so
     /// that a reconciliation of that monitor/workspace can be done.
     fn needs_reconciliation(&self, window: Window) -> color_eyre::Result<Option<(usize, usize)>> {
+        self.needs_reconciliation_at(window, self.known_hwnds.get(&window.hwnd).copied())
+    }
+
+    fn needs_reconciliation_at(&self, window: Window, location: Option<(usize, usize)>) -> color_eyre::Result<Option<(usize, usize)>> {
         let focused_monitor_idx = self.focused_monitor_idx();
         let focused_workspace_idx =
             self.focused_workspace_idx_for_monitor_idx(focused_monitor_idx)?;
@@ -1189,7 +1479,7 @@ impl WindowManager {
 
         let mut needs_reconciliation = None;
 
-        if let Some((m_idx, ws_idx)) = self.known_hwnds.get(&window.hwnd) {
+        if let Some((m_idx, ws_idx)) = location.as_ref() {
             if (*m_idx, *ws_idx) == focused_pair {
                 if let Some(target_workspace) = self
                     .monitors()

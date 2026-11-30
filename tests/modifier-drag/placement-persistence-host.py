@@ -146,6 +146,11 @@ mod Win32 {
     } }
 }
 
+mod desktop_reveal {
+    pub fn stale_repair_ticket(_: isize, _: (u32, u32)) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        panic!("unexpected managed-presentation repair")
+    }
+}
 struct WindowsApi;
 fn native_placement(hwnd: isize, owner: (u32, u32), write: impl FnOnce() -> eyre::Result<()> + Send + 'static)
     -> impl FnOnce() -> eyre::Result<()> + Send + 'static {
@@ -157,6 +162,8 @@ fn native_placement(hwnd: isize, owner: (u32, u32), write: impl FnOnce() -> eyre
     }
 }
 impl WindowsApi {
+    #[allow(dead_code)]
+    fn stale_repair_should_run(_: isize, _: (u32, u32), _: &std::sync::atomic::AtomicBool) -> bool { true }
     fn window_thread_process_id(hwnd: isize) -> (u32, u32) {
         if NATIVE.lock().contains_key(&hwnd) { (1, 1) } else { (0, 0) }
     }
@@ -223,6 +230,22 @@ mod tests {
         running.place();
         assert_eq!(NATIVE.lock().get(&staying), Some(&(200, 300)), "same target still places using fresh authority");
         assert_eq!(NATIVE.lock().get(&departing), Some(&(20, 30)), "removed layout must not place the old tile");
+    }
+
+    #[test]
+    fn stale_presentation_park_cannot_replace_current_owners_ledger_row() {
+        let hwnd = 240;
+        let origin = (240, 340);
+        NATIVE.lock().insert(hwnd, origin);
+        park::park(hwnd);
+        let before = WRITES.lock().len();
+        park::reserve_park_owned(hwnd, Some((2, 2)), false)();
+        settled(hwnd);
+        assert_eq!(WRITES.lock().len(), before);
+        assert_eq!(journal(hwnd), Some(origin));
+        park::unpark(hwnd);
+        assert_eq!(NATIVE.lock().get(&hwnd), Some(&origin));
+        assert_eq!(journal(hwnd), None);
     }
 
     #[test]

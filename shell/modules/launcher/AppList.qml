@@ -15,6 +15,7 @@ StyledListView {
 
     required property SearchBar search
     required property ScreenState screenState
+    required property var activateApp
 
     property string displayText
 
@@ -260,7 +261,7 @@ StyledListView {
         id: appItem
 
         AppItem {
-            screenState: root.screenState
+            activateApp: root.activateApp
         }
     }
 

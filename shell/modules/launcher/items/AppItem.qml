@@ -5,13 +5,12 @@ import Caelestia.Config
 import qs.components
 import qs.services
 import qs.utils
-import qs.modules.launcher.services
 
 Item {
     id: root
 
     required property DesktopEntry modelData
-    required property ScreenState screenState
+    required property var activateApp
 
     implicitHeight: Tokens.sizes.launcher.itemHeight
 
@@ -20,10 +19,7 @@ Item {
 
     StateLayer {
         radius: Tokens.rounding.large
-        onClicked: {
-            Apps.launch(root.modelData);
-            root.screenState.launcher = false;
-        }
+        onClicked: root.activateApp(root.modelData)
     }
 
     Item {

@@ -141,6 +141,14 @@ fn matching(trigger: Trigger, mods: u8, release: bool) -> Vec<Bind> {
 fn queue(_: &Bind) { panic!("unexpected keyboard/dispatcher job") }
 fn inject_mask() {}
 fn root_window_at(point: POINT) -> isize { point.x as isize }
+struct WindowManager;
+impl WindowManager {
+    fn desktop_foreground_app(hwnd: isize) -> bool { hwnd > 0 }
+}
+mod desktop_reveal {
+    pub(super) fn observes_app_input() -> bool { false }
+    pub(super) fn note_app_input() {}
+}
 fn draggable(hwnd: isize) -> bool { hwnd != 0 }
 unsafe fn CallNextHookEx(_: Option<()>, _: i32, _: WPARAM, _: LPARAM) -> LRESULT { LRESULT(0) }
 static RELEASE_WM: OnceLock<()> = OnceLock::new();

@@ -3,6 +3,7 @@
 #include <qhash.h>
 #include <qlist.h>
 #include <qmutex.h>
+#include <qpair.h>
 #include <qstring.h>
 #include <qstringlist.h>
 #include <qvector.h>
@@ -23,6 +24,8 @@ public:
 	static QString parsingNameForId(const QString& id);
 	static QString idForParsingName(const QString& token);
 	static QString linkTargetForId(const QString& id);
+	// Filesystem source and target from the same native AppsFolder scan; no mutable QML Entry fields.
+	static QPair<QString, QString> temporaryLaunchSourceForId(const QString& id);
 	static void launch(const QString& token, const QString& workingDirectory = QString());
 
 	static void noteWindowExe(const QString& appId, const QString& exePath);
@@ -33,6 +36,7 @@ private:
 	static QHash<QString, QString> sRegistry;
 	static QHash<QString, QString> sTargets;
 	static QHash<QString, QString> sLinkTargets;
+	static QHash<QString, QString> sFilesystemPaths;
 	static QHash<QString, QString> sExeNames;
 	static QMutex sWindowExeMutex;
 	static QHash<QString, QString> sWindowExes;
