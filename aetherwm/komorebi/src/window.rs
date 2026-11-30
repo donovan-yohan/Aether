@@ -1015,6 +1015,13 @@ fn window_is_eligible(
     event: Option<WindowManagerEvent>,
     debug: &mut RuleDebug,
 ) -> bool {
+    // The native snip surface belongs to Windows, not to a workspace. Reject
+    // its dedicated host before manage overrides can catch it during startup.
+    // The separately launched SnippingTool.exe editor is still an ordinary app.
+    if exe_name.eq_ignore_ascii_case("ScreenClippingHost.exe") {
+        return false;
+    }
+
     {
         let permaignore_classes = PERMAIGNORE_CLASSES.lock();
         if permaignore_classes.contains(class) {
@@ -1165,6 +1172,45 @@ fn window_is_eligible(
     }
 
     false
+}
+
+#[cfg(test)]
+mod snipping_overlay_tests {
+    use super::*;
+
+    fn eligible(exe: &str) -> bool {
+        // Keep these styles ordinarily eligible. The native overlay must not
+        // depend on its initial bounds or styles being fully settled.
+        window_is_eligible(
+            0,
+            &String::from("Capture"),
+            &String::from(exe),
+            &String::from("AetherAdmissionFixture"),
+            "",
+            &WindowStyle::CAPTION,
+            &ExtendedWindowStyle::WINDOWEDGE,
+            None,
+            &mut RuleDebug::default(),
+        )
+    }
+
+    #[test]
+    fn dedicated_capture_host_is_never_workspace_managed() {
+        for exe in ["ScreenClippingHost.exe", "SCREENCLIPPINGHOST.EXE"] {
+            assert!(!eligible(exe), "managed the native overlay host {exe}");
+        }
+    }
+
+    #[test]
+    fn editor_and_unrelated_windows_remain_eligible() {
+        for exe in [
+            "SnippingTool.exe",
+            "ScreenClippingHostHelper.exe",
+            "AetherAdmissionFixture.exe",
+        ] {
+            assert!(eligible(exe), "excluded an ordinary window from {exe}");
+        }
+    }
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
