@@ -27,6 +27,7 @@ public:
 	Q_INVOKABLE static void setWallpaperInBackground(const QString& path);
 
 	Q_INVOKABLE bool setDesktopWallpapers(const QVariantMap& paths, const QString& fallback);
+	Q_INVOKABLE bool syncWindowsBackgrounds(const QString& desktop, const QVariantMap& displays, const QString& lock);
 
 	Q_INVOKABLE static bool isDarkMode();
 
@@ -52,6 +53,7 @@ public:
 signals:
 	void lockScreenImageSupportedChanged();
 	void lockScreenImageApplied(bool ok);
+	void windowsBackgroundsApplied(const QString& desktopError, const QString& lockError);
 	void systemDarkModeChanged();
 	void currentDesktopChanged();
 	void desktopsChanged();
@@ -63,6 +65,7 @@ private:
 
 	bool mLockScreenImageSupported = true;
 	bool mLockScreenAttemptRunning = false;
+	bool mWindowsBackgroundsRunning = false;
 	bool mSystemDarkMode = false;
 	bool mTrackingDesktops = false;
 };

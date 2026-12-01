@@ -4,15 +4,22 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
+#include <qbuffer.h>
 #include <qcolor.h>
 #include <qcoreapplication.h>
+#include <qcryptographichash.h>
 #include <qdir.h>
 #include <qfileinfo.h>
 #include <qhash.h>
+#include <qimage.h>
+#include <qimagereader.h>
 #include <qloggingcategory.h>
 #include <qmetaobject.h>
 #include <qpointer.h>
+#include <qsavefile.h>
+#include <qstandardpaths.h>
 #include <qstring.h>
 #include <qvariant.h>
 
@@ -250,6 +257,97 @@ LockScreenResult setLockScreenImageWorker(const QString& path) {
 
 	if (apartment) winrt::uninit_apartment();
 	return result;
+}
+
+// Windows must be able to reopen the picture without the shell, the original volume, or any live renderer.
+// Content-addressed names prevent Explorer from treating a newly rendered image as an unchanged path.
+QString cacheWindowsStill(const QString& path) {
+	const QFileInfo source(path);
+	if (!source.isAbsolute() || !source.isFile() || source.size() > 128 * 1024 * 1024) return {};
+	QImageReader reader(source.absoluteFilePath());
+	reader.setAutoTransform(true);
+	auto size = reader.size();
+	if (!size.isValid() || qint64(size.width()) * size.height() > 80'000'000) return {};
+	if (size.width() > 3840 || size.height() > 3840) {
+		size.scale(3840, 3840, Qt::KeepAspectRatio);
+		reader.setScaledSize(size);
+	}
+	const auto image = reader.read();
+	if (image.isNull()) return {};
+	QByteArray pixels;
+	QBuffer buffer(&pixels);
+	if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "JPEG", 95)) return {};
+	const auto local = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+	if (local.isEmpty()) return {};
+	const auto directory = local + QStringLiteral("/AetherShell/windows-backgrounds");
+	if (!QDir().mkpath(directory)) return {};
+	const auto name = QString::fromLatin1(QCryptographicHash::hash(pixels, QCryptographicHash::Sha256).toHex());
+	const auto target = directory + '/' + name + QStringLiteral(".jpg");
+	if (!QFileInfo::exists(target)) {
+		QSaveFile file(target);
+		if (!file.open(QIODevice::WriteOnly) || file.write(pixels) != pixels.size() || !file.commit()) return {};
+	}
+	return QDir::toNativeSeparators(target);
+}
+
+QString applyWindowsMonitorStills(const QString& fallback, const QVariantMap& displays) {
+	// Do not count AetherWM workspaces: they aren't native Windows virtual desktops.
+	if (windowsBuild() >= 22000) {
+		ComPtr<IServiceProvider> shell;
+		ComPtr<ShellVirtualDesktopManager> manager;
+		UINT count = 0;
+		if (FAILED(CoCreateInstance(CLSID_IMMERSIVE_SHELL, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&shell)))
+		    || !shell || FAILED(shell->QueryService(SID_VIRTUAL_DESKTOP_MANAGER_INTERNAL, IID_PPV_ARGS(&manager)))
+		    || !manager || FAILED(manager->GetCount(&count)) || count != 1)
+		{
+			return QStringLiteral("Per-display pictures require one Windows virtual desktop.");
+		}
+	}
+	ComPtr<IDesktopWallpaper> wallpaper;
+	UINT count = 0;
+	if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&wallpaper)))
+	    || !wallpaper || FAILED(wallpaper->GetMonitorDevicePathCount(&count)))
+	{
+		return QStringLiteral("Windows desktop backgrounds are unavailable.");
+	}
+	QHash<QString, QString> cached;
+	QHash<QString, QString> overrides;
+	for (auto i = displays.cbegin(); i != displays.cend(); ++i) {
+		if (!i.value().toString().isEmpty()) overrides.insert(i.key().toCaseFolded(), i.value().toString());
+	}
+	std::vector<std::pair<std::wstring, std::wstring>> assignments;
+	for (UINT i = 0; i < count; ++i) {
+		LPWSTR id = nullptr;
+		if (FAILED(wallpaper->GetMonitorDevicePathAt(i, &id)) || !id) {
+			return QStringLiteral("Windows could not identify all displays.");
+		}
+		RECT rect {};
+		const auto hr = wallpaper->GetMonitorRECT(id, &rect);
+		const auto monitor = QString::fromWCharArray(id);
+		CoTaskMemFree(id);
+		if (FAILED(hr)) return QStringLiteral("Windows could not read the display layout.");
+		if (hr != S_OK || IsRectEmpty(&rect)) continue;  // detached display
+		const auto source = overrides.value(monitor.toCaseFolded(), fallback);
+		if (!cached.contains(source)) cached.insert(source, cacheWindowsStill(source));
+		const auto still = cached.value(source);
+		if (still.isEmpty()) return QStringLiteral("Choose a readable still image for each display with a live wallpaper.");
+		assignments.emplace_back(monitor.toStdWString(), still.toStdWString());
+	}
+	if (assignments.empty()) return QStringLiteral("Windows found no attached displays for desktop backgrounds.");
+	bool allApplied = true;
+	for (const auto& [id, path]: assignments) {
+		const auto matches = [&] {
+			LPWSTR current = nullptr;
+			const auto hr = wallpaper->GetWallpaper(id.c_str(), &current);
+			const auto same = SUCCEEDED(hr) && current && _wcsicmp(current, path.c_str()) == 0;
+			CoTaskMemFree(current);
+			return same;
+		};
+		if (!matches() && (FAILED(wallpaper->SetWallpaper(id.c_str(), path.c_str())) || !matches())) {
+			allApplied = false;
+		}
+	}
+	return allApplied ? QString() : QStringLiteral("Windows refused one or more display pictures.");
 }
 
 } // namespace
@@ -570,7 +668,7 @@ void Wallpaper::refreshSystemDarkMode() {
 }
 
 void Wallpaper::setLockScreenImage(const QString& path) {
-	if (path.isEmpty() || this->mLockScreenAttemptRunning) return;
+	if (path.isEmpty() || this->mLockScreenAttemptRunning || this->mWindowsBackgroundsRunning) return;
 	this->mLockScreenAttemptRunning = true;
 
 	auto absolutePath = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
@@ -606,6 +704,46 @@ void Wallpaper::applyLockScreenResult(bool ok, const QString& errorMessage) {
 	}
 
 	emit this->lockScreenImageApplied(ok);
+}
+
+bool Wallpaper::syncWindowsBackgrounds(const QString& desktop, const QVariantMap& displays, const QString& lock) {
+	if (this->mWindowsBackgroundsRunning || this->mLockScreenAttemptRunning || (desktop.isEmpty() && lock.isEmpty())) {
+		return false;
+	}
+	this->mWindowsBackgroundsRunning = true;
+	auto self = QPointer<Wallpaper>(this);
+	std::thread([self, desktop, displays, lock] {
+		QString desktopError;
+		QString lockError;
+		if (!desktop.isEmpty()) {
+			const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			if (SUCCEEDED(hr)) {
+				desktopError = applyWindowsMonitorStills(desktop, displays);
+				CoUninitialize();
+			} else {
+				desktopError = QStringLiteral("Windows desktop backgrounds are unavailable.");
+			}
+		}
+		if (!lock.isEmpty() && !gShuttingDown.load()) {
+			if (Wallpaper::lockScreenMode() != QStringLiteral("picture")) {
+				lockError = QStringLiteral("Set the Windows lock screen to Picture to use an Aether still.");
+			} else if (const auto still = cacheWindowsStill(lock); still.isEmpty()) {
+				lockError = QStringLiteral("Choose a readable still image for the Windows lock screen.");
+			} else if (const auto result = setLockScreenImageWorker(still); !result.ok) {
+				qCWarning(logWallpaper) << "Lock screen sync failed:" << result.errorMessage;
+				lockError = QStringLiteral("Windows refused the lock screen picture.");
+			}
+		}
+		if (gShuttingDown.load()) return;
+		auto* app = QCoreApplication::instance();
+		if (!app) return;
+		QMetaObject::invokeMethod(app, [self, desktopError, lockError]() {
+			if (!self) return;
+			self->mWindowsBackgroundsRunning = false;
+			emit self->windowsBackgroundsApplied(desktopError, lockError);
+		}, Qt::QueuedConnection);
+	}).detach();
+	return true;
 }
 
 QString Wallpaper::lockScreenMode() {

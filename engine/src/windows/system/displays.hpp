@@ -86,6 +86,7 @@ private:
 		QString name;
 		QString connector;
 		QString gdiName;
+		QString monitorPath;
 		QRect rect;
 		int modeWidth = 0;
 		int modeHeight = 0;

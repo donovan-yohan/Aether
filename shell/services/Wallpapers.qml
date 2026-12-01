@@ -9,6 +9,7 @@ import Caelestia.Config
 import Caelestia.Models
 import qs.services
 import qs.utils
+import "windowsBackgroundPolicy.js" as WindowsBackground
 
 Searcher {
     id: root
@@ -30,6 +31,56 @@ Searcher {
     property string actualCurrent
     property bool previewColourLock
     property bool pendingPreviewClear
+
+    readonly property bool windowsSyncAvailable: typeof Win.Wallpaper.syncWindowsBackgrounds === "function"
+    readonly property var windowsBackgroundDisplays: Win.Displays.displays.filter(d => d.active && !!d.monitorPath)
+    property bool wallpaperFileLoaded: false
+    property string committedWallpaper
+    property bool windowsSyncBusy: false
+    property bool windowsSyncPending: false
+    property string windowsSyncStatus
+
+    function queueWindowsBackgrounds(): void {
+        if (!windowsSyncAvailable || !WinSettings.loaded || !committedWallpaper
+                || (!WinSettings.syncWindowsDesktop && !WinSettings.syncWindowsLockScreen))
+            return;
+        windowsSyncPending = true;
+        if (!windowsSyncBusy)
+            windowsSyncTimer.restart();
+    }
+
+    Timer {
+        id: windowsSyncTimer
+
+        interval: 250
+        onTriggered: {
+            if (!root.windowsSyncPending || root.windowsSyncBusy)
+                return;
+            root.windowsSyncPending = false;
+            const p = WindowsBackground.request(root.committedWallpaper, WinSettings.syncWindowsDesktop,
+                WinSettings.syncWindowsLockScreen, WinSettings.windowsDesktopStills, WinSettings.windowsLockStill);
+            if (!p)
+                return;
+            if (Win.Wallpaper.syncWindowsBackgrounds(p.desktop, p.displays, p.lock)) {
+                root.windowsSyncBusy = true;
+                root.windowsSyncStatus = "Saving Windows backgrounds…";
+            } else {
+                root.windowsSyncStatus = "Windows is already updating the background. Try Sync now again.";
+            }
+        }
+    }
+
+    Connections {
+        target: root.windowsSyncAvailable ? Win.Wallpaper : null
+        ignoreUnknownSignals: true
+
+        function onWindowsBackgroundsApplied(desktopError: string, lockError: string): void {
+            root.windowsSyncBusy = false;
+            root.windowsSyncStatus = [desktopError, lockError].filter(s => !!s).join(" ") || "Windows backgrounds saved.";
+            if (root.windowsSyncPending)
+                windowsSyncTimer.restart();
+        }
+    }
 
     function getCategoryFor(w: FileSystemEntry): string {
         let category = w.parentDir.slice(Paths.wallsdir.length + 1);
@@ -224,6 +275,14 @@ Searcher {
             root.nextWallpaper();
         }
 
+        function syncWindows(): void {
+            root.queueWindowsBackgrounds();
+        }
+
+        function windowsDisplays(): string {
+            return JSON.stringify(root.windowsBackgroundDisplays.map(d => ({ name: d.name, id: d.monitorPath, primary: d.primary })));
+        }
+
         target: "wallpaper"
     }
 
@@ -250,6 +309,7 @@ Searcher {
         onFileChanged: reload()
         onLoaded: {
             let wall = text().trim();
+            const stored = wall;
             if (!wall) {
                 wall = root.fallback;
                 Quickshell.execDetached(["caelestia", "wallpaper", "-f", root.fallback, ...root.smartArg]);
@@ -261,6 +321,11 @@ Searcher {
             }
             root.actualCurrent = wall;
             root.previewColourLock = false;
+            const changed = WindowsBackground.committedChange(root.wallpaperFileLoaded, root.committedWallpaper, stored);
+            root.committedWallpaper = stored;
+            root.wallpaperFileLoaded = true;
+            if (changed)
+                root.queueWindowsBackgrounds();
         }
         onLoadFailed: {
             root.actualCurrent = root.fallback;
