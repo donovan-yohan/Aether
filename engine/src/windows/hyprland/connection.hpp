@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include <qbytearray.h>
@@ -95,7 +96,8 @@ public:
 	// refreshed on its events) instead of this emulation - so every shell sees the WM's real state
 	[[nodiscard]] bool wmMode() const { return this->mWmMode; }
 	[[nodiscard]] QBindable<quint32> bindableWmVersion() const { return &this->bWmVersion; }
-	[[nodiscard]] HyprlandWorkspace* wmWorkspaceForAddress(quint64 address) const;
+	// No client row is different from a known client whose workspace is not resolved yet.
+	[[nodiscard]] std::optional<HyprlandWorkspace*> wmWorkspaceForAddress(quint64 address) const;
 
 	[[nodiscard]] ObjectModel<HyprlandMonitor>* monitors();
 	[[nodiscard]] ObjectModel<HyprlandWorkspace>* workspaces();

@@ -61,6 +61,7 @@ public:
 	[[nodiscard]] bool minimized() const { return this->bMinimized.value(); }
 	[[nodiscard]] bool maximized() const { return this->bMaximized.value(); }
 	[[nodiscard]] bool fullscreen() const { return this->bFullscreen.value(); }
+	[[nodiscard]] bool visibleFullscreen() const { return this->bVisibleFullscreen.value(); }
 	[[nodiscard]] bool activated() const { return this->bActivated.value(); }
 	[[nodiscard]] qint32 desktop() const { return this->bDesktop.value(); }
 	[[nodiscard]] bool isUwpFrame() const { return this->uwpFrame; }
@@ -85,6 +86,7 @@ signals:
 	void minimizedChanged();
 	void maximizedChanged();
 	void fullscreenChanged();
+	void visibleFullscreenChanged();
 	void activatedChanged();
 	void desktopChanged();
 
@@ -122,6 +124,7 @@ private:
 	Q_OBJECT_BINDABLE_PROPERTY(TrackedWindow, bool, bMinimized, &TrackedWindow::minimizedChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(TrackedWindow, bool, bMaximized, &TrackedWindow::maximizedChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(TrackedWindow, bool, bFullscreen, &TrackedWindow::fullscreenChanged);
+	Q_OBJECT_BINDABLE_PROPERTY(TrackedWindow, bool, bVisibleFullscreen, &TrackedWindow::visibleFullscreenChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(TrackedWindow, bool, bActivated, &TrackedWindow::activatedChanged);
 	Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(TrackedWindow, qint32, bDesktop, -1, &TrackedWindow::desktopChanged);
 	// clang-format on

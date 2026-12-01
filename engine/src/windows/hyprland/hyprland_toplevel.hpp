@@ -67,6 +67,7 @@ signals:
 	void titleChanged();
 	void activatedChanged();
 	void urgentChanged();
+	void workspaceAssignmentChanged();
 	void workspaceChanged();
 	void monitorChanged();
 	void lastIpcObjectChanged();
@@ -88,10 +89,17 @@ private:
 	HyprlandWorkspace* memberOf = nullptr;
 	bool ipcObjectDirty = false;
 
+	struct WorkspaceAssignment {
+		HyprlandWorkspace* workspace = nullptr;
+		bool fallback = false;
+		bool operator==(const WorkspaceAssignment&) const = default;
+	};
+
 	// clang-format off
 	Q_OBJECT_BINDABLE_PROPERTY(HyprlandToplevel, QString, bTitle, &HyprlandToplevel::titleChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(HyprlandToplevel, bool, bActivated, &HyprlandToplevel::activatedChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(HyprlandToplevel, bool, bUrgent, &HyprlandToplevel::urgentChanged);
+	Q_OBJECT_BINDABLE_PROPERTY(HyprlandToplevel, WorkspaceAssignment, bWorkspaceAssignment, &HyprlandToplevel::workspaceAssignmentChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(HyprlandToplevel, HyprlandWorkspace*, bWorkspace, &HyprlandToplevel::workspaceChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(HyprlandToplevel, HyprlandMonitor*, bMonitor, &HyprlandToplevel::monitorChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(HyprlandToplevel, QVariantMap, bLastIpcObject, &HyprlandToplevel::lastIpcObjectChanged);

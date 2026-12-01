@@ -1,6 +1,7 @@
 #include "connection.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <thread>
 #include <utility>
 
@@ -621,9 +622,10 @@ bool wmForwarded(const QByteArray& name) {
 
 } // namespace
 
-HyprlandWorkspace* HyprlandIpc::wmWorkspaceForAddress(quint64 address) const {
+std::optional<HyprlandWorkspace*> HyprlandIpc::wmWorkspaceForAddress(quint64 address) const {
 	auto it = this->wmClientWorkspace.constFind(address);
-	return it == this->wmClientWorkspace.constEnd() ? nullptr : this->workspaceById(*it);
+	if (it == this->wmClientWorkspace.constEnd()) return std::nullopt;
+	return this->workspaceById(*it);
 }
 
 void HyprlandIpc::wmConnect() {
@@ -702,8 +704,29 @@ void HyprlandIpc::wmRefresh() {
 void HyprlandIpc::wmApply(const QByteArray& monitors, const QByteArray& workspaces, const QByteArray& clients) {
 	const auto mons = QJsonDocument::fromJson(monitors).array();
 	const auto spaces = QJsonDocument::fromJson(workspaces).array();
-	const auto windows = QJsonDocument::fromJson(clients).array();
-	if (mons.isEmpty() || spaces.isEmpty()) return; // no answer: keep what there is
+	const auto windows = QJsonDocument::fromJson(clients);
+	if (mons.isEmpty() || spaces.isEmpty() || !windows.isArray()) return; // no valid answer: keep what there is
+
+	// Only a complete client array (which may explicitly be empty) can retire WM assignments.
+	QHash<quint64, qint32> clientWorkspace;
+	for (const auto& value: windows.array()) {
+		const auto client = value.toObject();
+		const auto text = client["address"].toString();
+		if (!text.startsWith("0x")) return;
+		const auto hex = text.mid(2);
+		if (!std::ranges::all_of(hex, [](QChar c) {
+			    const auto code = c.unicode();
+			    return (code >= u'0' && code <= u'9') || (code >= u'a' && code <= u'f')
+			        || (code >= u'A' && code <= u'F');
+		    })) return;
+		bool ok = false;
+		const auto address = hex.toULongLong(&ok, 16);
+		if (!ok || address == 0 || clientWorkspace.contains(address)) return;
+
+		const auto id = client["workspace"].toObject()["id"].toInteger(std::numeric_limits<qint64>::min());
+		if (id < std::numeric_limits<qint32>::min() || id > std::numeric_limits<qint32>::max()) return;
+		clientWorkspace.insert(address, static_cast<qint32>(id));
+	}
 
 	// the WM's monitors -> ours (Qt's screens, whose names the shells match against) by position, else by order
 	QHash<qint32, HyprlandMonitor*> monitorOf;
@@ -760,13 +783,7 @@ void HyprlandIpc::wmApply(const QByteArray& monitors, const QByteArray& workspac
 		return a->bindableId().value() < b->bindableId().value();
 	});
 
-	this->wmClientWorkspace.clear();
-	for (const auto& value: windows) {
-		auto c = value.toObject();
-		auto address = c["address"].toString().mid(2).toULongLong(nullptr, 16);
-		this->wmClientWorkspace.insert(address, c["workspace"].toObject()["id"].toInt());
-	}
-
+	this->wmClientWorkspace = std::move(clientWorkspace);
 	this->mWmMode = true;
 	this->mAllWorkspaces = list;
 	for (auto it = monitorOf.cbegin(); it != monitorOf.cend(); ++it) {

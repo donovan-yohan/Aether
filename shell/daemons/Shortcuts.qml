@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import Caelestia
 import Caelestia.Config
+import qs.components
 import qs.components.misc
 import qs.services
 import qs.modules.aetherbar as AB
@@ -14,7 +15,12 @@ Scope {
     id: root
 
     property bool launcherInterrupted
-    readonly property bool hasFullscreen: Hypr.focusedWorkspace?.toplevels.values.some(t => t.lastIpcObject.fullscreen > 1) ?? false
+    readonly property bool hasFullscreen: Hypr.hasFullscreenOn(Hypr.focusedWorkspace, Hypr.focusedMonitor)
+
+    function toggleLauncher(screenState: ScreenState): void {
+        if (screenState && (screenState.launcher || !Hypr.hasFullscreenOnSelectedWorkspace(Hypr.monitorFor(screenState.modelData))))
+            screenState.launcher = !screenState.launcher;
+    }
 
     // qmllint disable unresolved-type
     CustomShortcut {
@@ -89,17 +95,16 @@ Scope {
         description: "Toggle launcher"
         onPressed: root.launcherInterrupted = false
         onReleased: {
-            if (!root.launcherInterrupted && !root.hasFullscreen) {
-                if (WinSettings.distroMode) {   // a whole distro: its overview (GNOME Activities ...)
-                    WinSettings.distroCommand("overview");
-                    root.launcherInterrupted = false;
-                    return;
-                }
-                const screenState = ShellState.forCursor() || ShellState.forActive();
-                if (!screenState) { root.launcherInterrupted = false; return; }
-                screenState.launcher = !screenState.launcher;
-            }
+            const interrupted = root.launcherInterrupted;
             root.launcherInterrupted = false;
+            if (interrupted)
+                return;
+            if (WinSettings.distroMode) {   // a whole distro: its overview (GNOME Activities ...)
+                if (!root.hasFullscreen)
+                    WinSettings.distroCommand("overview");
+                return;
+            }
+            root.toggleLauncher(ShellState.forCursor() || ShellState.forActive());
         }
     }
 
@@ -162,10 +167,14 @@ Scope {
                 WinSettings.distroCommand(drawer === "launcher" ? "overview" : "power");
                 return;
             }
+            if (drawer === "launcher") {
+                root.toggleLauncher(ShellState.forCursor());
+                return;
+            }
             if (list().split("\n").includes(drawer)) {
-                if (root.hasFullscreen && ["launcher", "session", "dashboard"].includes(drawer))
+                if (root.hasFullscreen && ["session", "dashboard"].includes(drawer))
                     return;
-                const screenState = drawer === "launcher" ? ShellState.forCursor() : ShellState.forActive();
+                const screenState = ShellState.forActive();
                 screenState[drawer] = !screenState[drawer];
             } else {
                 console.warn(lc, `Drawer "${drawer}" does not exist`);

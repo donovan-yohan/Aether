@@ -30,17 +30,21 @@ HyprlandToplevel::HyprlandToplevel(HyprlandIpc* ipc, TrackedWindow* window)
 	this->bTitle.setBinding([window]() { return window->bindableTitle().value(); });
 	this->bActivated.setBinding([window]() { return window->bindableActivated().value(); });
 
-	this->bWorkspace.setBinding([this, window]() -> HyprlandWorkspace* {
+	this->bWorkspaceAssignment.setBinding([this, window]() -> WorkspaceAssignment {
 		this->ipc->bindableWorkspacesVersion().value();
 		this->ipc->bindableWmVersion().value();
 		// the Hyprland window manager knows where every window really is
 		if (this->ipc->wmMode()) {
-			if (auto* workspace = this->ipc->wmWorkspaceForAddress(this->mAddress)) return workspace;
-			return this->ipc->bindableFocusedWorkspace().value();
+			const auto workspace = this->ipc->wmWorkspaceForAddress(this->mAddress);
+			return {workspace.value_or(nullptr), !workspace.has_value()};
 		}
 		auto desktop = window->bindableDesktop().value();
-		if (desktop < 0) return this->ipc->bindableFocusedWorkspace().value();
-		return this->ipc->workspaceById(desktop + 1);
+		if (desktop < 0) return {nullptr, true};
+		return {this->ipc->workspaceById(desktop + 1), false};
+	});
+	this->bWorkspace.setBinding([this]() {
+		auto assignment = this->bWorkspaceAssignment.value();
+		return assignment.fallback ? this->ipc->bindableFocusedWorkspace().value() : assignment.workspace;
 	});
 
 	this->bMonitor.setBinding([this, window]() -> HyprlandMonitor* {
@@ -58,7 +62,9 @@ HyprlandToplevel::HyprlandToplevel(HyprlandIpc* ipc, TrackedWindow* window)
 	QObject::connect(window, &TrackedWindow::minimizedChanged, this, &HyprlandToplevel::markIpcObjectDirty);
 	QObject::connect(window, &TrackedWindow::maximizedChanged, this, &HyprlandToplevel::markIpcObjectDirty);
 	QObject::connect(window, &TrackedWindow::fullscreenChanged, this, &HyprlandToplevel::markIpcObjectDirty);
+	QObject::connect(window, &TrackedWindow::visibleFullscreenChanged, this, &HyprlandToplevel::markIpcObjectDirty);
 	QObject::connect(window, &TrackedWindow::activatedChanged, this, &HyprlandToplevel::markIpcObjectDirty);
+	QObject::connect(this, &HyprlandToplevel::workspaceAssignmentChanged, this, &HyprlandToplevel::markIpcObjectDirty);
 	QObject::connect(this, &HyprlandToplevel::workspaceChanged, this, &HyprlandToplevel::markIpcObjectDirty);
 	QObject::connect(this, &HyprlandToplevel::monitorChanged, this, &HyprlandToplevel::markIpcObjectDirty);
 	// clang-format on
@@ -245,6 +251,8 @@ void HyprlandToplevel::refreshIpcObject() {
 	    {"pinned", VirtualDesktops::instance()->isWindowPinned(window->hwnd())},
 	    {"fullscreen", fullscreen},
 	    {"fullscreenClient", fullscreen},
+	    {"visibleFullscreen", window->visibleFullscreen()},
+	    {"workspaceFallback", this->bWorkspaceAssignment.value().fallback},
 	    {"grouped", QVariantList {}},
 	    {"tags", QVariantList {}},
 	    {"swallowing", "0x0"},
