@@ -3415,6 +3415,14 @@ impl WindowManager {
             return Ok(());
         }
 
+        Self::assign_default_layout(workspace, layout)?;
+        self.update_focused_workspace(self.mouse_follows_focus, false)
+    }
+
+    pub(crate) fn assign_default_layout(
+        workspace: &mut Workspace,
+        layout: DefaultLayout,
+    ) -> eyre::Result<()> {
         match &workspace.layout {
             Layout::Default(_) => {}
             Layout::Custom(layout) => {
@@ -3432,7 +3440,7 @@ impl WindowManager {
         }
 
         workspace.layout = Layout::Default(layout);
-        self.update_focused_workspace(self.mouse_follows_focus, false)
+        Ok(())
     }
 
     #[tracing::instrument(skip(self))]

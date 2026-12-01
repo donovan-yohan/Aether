@@ -379,26 +379,30 @@ impl Workspace {
     ///   1. Try threshold match from rules (highest matching threshold wins)
     ///   2. If a rule matches -> use it (full replacement of base)
     ///   3. Else -> use the base `layout_options`
-    fn effective_layout_options(&self) -> Option<LayoutOptions> {
-        let container_count = self.containers().len();
+    pub(crate) fn effective_layout_options(&self) -> Option<LayoutOptions> {
+        let (base, rules) = self.layout_options_source();
+        resolve_threshold_match(rules, self.containers().len()).or(base)
+    }
 
+    pub(crate) fn has_active_layout_options_rule(&self) -> bool {
+        resolve_threshold_match(self.layout_options_source().1, self.containers().len()).is_some()
+    }
+
+    fn layout_options_source(&self) -> (Option<LayoutOptions>, &[(usize, LayoutOptions)]) {
         let has_workspace_overrides =
             self.layout_options.is_some() || !self.layout_options_rules.is_empty();
 
-        let (effective_base, effective_rules): (Option<LayoutOptions>, &[(usize, LayoutOptions)]) =
-            if has_workspace_overrides {
-                (self.layout_options, &self.layout_options_rules)
-            } else {
-                match &self.layout {
-                    Layout::Default(dl) => match self.layout_defaults_cache.get(dl) {
-                        Some(entry) => (entry.layout_options, &entry.layout_options_rules),
-                        None => (None, &[]),
-                    },
-                    Layout::Custom(_) => (None, &[]),
-                }
-            };
-
-        resolve_threshold_match(effective_rules, container_count).or(effective_base)
+        if has_workspace_overrides {
+            (self.layout_options, &self.layout_options_rules)
+        } else {
+            match &self.layout {
+                Layout::Default(dl) => match self.layout_defaults_cache.get(dl) {
+                    Some(entry) => (entry.layout_options, &entry.layout_options_rules),
+                    None => (None, &[]),
+                },
+                Layout::Custom(_) => (None, &[]),
+            }
+        }
     }
 
     pub fn hide(&mut self, omit: Option<isize>) {
@@ -616,42 +620,11 @@ impl Workspace {
         self.monocle_container.as_ref()?.focused_window()
     }
 
-    pub fn update(&mut self) -> eyre::Result<()> {
-        if !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-
-        // Aether: a minimized window is not laid out. The minimize event only cleared windows of the focused
-        // workspace, and windows already minimized when they were managed (at start, adoption, or created
-        // minimized) kept an empty tile forever - the visible windows got squeezed into what was left. Restoring
-        // the window shows it again, which manages it anew (2026-11-15).
-        let minimized = self
-            .containers()
-            .iter()
-            .flat_map(|c| c.windows().iter().map(|w| w.hwnd))
-            .filter(|hwnd| {
-                WindowsApi::is_iconic(*hwnd) && !crate::HIDDEN_HWNDS.lock().contains(hwnd)
-            })
-            .collect::<Vec<_>>();
-        for hwnd in minimized {
-            tracing::info!("dropping minimized window {hwnd} from the layout");
-            let _ = self.remove_window(hwnd);
-        }
-
-        // make sure we are never holding on to empty containers
-        self.containers_mut()
-            .retain(|c| c.is_preselect() || !c.windows().is_empty());
-
-        let container_padding = self
-            .container_padding
-            .or(self.globals.container_padding)
-            .unwrap_or_default();
+    pub(crate) fn layout_area(&self) -> Rect {
         let workspace_padding = self
             .workspace_padding
             .or(self.globals.workspace_padding)
             .unwrap_or_default();
-        let border_width = self.globals.border_width;
-        let border_offset = self.globals.border_offset;
         let work_area = self.globals.work_area;
         let window_based_work_area_offset = self.globals.window_based_work_area_offset;
         let window_based_work_area_offset_limit = self.globals.window_based_work_area_offset_limit;
@@ -707,21 +680,191 @@ impl Workspace {
 
         adjusted_work_area.add_padding(workspace_padding);
 
-        self.enforce_resize_constraints();
+        adjusted_work_area
+    }
 
-        if !self.layout_rules.is_empty() {
-            let mut updated_layout = None;
+    fn calculate_tiles(
+        &self,
+        adjusted_work_area: Rect,
+        container_padding: i32,
+        projection_only: bool,
+    ) -> Vec<Rect> {
+        let Some(count) = NonZeroUsize::new(self.containers().len()) else {
+            return Vec::new();
+        };
+        let effective_layout_options = self.effective_layout_options();
 
-            for (threshold, layout) in &self.layout_rules {
-                if self.containers().len() >= *threshold {
-                    updated_layout = Option::from(layout.clone());
+        let mut layouts = self.layout.as_boxed_arrangement().calculate(
+            &adjusted_work_area,
+            count,
+            Some(container_padding),
+            self.layout_flip,
+            &self.resize_dimensions,
+            self.focused_container_idx(),
+            effective_layout_options,
+            &self.latest_layout,
+        );
+        // Aether: Hyprland's dwindle tree (windows placed anywhere by the mouse, see dwindle_tree.rs)
+        if matches!(self.layout, Layout::Default(DefaultLayout::BSP)) {
+            if let Some(d) = effective_layout_options.and_then(|o| o.dwindle) {
+                let ids: Vec<String> = self.containers().iter().map(|c| c.id.clone()).collect();
+                let tree_layout = if projection_only {
+                    crate::dwindle_tree::project_layout
+                } else {
+                    crate::dwindle_tree::layout
+                };
+                if let Some(tree) = tree_layout(
+                    &ids,
+                    &adjusted_work_area,
+                    container_padding,
+                    crate::dwindle_tree::Params::from(&d),
+                ) {
+                    layouts = tree;
                 }
             }
-
-            if let Some(updated_layout) = updated_layout {
-                self.layout = updated_layout;
-            }
         }
+        // Aether: niri's columns - each its own width, the view scrolling in pixels (see niri.rs)
+        if matches!(self.layout, Layout::Default(DefaultLayout::Scrolling)) {
+            let widths: Vec<Option<f32>> =
+                self.containers().iter().map(|c| c.column_width).collect();
+            let columns = if projection_only {
+                crate::niri::project_columns
+            } else {
+                crate::niri::columns
+            };
+            layouts = columns(
+                &adjusted_work_area,
+                &widths,
+                self.focused_container_idx(),
+                &self.latest_layout,
+                container_padding,
+            );
+        }
+
+        layouts
+    }
+
+    /// Use the placement planner on a disposable copy, without native placement or changing
+    /// the live workspace's scrolling anchor, resize history or container focus.
+    pub(crate) fn project_tiles(&self) -> Vec<Option<Rect>> {
+        let mut workspace = self.clone();
+        workspace.enforce_resize_constraints();
+        workspace.apply_layout_rules();
+        let area = workspace.layout_area();
+        let padding = workspace
+            .container_padding
+            .or(workspace.globals.container_padding)
+            .unwrap_or_default();
+        let scrolling = matches!(workspace.layout, Layout::Default(DefaultLayout::Scrolling));
+        let tiles = workspace.calculate_tiles(area, padding, true);
+        workspace
+            .containers()
+            .iter()
+            .enumerate()
+            .map(|(i, container)| {
+                let mut rect = *tiles.get(i)?;
+                if !Self::tile_is_visible(scrolling, area, rect) {
+                    return None;
+                }
+                Self::decorate_tile(
+                    &mut rect,
+                    workspace.globals.border_offset,
+                    workspace.globals.border_width,
+                    padding,
+                    container.windows().len(),
+                );
+                Some(rect)
+            })
+            .collect()
+    }
+
+    fn tile_is_visible(scrolling: bool, area: Rect, rect: Rect) -> bool {
+        !scrolling
+            || (rect.left >= area.left - 4 && rect.left + rect.right <= area.left + area.right + 4)
+    }
+
+    fn decorate_tile(
+        layout: &mut Rect,
+        border_offset: i32,
+        border_width: i32,
+        container_padding: i32,
+        window_count: usize,
+    ) {
+        layout.add_padding(border_offset);
+        layout.add_padding(border_width);
+        if stackbar_manager::should_have_stackbar(window_count) {
+            let tab_height = STACKBAR_TAB_HEIGHT.load(Ordering::SeqCst);
+            let total_height = tab_height + container_padding;
+            layout.top += total_height;
+            layout.bottom -= total_height;
+        }
+    }
+
+    pub fn update(&mut self) -> eyre::Result<()> {
+        self.update_inner(true, None)
+    }
+
+    pub(crate) fn update_overview_tiles(&mut self) -> eyre::Result<Vec<Option<Rect>>> {
+        let mut projection = Vec::new();
+        self.update_inner(false, Some(&mut projection))?;
+        Ok(projection)
+    }
+
+    pub(crate) fn layout_rule(&self) -> Option<&Layout> {
+        self.layout_rules
+            .iter()
+            .rev()
+            .find_map(|(threshold, layout)| {
+                (self.containers().len() >= *threshold).then_some(layout)
+            })
+    }
+
+    fn apply_layout_rules(&mut self) {
+        if let Some(layout) = self.layout_rule() {
+            self.layout = layout.clone();
+        }
+    }
+
+    fn update_inner(
+        &mut self,
+        animate: bool,
+        mut projection: Option<&mut Vec<Option<Rect>>>,
+    ) -> eyre::Result<()> {
+        if !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        // Aether: a minimized window is not laid out. The minimize event only cleared windows of the focused
+        // workspace, and windows already minimized when they were managed (at start, adoption, or created
+        // minimized) kept an empty tile forever - the visible windows got squeezed into what was left. Restoring
+        // the window shows it again, which manages it anew (2026-11-15).
+        let minimized = self
+            .containers()
+            .iter()
+            .flat_map(|c| c.windows().iter().map(|w| w.hwnd))
+            .filter(|hwnd| {
+                WindowsApi::is_iconic(*hwnd) && !crate::HIDDEN_HWNDS.lock().contains(hwnd)
+            })
+            .collect::<Vec<_>>();
+        for hwnd in minimized {
+            tracing::info!("dropping minimized window {hwnd} from the layout");
+            let _ = self.remove_window(hwnd);
+        }
+
+        // make sure we are never holding on to empty containers
+        self.containers_mut()
+            .retain(|c| c.is_preselect() || !c.windows().is_empty());
+
+        let container_padding = self
+            .container_padding
+            .or(self.globals.container_padding)
+            .unwrap_or_default();
+        let border_width = self.globals.border_width;
+        let border_offset = self.globals.border_offset;
+        let mut adjusted_work_area = self.layout_area();
+        self.enforce_resize_constraints();
+
+        self.apply_layout_rules();
 
         if let Some(window_container_behaviour_rules) = &self.window_container_behaviour_rules {
             let mut updated_behaviour = None;
@@ -756,53 +899,11 @@ impl Workspace {
             } else if let Some(window) = &mut self.maximized_window {
                 window.maximize();
             } else if !self.containers().is_empty() {
-                let effective_layout_options = self.effective_layout_options();
-
-                tracing::debug!(
-                    "Workspace '{}' update() - effective_layout_options: {:?} (base: {:?}, rules: {})",
-                    self.name.as_deref().unwrap_or("unnamed"),
-                    effective_layout_options,
-                    self.layout_options,
-                    self.layout_options_rules.len(),
+                let mut layouts = self.calculate_tiles(
+                    adjusted_work_area,
+                    container_padding,
+                    projection.is_some(),
                 );
-                let mut layouts = self.layout.as_boxed_arrangement().calculate(
-                    &adjusted_work_area,
-                    NonZeroUsize::new(self.containers().len()).ok_or_eyre(
-                        "there must be at least one container to calculate a workspace layout",
-                    )?,
-                    Some(container_padding),
-                    self.layout_flip,
-                    &self.resize_dimensions,
-                    self.focused_container_idx(),
-                    effective_layout_options,
-                    &self.latest_layout,
-                );
-                // Aether: Hyprland's dwindle tree (windows placed anywhere by the mouse, see dwindle_tree.rs)
-                if matches!(self.layout, Layout::Default(DefaultLayout::BSP)) {
-                    if let Some(d) = effective_layout_options.and_then(|o| o.dwindle) {
-                        let ids: Vec<String> = self.containers().iter().map(|c| c.id.clone()).collect();
-                        if let Some(tree) = crate::dwindle_tree::layout(
-                            &ids,
-                            &adjusted_work_area,
-                            container_padding,
-                            crate::dwindle_tree::Params::from(&d),
-                        ) {
-                            layouts = tree;
-                        }
-                    }
-                }
-                // Aether: niri's columns - each its own width, the view scrolling in pixels (see niri.rs)
-                if matches!(self.layout, Layout::Default(DefaultLayout::Scrolling)) {
-                    let widths: Vec<Option<f32>> = self.containers().iter().map(|c| c.column_width).collect();
-                    layouts = crate::niri::columns(
-                        &adjusted_work_area,
-                        &widths,
-                        self.focused_container_idx(),
-                        &self.latest_layout,
-                        container_padding,
-                    );
-                }
-
                 let should_remove_titlebars = REMOVE_TITLEBARS.load(Ordering::SeqCst);
                 let no_titlebar = NO_TITLEBAR.lock().clone();
                 let regex_identifiers = REGEX_IDENTIFIERS.lock().clone();
@@ -811,8 +912,6 @@ impl Workspace {
                 // than one monitor those would show up on the neighbouring screen, so they are hidden (parked like a
                 // hidden workspace's windows) and shown again when they scroll back in
                 let scrolling = matches!(self.layout, Layout::Default(DefaultLayout::Scrolling));
-                let visible_left = adjusted_work_area.left - 4;
-                let visible_right = adjusted_work_area.left + adjusted_work_area.right + 4;
 
                 let containers = self.containers_mut();
 
@@ -820,9 +919,11 @@ impl Workspace {
                     let window_count = container.windows().len();
 
                     if let Some(layout) = layouts.get(i)
-                        && scrolling
-                        && (layout.left < visible_left || layout.left + layout.right > visible_right)
+                        && !Self::tile_is_visible(scrolling, adjusted_work_area, *layout)
                     {
+                        if let Some(projection) = &mut projection {
+                            projection.push(None);
+                        }
                         for window in container.windows() {
                             SCROLLED_AWAY.lock().insert(window.hwnd);
                             window.hide();
@@ -836,17 +937,16 @@ impl Workspace {
                     }
 
                     if let Some(layout) = layouts.get_mut(i) {
-                        layout.add_padding(border_offset);
-                        layout.add_padding(border_width);
-
-                        if stackbar_manager::should_have_stackbar(window_count) {
-                            let tab_height = STACKBAR_TAB_HEIGHT.load(Ordering::SeqCst);
-                            let total_height = tab_height + container_padding;
-
-                            layout.top += total_height;
-                            layout.bottom -= total_height;
+                        Self::decorate_tile(
+                            layout,
+                            border_offset,
+                            border_width,
+                            container_padding,
+                            window_count,
+                        );
+                        if let Some(projection) = &mut projection {
+                            projection.push(Some(*layout));
                         }
-
                         for window in container.windows() {
                             if container
                                 .focused_window()
@@ -876,6 +976,8 @@ impl Workspace {
                             }
                             moves.push((*window, *layout, false));
                         }
+                    } else if let Some(projection) = &mut projection {
+                        projection.push(None);
                     }
                 }
 
@@ -891,9 +993,13 @@ impl Workspace {
 
             // when animated, the overlay places the real windows itself, once, near the end of
             // the animation, so that rapid layout changes don't make every app redraw each time
-            if !crate::animation::workspace::windows_moving(self, &targets) {
+            if !animate || !crate::animation::workspace::windows_moving(self, &targets) {
                 for (window, rect, top) in &moves {
-                    window.set_position(rect, *top)?;
+                    if animate {
+                        window.set_position(rect, *top)?;
+                    } else {
+                        WindowsApi::position_window_when_changed(window.hwnd, rect, *top)?;
+                    }
                 }
             }
         }

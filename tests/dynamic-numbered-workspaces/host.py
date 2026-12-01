@@ -106,7 +106,13 @@ for token, body in {
     'OVERVIEW_METHODS': cut(overview, '#[derive(Clone, Debug)]\npub struct WindowView', 'enum Job {')
         + cut(overview, '#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct WorkspaceRoute', '#[derive(Clone, Copy, Debug)]\nstruct DragSource')
         + cut(overview, 'fn accepts_drop(', 'fn select_numbered_workspace(')
-        + cut(overview, 'fn snapshot(', '/// frame (no invisible resize borders)'),
+        # The layout-edit consumer has its own fixture; retain the real snapshot
+        # and card projection declarations in this selection/retirement oracle.
+        + cut(overview, 'fn snapshot(', 'fn commit_layout_edit('
+              if 'fn commit_layout_edit(' in (src / overview).read_text()
+              else '/// frame (no invisible resize borders)'),
+    'OVERVIEW_FALLBACK': (cut(overview, 'fn fallback_tile(', '/// frame (no invisible resize borders)')
+                          if 'fn commit_layout_edit(' in (src / overview).read_text() else ''),
     'IPC_TYPES': 'use crate::IDS_PER_MONITOR;\n' + cut(ipc, 'pub fn workspace_id(', '// ------------------------------------------------------------------------------------------------ model')
         + cut(ipc, '#[derive(Debug, Clone, PartialEq)]\npub struct Client', 'fn rect_of('),
     'IPC_MEMBERSHIP': cut(ipc, '    pub fn ws_name(', '    // ---------------------------------------------------------------------------------------- JSON'),
@@ -147,7 +153,8 @@ source += cut(ipc, '        "reload" =>', '        "descriptions" =>')
 source += '_ => unreachable!() } } }\n'
 source = source.replace('RUN_COMMAND_BODY', cut('process_command.rs', 'pub fn run_command(', 'pub fn read_commands_tcp('))
 source += '\n' + cut(hypr_mod, 'fn empty_layout_options()', '/// `togglesplit` / `resizeactive`')
-source += '\n' + cut(hypr_mod, 'fn master_layout(', '/// `layoutmsg` on a master workspace')
+source += '\n' + cut(hypr_mod, 'fn master_layout(', 'pub(crate) fn master_variant('
+                     if 'fn master_variant(' in main_text else '/// `layoutmsg` on a master workspace')
 cache = 'monitor_reconciliator/mod.rs'
 if 'fn cached_monitors_fit_numbered_workspaces(' in (src / cache).read_text():
     cached_check = cut(cache, 'pub(crate) fn cached_monitors_fit_numbered_workspaces(', 'pub fn insert_in_monitor_cache(')

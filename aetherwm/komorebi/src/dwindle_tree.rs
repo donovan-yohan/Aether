@@ -29,6 +29,7 @@ enum Node {
     },
 }
 
+#[derive(Clone)]
 struct Tree {
     root: Node,
     /// the container order last laid out (to notice swaps)
@@ -165,8 +166,16 @@ fn overlap(tree: &Tree, ids: &[String]) -> usize {
 
 /// take the tree that shares the most containers with `ids` out of the store
 fn take(trees: &mut Vec<Tree>, ids: &[String]) -> Option<Tree> {
-    let (i, n) = trees.iter().enumerate().map(|(i, t)| (i, overlap(t, ids))).max_by_key(|(_, n)| *n)?;
-    (n > 0).then(|| trees.remove(i))
+    best_tree(trees, ids).map(|i| trees.remove(i))
+}
+
+fn best_tree(trees: &[Tree], ids: &[String]) -> Option<usize> {
+    let (i, n) = trees
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i, overlap(t, ids)))
+        .max_by_key(|(_, n)| *n)?;
+    (n > 0).then_some(i)
 }
 
 fn put(trees: &mut Vec<Tree>, tree: Tree) {
@@ -228,18 +237,54 @@ fn reconcile(mut tree: Tree, ids: &[String], area: Rect, p: Params) -> Option<Tr
 pub fn layout(ids: &[String], area: &Rect, padding: i32, p: Params) -> Option<Vec<Rect>> {
     let mut trees = TREES.lock();
     let tree = reconcile(take(&mut trees, ids)?, ids, *area, p)?;
+    let out = tiles(&tree, ids, area, padding, p);
+    put(&mut trees, tree);
+    Some(out)
+}
+
+pub(crate) fn project_layout(
+    ids: &[String],
+    area: &Rect,
+    padding: i32,
+    p: Params,
+) -> Option<Vec<Rect>> {
+    let tree = {
+        let trees = TREES.lock();
+        trees[best_tree(&trees, ids)?].clone()
+    };
+    let tree = reconcile(tree, ids, *area, p)?;
+    Some(tiles(&tree, ids, area, padding, p))
+}
+
+/// Some(false) means chain layout. A partial match can still belong to a peer after a move;
+/// unlike ordinary foreground layout reconciliation, overview edits must not claim that tree.
+pub(crate) fn toggle_exact(ids: &[String], focused: &str, area: Rect, p: Params) -> Option<bool> {
+    let mut trees = TREES.lock();
+    let Some(i) = best_tree(&trees, ids) else {
+        return Some(false);
+    };
+    let tree = &mut trees[i];
+    if tree.order.len() != ids.len() || overlap(tree, ids) != ids.len() {
+        return None;
+    }
+    let mut updated = reconcile(tree.clone(), ids, area, p)?;
+    if !toggle(&mut updated.root, focused, area, p) {
+        return None;
+    }
+    *tree = updated;
+    Some(true)
+}
+
+fn tiles(tree: &Tree, ids: &[String], area: &Rect, padding: i32, p: Params) -> Vec<Rect> {
     let mut rects = HashMap::new();
     tree.root.rects(*area, p, &mut rects);
-    let out = ids
-        .iter()
+    ids.iter()
         .map(|id| {
             let mut r = rects.get(id).copied().unwrap_or(*area);
             r.add_padding(padding);
             r
         })
-        .collect();
-    put(&mut trees, tree);
-    Some(out)
+        .collect()
 }
 
 /// a new container `new_id` splits `target`'s tile: side by side or stacked, the new one first (left / top) or second.

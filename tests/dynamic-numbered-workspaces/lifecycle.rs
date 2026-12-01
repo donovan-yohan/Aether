@@ -48,6 +48,10 @@ struct Workspace {
 }
 impl Workspace {
     WORKSPACE_METHODS
+    // This fixture checks card membership and incarnation, not tile geometry.
+    fn project_tiles(&self) -> Vec<Option<Rect>> {
+        self.containers().iter().enumerate().map(|(index, _)| self.latest_layout.get(index).copied()).collect()
+    }
     fn containers(&self) -> &VecDeque<Container> { &self.containers.entries }
     fn containers_mut(&mut self) -> &mut VecDeque<Container> { &mut self.containers.entries }
     fn floating_windows(&self) -> &VecDeque<Window> { &self.floating_windows.entries }
@@ -75,6 +79,7 @@ struct Monitor {
 struct OperationDirection;
 impl Monitor {
     MONITOR_METHODS
+    fn update_workspace_globals(&mut self, _: usize, _: Option<Rect>) {}
     fn workspaces(&self) -> &VecDeque<Workspace> { &self.workspaces.entries }
     fn workspaces_mut(&mut self) -> &mut VecDeque<Workspace> { &mut self.workspaces.entries }
     fn focused_workspace_idx(&self) -> usize { self.workspaces.focused }
@@ -83,7 +88,7 @@ impl Monitor {
 }
 #[derive(Clone, Copy, Debug, Default)]
 struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
-struct WindowManager { monitors: Ring<Monitor>, is_paused: bool }
+struct WindowManager { monitors: Ring<Monitor>, is_paused: bool, work_area_offset: Option<Rect> }
 impl WindowManager { fn monitors(&self) -> &VecDeque<Monitor> { &self.monitors.entries } }
 impl WindowManager {
     TIDY_METHOD
@@ -119,9 +124,10 @@ fn frame(_: isize) -> Option<Rect> { None }
 fn parked_rect(_: isize) -> Option<Rect> { None }
 
 OVERVIEW_METHODS
+OVERVIEW_FALLBACK
 
 fn fixture() -> WindowManager {
-    let mut wm = WindowManager { monitors: Ring::default(), is_paused: false };
+    let mut wm = WindowManager { monitors: Ring::default(), is_paused: false, work_area_offset: None };
     for id in [11, 22] {
         let mut monitor = Monitor { id, ..Default::default() };
         monitor.ensure_workspace_count(1);

@@ -135,6 +135,15 @@ pub fn config_path() -> PathBuf {
 /// The columns of a scrolling workspace. `widths` = each column's own share of the screen (None = the default
 /// width), `latest` = where the columns were drawn last time (the view only moves as far as it has to).
 pub fn columns(area: &Rect, widths: &[Option<f32>], focused: usize, latest: &[Rect], padding: i32) -> Vec<Rect> {
+    calculate_columns(area, widths, focused, latest, padding, true)
+}
+
+/// An inactive overview card cannot consume the real workspace's one-shot centering.
+pub(crate) fn project_columns(area: &Rect, widths: &[Option<f32>], focused: usize, latest: &[Rect], padding: i32) -> Vec<Rect> {
+    calculate_columns(area, widths, focused, latest, padding, false)
+}
+
+fn calculate_columns(area: &Rect, widths: &[Option<f32>], focused: usize, latest: &[Rect], padding: i32, consume_center: bool) -> Vec<Rect> {
     let config = config();
     let view = area.right.max(1);
     let px: Vec<i32> = widths
@@ -143,7 +152,7 @@ pub fn columns(area: &Rect, widths: &[Option<f32>], focused: usize, latest: &[Re
             Some(p) => (view as f32 * p).round() as i32,
             None => config.default_width.px(view),
         })
-        .map(|w| w.clamp(96, view))
+        .map(|w| w.clamp(96.min(view), view))
         .collect();
     if px.is_empty() {
         return vec![];
@@ -169,7 +178,7 @@ pub fn columns(area: &Rect, widths: &[Option<f32>], focused: usize, latest: &[Re
     let mut camera = latest.first().map_or(0, |r| area.left + padding - r.left);
     let center = |camera: &mut i32| *camera = fx + fw / 2 - view / 2;
     let visible = fx >= camera && fx + fw <= camera + view;
-    if CENTER_ONCE.swap(false, Ordering::SeqCst) || config.center == Center::Always {
+    if (consume_center && CENTER_ONCE.swap(false, Ordering::SeqCst)) || config.center == Center::Always {
         center(&mut camera);
     } else if !visible {
         // on-overflow: centred when the column can't share the screen with the neighbour it came from

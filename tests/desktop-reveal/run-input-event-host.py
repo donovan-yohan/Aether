@@ -49,6 +49,11 @@ reconcile = span(consume, '                    // Check for potential `alt-tab` 
 duplicates = span(consume, '                    // after enforce_workspace_rules() has run,',
                   '                    if proceed {\n                        let behaviour')
 keyboard = span(keys, 'unsafe extern "system" fn keyboard_proc(', '/// a window bindm may drag')
+if 'fn route_overview_layout(' in keys:
+    # Desktop app attribution runs with no overview owner. Keep the real
+    # keyboard hook and queue policy; the layout consumer has a separate fixture.
+    keyboard += '\nfn route_overview_layout(_: &Bind, _: bool, _: Option<u64>) -> Option<u64> { None }\n'
+    keyboard += span(keys, 'fn queue_key(', 'fn inject_mask(')
 subscriber = span(mapping, '    pub(crate) fn subscriber_event(', '    pub fn from_win_event(')
 subscriber = '\n'.join(l for l in subscriber.splitlines() if not any(
     event in l for event in ('Self::ModifierDragEnd', 'Self::OverviewDrop')
