@@ -38,6 +38,25 @@ for Windows. Plan and status: [HYPRLAND-PLAN.md](./HYPRLAND-PLAN.md).
 - Not on Windows / not done: gradient borders (first colour), blur and shadows (Windows draws them),
   pseudotile, pin, several masters.
 
+### Move a window from the overview
+
+Open your existing `overview` binding (or run `hyprctl dispatch overview` in Hyprland mode).
+Drag a live window thumbnail onto a different workspace card. The card highlights as a drop
+target; releasing over it closes the overview and sends the grabbed window without switching to
+that workspace. You can still visit it normally or activate the moved window later. Drop onto an
+inactive workspace card; an already-visible workspace, the original card, or the empty canvas is
+not a target. Click still enters a workspace, dragging the background still pans, the wheel still
+zooms, and Escape closes the overview.
+
+This route moves ordinary unlocked, single-window tiles. It does not split stacks or move
+floating or fullscreen windows. Launcher reservations, special workspaces, and displays currently
+in a workspace transition are excluded. For live previews of background windows, keep Aether's
+Park workspace-hiding behavior.
+
+The interaction follows [end-4's July 2025 Quickshell overview](https://github.com/end-4/dots-hyprland/blob/e06ab94fb6f52969aef484ae6501af1178e7ec8a/.config/quickshell/modules/overview/OverviewWidget.qml#L212-L219):
+preview while dragging, then send the exact grabbed window on release. Aether uses its existing
+Windows DWM overview and does not require a Quickshell change or additional capture loop.
+
 ### Reveal the desktop on all monitors
 
 `toggledesktop` is opt-in and requires `--hyprland` without `--niri`. Classic and Niri modes reject

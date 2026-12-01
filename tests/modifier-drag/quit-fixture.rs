@@ -565,7 +565,7 @@ fn genuine_native_foreground_can_protect_an_admitted_but_waiting_repair() {
     app.hide_stale_show((1, 1));
     assert!(placement_lane::is_pending(hwnd));
     FOREGROUND.store(hwnd, Ordering::SeqCst);
-    let receipt = desktop_reveal::observe_native_foreground(hwnd, (1, 1));
+    let receipt = desktop_reveal::observe_native_foreground(hwnd, (1, 1), 1, 1);
     release.send(()).unwrap();
     placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap();
     assert!(writes(hwnd).is_empty(), "an older presentation repair interrupted current native activation");
@@ -590,7 +590,7 @@ fn accepted_activation_retires_older_repair_beyond_the_foreground_event_scope() 
     app.hide_stale_show((1, 1));
     assert!(placement_lane::is_pending(hwnd));
     FOREGROUND.store(hwnd, Ordering::SeqCst);
-    let receipt = desktop_reveal::observe_native_foreground(hwnd, (1, 1));
+    let receipt = desktop_reveal::observe_native_foreground(hwnd, (1, 1), 1, 1);
     assert!(desktop_reveal::native_foreground_fresh(receipt, hwnd, (1, 1)));
     assert!(!desktop_reveal::native_foreground_fresh(receipt, hwnd, (2, 2)));
     desktop_reveal::cancel_stale_repairs(hwnd, (1, 1));

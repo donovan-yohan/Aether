@@ -249,6 +249,11 @@ impl<T> ProcessWindowsCrateResult<T> for WindowsCrateResult<T> {
 
 pub struct WindowsApi;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static FIXTURE_FOREGROUND: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) enum ModifierRecovery {
     Park {
         x: i32,
@@ -1276,6 +1281,10 @@ impl WindowsApi {
     }
 
     pub fn foreground_window() -> eyre::Result<isize> {
+        #[cfg(test)]
+        if let Some(hwnd) = FIXTURE_FOREGROUND.get() {
+            return Ok(hwnd);
+        }
         unsafe { GetForegroundWindow() }.process()
     }
 

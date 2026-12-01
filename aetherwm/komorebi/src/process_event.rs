@@ -196,10 +196,25 @@ impl WindowManager {
         }
         if let WindowManagerEvent::Destroy(_, window) = event {
             window.forget_desktop_hide();
+            crate::desktop_reveal::forget_destroyed_overview_drop(window.hwnd, || !window.is_window());
         }
         if self.is_paused {
             tracing::trace!("ignoring while paused");
             return Ok(());
+        }
+        if let WindowManagerEvent::OverviewDrop(intent) = event {
+            if self.virtual_desktop_id.as_ref().is_some_and(|desktop| {
+                current_virtual_desktop().as_ref() != Some(desktop)
+            }) || !crate::overview::commit_drop(self, intent) {
+                return Ok(());
+            }
+            border_manager::send_notification(Some(intent.hwnd()));
+            transparency_manager::send_notification();
+            stackbar_manager::send_notification();
+            return notify_subscribers(Notification {
+                event: NotificationEvent::WindowManager(event.subscriber_event()),
+                state: self.as_ref().into(),
+            }, true);
         }
         self.recheck_deferred_presentation();
         let Some((event, first_show, owned_foreground)) = self.resolve_top_level_observation(event)? else {
@@ -1094,6 +1109,7 @@ impl WindowManager {
             }
             WindowManagerEvent::MouseCapture(..)
             | WindowManagerEvent::DesktopRevealSettled(_)
+            | WindowManagerEvent::OverviewDrop(_)
             | WindowManagerEvent::TopLevelObservation(..)
             | WindowManagerEvent::Cloak(..)
             | WindowManagerEvent::TitleUpdate(..) => {}

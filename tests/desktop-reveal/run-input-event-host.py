@@ -50,11 +50,19 @@ duplicates = span(consume, '                    // after enforce_workspace_rules
                   '                    if proceed {\n                        let behaviour')
 keyboard = span(keys, 'unsafe extern "system" fn keyboard_proc(', '/// a window bindm may drag')
 subscriber = span(mapping, '    pub(crate) fn subscriber_event(', '    pub fn from_win_event(')
-subscriber = '\n'.join(l for l in subscriber.splitlines() if 'Self::ModifierDragEnd' not in l)
+subscriber = '\n'.join(l for l in subscriber.splitlines() if not any(
+    event in l for event in ('Self::ModifierDragEnd', 'Self::OverviewDrop')
+))
 needs = item(consume, '    fn needs_reconciliation(')
 if modern:
     needs += '\n' + item(consume, '    fn needs_reconciliation_at(')
     observation = callbacks[callbacks.index('fn observe_top_level('):]
+    if 'event_time: u32' not in observation:
+        observation = observation.replace('fn observe_top_level(', 'fn observe_top_level_untimed(', 1) + '''
+fn observe_top_level(event: WindowManagerEvent, child: i32, _: u32, _: impl FnOnce() -> u64) -> WindowManagerEvent {
+    observe_top_level_untimed(event, child)
+}
+'''
     helper = span(consume, '    fn resolve_top_level_observation(', '    /// Checks if this window')
     if '    fn remove_event_window(' not in helper:
         # Old event consumed both animated close and command Unmanage through
@@ -69,8 +77,8 @@ if modern:
 else:
     # Keep b97's one-shot tag and consumer. The adapter exposes a shared test entry.
     observation = callbacks[callbacks.index('fn attribute_desktop_show('):] + '''
-fn observe_top_level(event: WindowManagerEvent, child: i32) -> WindowManagerEvent {
-    attribute_desktop_show(event, child, RAW_TICK.get())
+fn observe_top_level(event: WindowManagerEvent, child: i32, tick: u32, _: impl FnOnce() -> u64) -> WindowManagerEvent {
+    attribute_desktop_show(event, child, tick)
 }
 '''
     helper, scope = '    fn remove_event_window(&mut self, _: WindowManagerEvent, _: Window) -> Result<()> { Ok(()) }', ''

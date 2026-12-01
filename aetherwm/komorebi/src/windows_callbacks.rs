@@ -11,6 +11,7 @@ use crate::winevent_listener;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Foundation::WPARAM;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::GA_ROOT;
 use windows::Win32::UI::WindowsAndMessaging::GetAncestor;
@@ -87,7 +88,7 @@ pub extern "system" fn win_event_hook(
     id_object: i32,
     id_child: i32,
     _id_event_thread: u32,
-    _dwms_event_time: u32,
+    dwms_event_time: u32,
 ) {
     if id_object != OBJID_WINDOW.0 {
         return;
@@ -164,7 +165,9 @@ pub extern "system" fn win_event_hook(
         }
         Some(event) => event,
     };
-    let event_type = observe_top_level(event_type, id_child);
+    let event_type = observe_top_level(event_type, id_child, dwms_event_time, || unsafe {
+        GetTickCount64()
+    });
     if matches!(event_type, WindowManagerEvent::Show(WinEvent::ObjectShow, _))
         || matches!(event_type, WindowManagerEvent::TopLevelObservation(WinEvent::ObjectShow, ..))
             && !crate::desktop_reveal::managed_presentation()
@@ -181,7 +184,12 @@ pub extern "system" fn win_event_hook(
         .expect("could not send message on winevent_listener::event_tx");
 }
 
-fn observe_top_level(event: WindowManagerEvent, child: i32) -> WindowManagerEvent {
+pub(crate) fn observe_top_level(
+    event: WindowManagerEvent,
+    child: i32,
+    event_time: u32,
+    uptime: impl FnOnce() -> u64,
+) -> WindowManagerEvent {
     if let (WindowManagerEvent::Show(kind @ (WinEvent::ObjectShow | WinEvent::ObjectNameChange), window)
         | WindowManagerEvent::FocusChange(kind @ (WinEvent::SystemForeground | WinEvent::ObjectFocus), window)) = event
         && (child == 0 || matches!(kind, WinEvent::ObjectFocus | WinEvent::ObjectNameChange))
@@ -193,7 +201,7 @@ fn observe_top_level(event: WindowManagerEvent, child: i32) -> WindowManagerEven
             && crate::desktop_reveal::managed_presentation()
             && WindowsApi::foreground_window().ok() == Some(window.hwnd)
         {
-            crate::desktop_reveal::observe_native_foreground(window.hwnd, owner)
+            crate::desktop_reveal::observe_native_foreground(window.hwnd, owner, event_time, uptime())
         } else {
             0
         };

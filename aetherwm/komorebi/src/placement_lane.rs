@@ -193,16 +193,20 @@ pub(crate) fn wait_for<T: Send + 'static>(
     receive.recv().ok()
 }
 
-/// A marker behind the work already admitted on this HWND (not a global drain).
-/// Receipt means prior turns returned, not that their native effects succeeded.
-pub(crate) fn completion(hwnd: isize) -> std::sync::mpsc::Receiver<()> {
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    let job = Box::new(move || {
-        let _ = send.send(());
-    });
+/// A marker behind the work already admitted on this HWND, without waiting
+/// for another thread. Prior turns have returned, not necessarily succeeded.
+pub(crate) fn after_pending(hwnd: isize, marker: impl FnOnce() + Send + 'static) {
+    let job = Box::new(marker);
     if let Some(job) = admit(hwnd, None, true, false, |_| job) {
         run_inline(hwnd, job);
     }
+}
+
+pub(crate) fn completion(hwnd: isize) -> std::sync::mpsc::Receiver<()> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    after_pending(hwnd, move || {
+        let _ = send.send(());
+    });
     receive
 }
 

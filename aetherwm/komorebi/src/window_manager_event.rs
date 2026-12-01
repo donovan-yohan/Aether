@@ -43,6 +43,8 @@ pub enum WindowManagerEvent {
     /// Internal native visibility settlement, never a window or subscriber event.
     #[serde(skip)]
     DesktopRevealSettled(std::num::NonZeroU64),
+    #[serde(skip)]
+    OverviewDrop(crate::overview::OverviewDrop),
     /// Native identity captured at hook ingress; no route is selected here.
     #[serde(skip)]
     TopLevelObservation(WinEvent, Window, (u32, u32), u64),
@@ -99,6 +101,7 @@ impl Display for WindowManagerEvent {
                 write!(f, "ModifierDragEnd (Window: {window}, Release: {release:?}, Kind: {kind:?})")
             }
             Self::DesktopRevealSettled(visit) => write!(f, "DesktopRevealSettled ({visit})"),
+            Self::OverviewDrop(intent) => write!(f, "OverviewDrop ({})", intent.hwnd()),
             Self::TopLevelObservation(event, window, ..) => write!(f, "{event} (Window: {window})"),
             Self::MouseCapture(winevent, window) => {
                 write!(f, "MouseCapture (WinEvent: {winevent}, Window: {window})",)
@@ -117,6 +120,7 @@ impl WindowManagerEvent {
     pub const fn window(self) -> Window {
         match self {
             Self::DesktopRevealSettled(_) => Window { hwnd: 0 },
+            Self::OverviewDrop(intent) => Window { hwnd: intent.hwnd() },
             Self::Destroy(_, window)
             | Self::FocusChange(_, window)
             | Self::Hide(_, window)
@@ -154,6 +158,7 @@ impl WindowManagerEvent {
             WindowManagerEvent::MoveResizeEnd(_, _) => "MoveResizeEnd",
             WindowManagerEvent::ModifierDragEnd(..) => "ModifierDragEnd",
             WindowManagerEvent::DesktopRevealSettled(_) => "DesktopRevealSettled",
+            Self::OverviewDrop(_) => "OverviewDrop",
             Self::TopLevelObservation(WinEvent::ObjectShow, ..) => "Show",
             Self::TopLevelObservation(..) => "FocusChange",
             WindowManagerEvent::MouseCapture(_, _) => "MouseCapture",
@@ -182,6 +187,7 @@ impl WindowManagerEvent {
             | Self::UnmanageExplicit(..)
             | WindowManagerEvent::ModifierDragEnd(..)
             | WindowManagerEvent::DesktopRevealSettled(_)
+            | Self::OverviewDrop(_)
             | WindowManagerEvent::Raise(_) => None,
             Self::TopLevelObservation(event, ..) => Some(event.to_string()),
         }
@@ -190,6 +196,7 @@ impl WindowManagerEvent {
     pub(crate) fn subscriber_event(self) -> Self {
         match self {
             Self::ModifierDragEnd(window, ..) => Self::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, window),
+            Self::OverviewDrop(intent) => Self::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, Window { hwnd: intent.hwnd() }),
             Self::UnmanageExplicit(window, _) => Self::Unmanage(window),
             event => event,
         }

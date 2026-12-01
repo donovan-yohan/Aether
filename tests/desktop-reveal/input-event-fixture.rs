@@ -76,7 +76,6 @@ mod animation { pub mod workspace {
 } }
 thread_local! {
     static SPECIAL: Cell<isize> = const { Cell::new(0) };
-    static RAW_TICK: Cell<u32> = const { Cell::new(0) };
     static DETACH_CUSTODY: RefCell<HashMap<isize, (u32,u32)>> = RefCell::new(HashMap::new());
     static DETACH_RELEASES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static NOTICES: RefCell<Vec<WindowManagerEvent>> = const { RefCell::new(Vec::new()) };
@@ -368,9 +367,8 @@ fn new_model(armed: bool) -> WindowManager {
         mouse_follows_focus: false, work_area_offset: None, admissions: vec![], unmanages: vec![], command_listener: Listener,
     }
 }
-fn observed(kind: WinEvent, hwnd: isize, child: i32, legacy_tick: u32) -> WindowManagerEvent {
-    RAW_TICK.set(legacy_tick); // ignored by the successor, retained only for b97 controls
-    observe_top_level(WindowManagerEvent::map(kind, Window { hwnd }).unwrap(), child)
+fn observed(kind: WinEvent, hwnd: isize, child: i32, tick: u32) -> WindowManagerEvent {
+    observe_top_level(WindowManagerEvent::map(kind, Window { hwnd }).unwrap(), child, tick, || u64::from(tick))
 }
 fn route(wm: &WindowManager) -> (usize, usize) { (wm.monitor, wm.monitors[1].selected) }
 fn settle(hwnd: isize) { placement_lane::completion(hwnd).recv_timeout(WAIT).unwrap(); }

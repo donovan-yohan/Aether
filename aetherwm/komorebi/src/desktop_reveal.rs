@@ -1,7 +1,9 @@
 //! One grouped desktop visit across every live monitor, never saved slots.
 
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 // Sampled with the visit so a no-activate click or a queued foreground event
 // can retire a return without waiting for the WM command/event consumers.
@@ -26,9 +28,42 @@ struct PendingForeground {
     route: u64,
     hwnd: isize,
     owner: (u32, u32),
+    event_tick: u64,
 }
 static PENDING_FOREGROUND: std::sync::Mutex<Option<PendingForeground>> =
     std::sync::Mutex::new(None);
+
+struct OverviewDropFence {
+    owner: (u32, u32),
+    settled_at: Arc<OnceLock<u64>>,
+}
+
+static OVERVIEW_DROP_FENCES: LazyLock<Mutex<HashMap<isize, OverviewDropFence>>> =
+    LazyLock::new(Default::default);
+
+/// Reject claims generated through the move's native hide/park turn, even when
+/// the out-of-context hook only receives them under the *new* route epoch.
+pub(crate) fn begin_overview_drop_fence(
+    hwnd: isize,
+    owner: (u32, u32),
+) -> impl FnOnce(u64) + Send + 'static {
+    let settled_at = Arc::new(OnceLock::new());
+    OVERVIEW_DROP_FENCES.lock().unwrap().insert(
+        hwnd,
+        OverviewDropFence { owner, settled_at: Arc::clone(&settled_at) },
+    );
+    move |tick| {
+        let _ = settled_at.set(tick);
+    }
+}
+
+pub(crate) fn forget_destroyed_overview_drop(hwnd: isize, is_gone: impl FnOnce() -> bool) {
+    let mut fences = OVERVIEW_DROP_FENCES.lock().unwrap();
+    // A delayed Destroy must not drop a fence for a currently live HWND.
+    if fences.contains_key(&hwnd) && is_gone() {
+        fences.remove(&hwnd);
+    }
+}
 
 pub(crate) fn route_changed() {
     if managed_presentation() {
@@ -38,15 +73,36 @@ pub(crate) fn route_changed() {
 
 // Only raw SystemForeground, corroborated by a native read at ingress, can
 // lend authority to a queued activation. No visibility event enters here.
-pub(crate) fn observe_native_foreground(hwnd: isize, owner: (u32, u32)) -> u64 {
+pub(crate) fn observe_native_foreground(
+    hwnd: isize,
+    owner: (u32, u32),
+    event_time: u32,
+    received_at: u64,
+) -> u64 {
     let id = FOCUS_RECEIPTS.fetch_add(1, Ordering::Relaxed);
     *PENDING_FOREGROUND.lock().unwrap() = Some(PendingForeground {
         id,
         route: ROUTE.load(Ordering::Acquire),
         hwnd,
         owner,
+        // WinEvent carries the low 32 uptime bits from *generation*, not hook
+        // delivery. Extend at ingress to survive wrap and long-lived fences.
+        event_tick: extend_event_tick(event_time, received_at),
     });
     id
+}
+
+fn extend_event_tick(event_time: u32, received_at: u64) -> u64 {
+    received_at.saturating_sub(u64::from((received_at as u32).wrapping_sub(event_time)))
+}
+
+#[cfg(test)]
+#[test]
+fn foreground_generation_tick_extends_across_uptime_wrap() {
+    let wrap = u64::from(u32::MAX) + 1;
+    assert_eq!(extend_event_tick(u32::MAX - 2, wrap + 3), wrap - 3);
+    assert_eq!(extend_event_tick(2, wrap + 3), wrap + 2);
+    assert_eq!(extend_event_tick(3, wrap + 3), wrap + 3);
 }
 
 pub(crate) fn native_foreground_fresh(id: u64, hwnd: isize, owner: (u32, u32)) -> bool {
@@ -59,6 +115,11 @@ pub(crate) fn native_foreground_fresh(id: u64, hwnd: isize, owner: (u32, u32)) -
                 && receipt.route == ROUTE.load(Ordering::Acquire)
                 && receipt.hwnd == hwnd
                 && receipt.owner == owner
+                && OVERVIEW_DROP_FENCES.lock().unwrap().get(&hwnd).is_none_or(|fence| {
+                    // The same coarse tick is indistinguishable from fallback.
+                    fence.owner != owner
+                        || fence.settled_at.get().is_some_and(|&tick| receipt.event_tick > tick)
+                })
         })
 }
 
