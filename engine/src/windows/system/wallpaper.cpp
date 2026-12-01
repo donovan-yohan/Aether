@@ -139,6 +139,24 @@ bool readDword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD& out
 	return true;
 }
 
+enum class LockFlag {
+	Off,
+	On,
+	Missing,
+	Unreadable,
+};
+
+LockFlag readLockFlag(const wchar_t* subkey, const wchar_t* name) {
+	DWORD value = 0;
+	DWORD size = sizeof(value);
+	const auto status = RegGetValueW(
+	    HKEY_CURRENT_USER, subkey, name, RRF_RT_REG_DWORD, nullptr, &value, &size
+	);
+	if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return LockFlag::Missing;
+	if (status != ERROR_SUCCESS || size != sizeof(value) || value > 1) return LockFlag::Unreadable;
+	return value == 0 ? LockFlag::Off : LockFlag::On;
+}
+
 bool writeDword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD value) {
 	HKEY key = nullptr;
 	if (RegCreateKeyExW(root, subkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr)
@@ -230,10 +248,14 @@ void openUri(const wchar_t* uri) {
 
 struct LockScreenResult {
 	bool ok = false;
+	bool modeRejected = false;
 	QString errorMessage;
 };
 
 LockScreenResult setLockScreenImageWorker(const QString& path) {
+	if (Wallpaper::lockScreenMode() != QStringLiteral("picture")) {
+		return {false, true, QStringLiteral("Windows lock-screen Picture mode could not be confirmed.")};
+	}
 	auto apartment = true;
 	try {
 		winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -247,8 +269,13 @@ LockScreenResult setLockScreenImageWorker(const QString& path) {
 		using namespace winrt::Windows::System::UserProfile;
 
 		auto file = StorageFile::GetFileFromPathAsync(winrt::hstring(path.toStdWString())).get();
-		LockScreen::SetImageFileAsync(file).get();
-		result.ok = true;
+		// The mode can change while the image is cached or StorageFile is opened.
+		if (Wallpaper::lockScreenMode() != QStringLiteral("picture")) {
+			result = {false, true, QStringLiteral("Windows lock-screen Picture mode could not be confirmed.")};
+		} else if (!gShuttingDown.load()) {
+			LockScreen::SetImageFileAsync(file).get();
+			result.ok = true;
+		}
 	} catch (const winrt::hresult_error& e) {
 		result.errorMessage = QString::fromWCharArray(e.message().c_str());
 	} catch (...) {
@@ -288,6 +315,20 @@ QString cacheWindowsStill(const QString& path) {
 		if (!file.open(QIODevice::WriteOnly) || file.write(pixels) != pixels.size() || !file.commit()) return {};
 	}
 	return QDir::toNativeSeparators(target);
+}
+
+QString applyWindowsLockStill(const QString& path) {
+	const auto modeError = QStringLiteral("Confirm Picture mode in Windows lock-screen settings to use an Aether still.");
+	if (Wallpaper::lockScreenMode() != QStringLiteral("picture")) return modeError;
+	const auto still = cacheWindowsStill(path);
+	if (still.isEmpty()) return QStringLiteral("Choose a readable still image for the Windows lock screen.");
+	const auto result = setLockScreenImageWorker(still);
+	if (result.modeRejected) return modeError;
+	if (!result.ok) {
+		qCWarning(logWallpaper) << "Lock screen sync failed:" << result.errorMessage;
+		return QStringLiteral("Windows refused the lock screen picture.");
+	}
+	return {};
 }
 
 QString applyWindowsMonitorStills(const QString& fallback, const QVariantMap& displays) {
@@ -725,14 +766,7 @@ bool Wallpaper::syncWindowsBackgrounds(const QString& desktop, const QVariantMap
 			}
 		}
 		if (!lock.isEmpty() && !gShuttingDown.load()) {
-			if (Wallpaper::lockScreenMode() != QStringLiteral("picture")) {
-				lockError = QStringLiteral("Set the Windows lock screen to Picture to use an Aether still.");
-			} else if (const auto still = cacheWindowsStill(lock); still.isEmpty()) {
-				lockError = QStringLiteral("Choose a readable still image for the Windows lock screen.");
-			} else if (const auto result = setLockScreenImageWorker(still); !result.ok) {
-				qCWarning(logWallpaper) << "Lock screen sync failed:" << result.errorMessage;
-				lockError = QStringLiteral("Windows refused the lock screen picture.");
-			}
+			lockError = applyWindowsLockStill(lock);
 		}
 		if (gShuttingDown.load()) return;
 		auto* app = QCoreApplication::instance();
@@ -747,19 +781,15 @@ bool Wallpaper::syncWindowsBackgrounds(const QString& desktop, const QVariantMap
 }
 
 QString Wallpaper::lockScreenMode() {
-	DWORD value = 0;
-	if (readDword(HKEY_CURRENT_USER, kContentDeliveryKey, L"RotatingLockScreenEnabled", value)
-	    && value != 0)
-	{
-		return QStringLiteral("spotlight");
+	const auto spotlight = readLockFlag(kContentDeliveryKey, L"RotatingLockScreenEnabled");
+	const auto slideshow = readLockFlag(kLockScreenKey, L"SlideshowEnabled");
+	// Settings writes both flags as DWORD zero for Picture. Missing is not an explicit Off.
+	if (slideshow == LockFlag::Off) {
+		if (spotlight == LockFlag::Off) return QStringLiteral("picture");
+		if (spotlight == LockFlag::On) return QStringLiteral("spotlight");
 	}
-
-	value = 0;
-	if (readDword(HKEY_CURRENT_USER, kLockScreenKey, L"SlideshowEnabled", value) && value != 0) {
-		return QStringLiteral("slideshow");
-	}
-
-	return QStringLiteral("picture");
+	if (spotlight == LockFlag::Off && slideshow == LockFlag::On) return QStringLiteral("slideshow");
+	return QStringLiteral("unknown");
 }
 
 void Wallpaper::openLockScreenPersonalizationSettings() { openUri(L"ms-settings:lockscreen"); }

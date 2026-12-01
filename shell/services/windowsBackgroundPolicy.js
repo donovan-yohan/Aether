@@ -1,17 +1,16 @@
-function pathKey(path) {
-    return String(path || "").replace(/\\/g, "/").toLowerCase();
+function commitReceipt(output, selected) {
+    const prefix = "AETHER_WALLPAPER_COMMIT ";
+    const lines = output.trim().split(/\r?\n/).filter(line => line.startsWith(prefix));
+    if (lines.length !== 1)
+        return "";
+    try {
+        const receipt = JSON.parse(lines[0].slice(prefix.length));
+        return receipt?.selected === selected && typeof receipt.path === "string" ? receipt.path : "";
+    } catch (_) {
+        return "";
+    }
 }
 
-function committedChange(initialized, previous, current) {
-    return initialized && !!current && pathKey(previous) !== pathKey(current);
-}
-
-function request(path, desktopEnabled, lockEnabled, displays, lockStill) {
-    if (!path || (!desktopEnabled && !lockEnabled))
-        return null;
-    return {
-        desktop: desktopEnabled ? path : "",
-        displays: desktopEnabled ? displays : {},
-        lock: lockEnabled ? (lockStill || path) : ""
-    };
+function isStill(path) {
+    return /\.(?:jpe?g|png|webp|tiff?|bmp)$/i.test(path);
 }

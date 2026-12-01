@@ -34,19 +34,64 @@ Searcher {
 
     readonly property bool windowsSyncAvailable: typeof Win.Wallpaper.syncWindowsBackgrounds === "function"
     readonly property var windowsBackgroundDisplays: Win.Displays.displays.filter(d => d.active && !!d.monitorPath)
-    property bool wallpaperFileLoaded: false
     property string committedWallpaper
-    property bool windowsSyncBusy: false
-    property bool windowsSyncPending: false
-    property string windowsSyncStatus
+    property var activeWallpaperSave: null
+    property var queuedWallpaperSave: null
+    readonly property bool wallpaperSaving: !!(activeWallpaperSave || queuedWallpaperSave)
+    property var pendingWindowsDesktop: null
+    property string pendingWindowsLock
+    property var applyingWindowsBackgrounds: null
+    readonly property bool windowsDesktopBusy: applyingWindowsBackgrounds?.desktop ?? false
+    readonly property bool windowsLockBusy: !!pendingWindowsLock || (applyingWindowsBackgrounds?.lock ?? false)
+    readonly property bool canSetWindowsLockScreen: windowsSyncAvailable && !wallpaperSaving && !windowsLockBusy
+        && WindowsBackground.isStill(committedWallpaper)
+    property string windowsDesktopStatus
+    property string windowsLockStatus
 
-    function queueWindowsBackgrounds(): void {
-        if (!windowsSyncAvailable || !WinSettings.loaded || !committedWallpaper
-                || (!WinSettings.syncWindowsDesktop && !WinSettings.syncWindowsLockScreen))
+    function syncWindowsNow(): void {
+        if (!root.wallpaperSaving && !root.windowsDesktopBusy && WinSettings.syncWindowsDesktop)
+            root.queueWindowsDesktop(root.readCurrentWallpaper());
+    }
+
+    function setWindowsLockScreen(): void {
+        if (!root.windowsSyncAvailable || root.wallpaperSaving || root.windowsLockBusy)
             return;
-        windowsSyncPending = true;
-        if (!windowsSyncBusy)
+        const path = root.readCurrentWallpaper();
+        if (!WindowsBackground.isStill(path)) {
+            root.windowsLockStatus = "Save a still wallpaper in Aether first.";
+            return;
+        }
+        // Own the exact saved default at the click. Later wallpaper changes cannot retarget it.
+        root.pendingWindowsLock = path;
+        root.windowsLockStatus = "Saving Windows lock screen…";
+        root.scheduleWindowsBackgrounds();
+    }
+
+    function queueWindowsDesktop(path: string): void {
+        if (!path || !root.windowsSyncAvailable || !WinSettings.loaded || !WinSettings.syncWindowsDesktop)
+            return;
+        root.pendingWindowsDesktop = { path, displays: WinSettings.windowsDesktopStills };
+        root.scheduleWindowsBackgrounds();
+    }
+
+    function scheduleWindowsBackgrounds(): void {
+        if (!root.applyingWindowsBackgrounds && (root.pendingWindowsDesktop || root.pendingWindowsLock)
+                && (!root.pendingWindowsLock || !windowsSyncTimer.running))
             windowsSyncTimer.restart();
+    }
+
+    Connections {
+        target: WinSettings
+
+        function onSyncWindowsDesktopChanged(): void {
+            if (WinSettings.syncWindowsDesktop)
+                return;
+            if (root.activeWallpaperSave)
+                root.activeWallpaperSave.desktop = false;
+            if (root.queuedWallpaperSave)
+                root.queuedWallpaperSave.desktop = false;
+            root.pendingWindowsDesktop = null;
+        }
     }
 
     Timer {
@@ -54,18 +99,25 @@ Searcher {
 
         interval: 250
         onTriggered: {
-            if (!root.windowsSyncPending || root.windowsSyncBusy)
+            if (root.applyingWindowsBackgrounds)
                 return;
-            root.windowsSyncPending = false;
-            const p = WindowsBackground.request(root.committedWallpaper, WinSettings.syncWindowsDesktop,
-                WinSettings.syncWindowsLockScreen, WinSettings.windowsDesktopStills, WinSettings.windowsLockStill);
-            if (!p)
+            const pending = root.pendingWindowsDesktop;
+            const desktop = pending && !root.wallpaperSaving && WinSettings.loaded && WinSettings.syncWindowsDesktop
+                && pending.path === root.readCurrentWallpaper() ? pending.path : "";
+            const lock = root.pendingWindowsLock;
+            root.pendingWindowsDesktop = null;
+            root.pendingWindowsLock = "";
+            if (!desktop && !lock)
                 return;
-            if (Win.Wallpaper.syncWindowsBackgrounds(p.desktop, p.displays, p.lock)) {
-                root.windowsSyncBusy = true;
-                root.windowsSyncStatus = "Saving Windows backgrounds…";
+            if (Win.Wallpaper.syncWindowsBackgrounds(desktop, desktop ? pending.displays : {}, lock)) {
+                root.applyingWindowsBackgrounds = { desktop: !!desktop, lock: !!lock };
+                if (desktop)
+                    root.windowsDesktopStatus = "Saving Windows desktop backgrounds…";
             } else {
-                root.windowsSyncStatus = "Windows is already updating the background. Try Sync now again.";
+                if (desktop)
+                    root.windowsDesktopStatus = "Windows is busy. Try Sync now again.";
+                if (lock)
+                    root.windowsLockStatus = "Windows is busy. Try Set Windows lock screen again.";
             }
         }
     }
@@ -75,10 +127,15 @@ Searcher {
         ignoreUnknownSignals: true
 
         function onWindowsBackgroundsApplied(desktopError: string, lockError: string): void {
-            root.windowsSyncBusy = false;
-            root.windowsSyncStatus = [desktopError, lockError].filter(s => !!s).join(" ") || "Windows backgrounds saved.";
-            if (root.windowsSyncPending)
-                windowsSyncTimer.restart();
+            const applied = root.applyingWindowsBackgrounds;
+            if (!applied)
+                return;
+            if (applied.desktop)
+                root.windowsDesktopStatus = desktopError || "Windows desktop backgrounds saved.";
+            if (applied.lock)
+                root.windowsLockStatus = lockError || "Windows lock screen set.";
+            root.applyingWindowsBackgrounds = null;
+            root.scheduleWindowsBackgrounds();
         }
     }
 
@@ -107,10 +164,31 @@ Searcher {
             root.setWallpaper(pick);
     }
 
-    property real lastSetAt: 0
-
     function setWallpaper(path: string): void {
-        lastSetAt = Date.now();
+        root.requestWallpaperSave(path, true);
+    }
+
+    function mirrorWallpaper(path: string): void {
+        // A state-only observation is not user intent and cannot preempt an owned save.
+        if (!root.wallpaperSaving)
+            root.requestWallpaperSave(path, false);
+    }
+
+    function requestWallpaperSave(path: string, syncDesktop: bool): void {
+        if (!path)
+            return;
+        // Match the path the Windows Process launcher actually passes to the CLI.
+        // Qt file URLs can reach this boundary with a leading slash before the drive.
+        if (Qt.platform.os === "windows" && /^\/[a-z]:[/\\]/i.test(path))
+            path = path.slice(1);
+        // Only the desktop follows later wallpaper changes.
+        root.pendingWindowsDesktop = null;
+        const canSync = syncDesktop && WinSettings.loaded && root.windowsSyncAvailable;
+        root.queuedWallpaperSave = {
+            path,
+            desktop: canSync && WinSettings.syncWindowsDesktop,
+            args: [...root.smartArg]
+        };
         // Aether: colours that change WITH the wallpaper transition. When this wallpaper's colours were worked out
         // ahead (schemeCache), they are written now - every shell that follows Caelestia's colours recolours while the
         // transition plays, instead of ~400 ms later when the CLI is done. The CLI still runs and writes the same.
@@ -118,7 +196,72 @@ Searcher {
         if (ahead)
             schemeWriter.setText(ahead);
         actualCurrent = path;
-        Quickshell.execDetached(["caelestia", "wallpaper", "-f", path, ...smartArg]);
+        root.runWallpaperSave();
+    }
+
+    function runWallpaperSave(): void {
+        if (root.activeWallpaperSave || !root.queuedWallpaperSave)
+            return;
+        // Do not start another producer while this CLI can still write. Coalesce waiting picks.
+        const next = root.queuedWallpaperSave;
+        root.activeWallpaperSave = next;
+        root.queuedWallpaperSave = null;
+        saveProc.command = ["caelestia", "wallpaper", "-f", next.path, "--commit-receipt", ...next.args];
+        saveProc.running = true;
+    }
+
+    function finishWallpaperSave(receipt: string): void {
+        const save = root.activeWallpaperSave;
+        if (!save)
+            return;
+        root.activeWallpaperSave = null;
+        if (root.queuedWallpaperSave) {
+            Qt.callLater(root.runWallpaperSave);
+            return;
+        }
+        const persisted = root.readCurrentWallpaper();
+        root.committedWallpaper = persisted;
+        root.actualCurrent = persisted || root.fallback;
+        root.previewColourLock = false;
+        wallpaperState.reload();  // The directory may not have existed when FileView first loaded.
+        if (save.desktop) {
+            if (receipt && receipt === persisted)
+                root.queueWindowsDesktop(receipt);
+            else
+                root.windowsDesktopStatus = "This wallpaper save could not be confirmed. Windows desktop backgrounds were not updated.";
+        }
+    }
+
+    function readCurrentWallpaper(): string {
+        committedFile.path = root.currentNamePath;
+        committedFile.reload();
+        return committedFile.text().trim();
+    }
+
+    function refreshWallpaperState(): void {
+        if (root.wallpaperSaving)
+            return;
+        root.committedWallpaper = root.readCurrentWallpaper();
+        root.actualCurrent = root.committedWallpaper || root.fallback;
+        root.previewColourLock = false;
+    }
+
+    Process {
+        id: saveProc
+
+        stdout: StdioCollector { id: saveOutput }
+        stderr: SplitParser {}
+        onExited: (exitCode, exitStatus) => {
+            const save = root.activeWallpaperSave;
+            const path = save && exitCode === 0 && exitStatus === 0
+                ? WindowsBackground.commitReceipt(saveOutput.text, save.path) : "";
+            root.finishWallpaperSave(path);
+        }
+        onRunningChanged: {
+            // FailedToStart emits runningChanged, but not exited. Normal exit has already settled.
+            if (!saveProc.running)
+                root.finishWallpaperSave("");
+        }
     }
 
     // ---------------- Aether: colours worked out ahead (for Alt+W next / Alt+Shift+W random) ----------------
@@ -276,7 +419,7 @@ Searcher {
         }
 
         function syncWindows(): void {
-            root.queueWindowsBackgrounds();
+            root.syncWindowsNow();
         }
 
         function windowsDisplays(): string {
@@ -303,35 +446,27 @@ Searcher {
     }
 
     FileView {
+        id: wallpaperState
+
         path: root.currentNamePath
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
         onLoaded: {
-            let wall = text().trim();
-            const stored = wall;
-            if (!wall) {
-                wall = root.fallback;
-                Quickshell.execDetached(["caelestia", "wallpaper", "-f", root.fallback, ...root.smartArg]);
-            }
-            // Aether: a file written by an earlier (slower) set must not undo a newer pick (rapid key presses)
-            if (Date.now() - root.lastSetAt < 3000 && wall.split(String.fromCharCode(92)).join("/").toLowerCase() !== String(root.actualCurrent).split(String.fromCharCode(92)).join("/").toLowerCase()) {
-                root.previewColourLock = false;
-                return;
-            }
-            root.actualCurrent = wall;
-            root.previewColourLock = false;
-            const changed = WindowsBackground.committedChange(root.wallpaperFileLoaded, root.committedWallpaper, stored);
-            root.committedWallpaper = stored;
-            root.wallpaperFileLoaded = true;
-            if (changed)
-                root.queueWindowsBackgrounds();
+            root.refreshWallpaperState();
         }
         onLoadFailed: {
-            root.actualCurrent = root.fallback;
-            root.previewColourLock = false;
-            Quickshell.execDetached(["caelestia", "wallpaper", "-f", root.fallback, ...root.smartArg]);
+            root.refreshWallpaperState();
         }
+    }
+
+    // Read the local commit record independently of the presentation watcher's async snapshots.
+    FileView {
+        id: committedFile
+
+        preload: false
+        blockAllReads: true
+        printErrors: false
     }
 
     FileSystemModel {

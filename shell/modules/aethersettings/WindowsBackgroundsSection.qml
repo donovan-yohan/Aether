@@ -10,7 +10,6 @@ Column {
     width: parent.width
     spacing: 8
     property string displayId
-    property bool choosingLockStill
 
     function setDisplayStill(id: string, path: string): void {
         const stills = Object.assign({}, Cae.WinSettings.windowsDesktopStills || {});
@@ -19,22 +18,17 @@ Column {
         else
             delete stills[id];
         Cae.WinSettings.windowsDesktopStills = stills;
-        Cae.Wallpapers.queueWindowsBackgrounds();
     }
 
     Dialogs.FileDialog {
         id: stillPicker
 
-        title: "Choose a Windows background still"
+        title: "Choose a Windows desktop still"
         filterLabel: "Image files"
         filters: ["jpg", "jpeg", "png", "webp", "bmp"]
         onAccepted: path => {
-            if (section.choosingLockStill) {
-                Cae.WinSettings.windowsLockStill = path;
-                Cae.Wallpapers.queueWindowsBackgrounds();
-            } else if (section.displayId) {
+            if (section.displayId)
                 section.setDisplayStill(section.displayId, path);
-            }
         }
     }
 
@@ -67,22 +61,9 @@ Column {
         label: "Match the Windows desktop"
         desc: "Update Windows after you change Aether's wallpaper. Per-display stills need one Windows virtual desktop."
         checked: Cae.WinSettings.syncWindowsDesktop
-        onToggled: value => {
-            Cae.WinSettings.syncWindowsDesktop = value;
-            if (value)
-                Cae.Wallpapers.queueWindowsBackgrounds();
-        }
+        onToggled: value => Cae.WinSettings.syncWindowsDesktop = value
     }
-    ToggleRow {
-        label: "Match the Windows lock screen"
-        desc: "Update the native Windows lock screen in Picture mode. Animation and widgets stay in Aether."
-        checked: Cae.WinSettings.syncWindowsLockScreen
-        onToggled: value => {
-            Cae.WinSettings.syncWindowsLockScreen = value;
-            if (value)
-                Cae.Wallpapers.queueWindowsBackgrounds();
-        }
-    }
+
     Repeater {
         model: section.visible && Cae.WinSettings.syncWindowsDesktop ? Cae.Wallpapers.windowsBackgroundDisplays : []
         StillRow {
@@ -92,38 +73,45 @@ Column {
             still: Cae.WinSettings.windowsDesktopStills?.[modelData.monitorPath] || ""
             onClear: section.setDisplayStill(modelData.monitorPath, "")
             onChoose: {
-                section.choosingLockStill = false;
                 section.displayId = modelData.monitorPath;
                 stillPicker.open();
             }
         }
     }
-    StillRow {
-        visible: Cae.WinSettings.syncWindowsLockScreen
-        label: "Lock screen still"
-        still: Cae.WinSettings.windowsLockStill
-        onClear: {
-            Cae.WinSettings.windowsLockStill = "";
-            Cae.Wallpapers.queueWindowsBackgrounds();
-        }
-        onChoose: {
-            section.choosingLockStill = true;
-            stillPicker.open();
-        }
-    }
     Btn {
         text: "Sync now"
         sym: "sync"
-        enabled: !Cae.Wallpapers.windowsSyncBusy && !!Cae.Wallpapers.committedWallpaper
-            && (Cae.WinSettings.syncWindowsDesktop || Cae.WinSettings.syncWindowsLockScreen)
-        onClicked: Cae.Wallpapers.queueWindowsBackgrounds()
+        enabled: Cae.Wallpapers.windowsSyncAvailable && !Cae.Wallpapers.windowsDesktopBusy
+            && !Cae.Wallpapers.wallpaperSaving && !!Cae.Wallpapers.committedWallpaper && Cae.WinSettings.syncWindowsDesktop
+        onClicked: Cae.Wallpapers.syncWindowsNow()
     }
     T {
         kind: "reading"
         width: parent.width
         visible: !!text
         wrapMode: Text.WordWrap
-        text: Cae.Wallpapers.windowsSyncStatus
+        text: Cae.Wallpapers.windowsDesktopStatus
+        color: M3.inkDim
+    }
+    T {
+        kind: "reading"
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: "Uses Aether’s saved still once. The lock screen won’t follow wallpaper changes or workspace switches."
+        color: M3.inkDim
+    }
+    Btn {
+        text: "Set Windows lock screen"
+        sym: "lock"
+        enabled: Cae.Wallpapers.canSetWindowsLockScreen
+        onClicked: Cae.Wallpapers.setWindowsLockScreen()
+    }
+    T {
+        kind: "reading"
+        width: parent.width
+        visible: !!text
+        wrapMode: Text.WordWrap
+        text: Cae.Wallpapers.windowsLockStatus
         color: M3.inkDim
     }
 }

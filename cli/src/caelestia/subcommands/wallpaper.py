@@ -14,7 +14,10 @@ class Command:
         if self.args.print:
             print(json.dumps(get_colours_for_wall(self.args.print, self.args.no_smart)))
         elif self.args.file:
-            set_wallpaper(self.args.file, self.args.no_smart)
+            wall = set_wallpaper(self.args.file, self.args.no_smart)
+            if self.args.commit_receipt:
+                receipt = {"selected": self.args.file, "path": str(wall)}
+                print("\nAETHER_WALLPAPER_COMMIT " + json.dumps(receipt), flush=True)
         elif self.args.random:
             set_random(self.args)
         else:

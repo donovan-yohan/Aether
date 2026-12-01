@@ -178,7 +178,7 @@ Singleton {
                         return;
                     root.ryogamiWall = path;
                     if (root.synced && root.norm(path) !== root.norm(root.aetherWall) && !(frame.default.live))
-                        Wallpapers.setWallpaper(path.replace(/\\/g, "/"));
+                        Wallpapers.mirrorWallpaper(path.replace(/\\/g, "/"));
                 } catch (e) {}
             }
         }

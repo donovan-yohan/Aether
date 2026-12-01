@@ -14,6 +14,7 @@ from caelestia.utils.colourfulness import get_variant
 from caelestia.utils.hypr import message
 from caelestia.utils.material import get_colours_for_image
 from caelestia.utils.paths import (
+    atomic_write,
     compute_hash,
     get_config,
     wallpaper_link_path,
@@ -203,7 +204,7 @@ def extract_first_frame(wall: Path) -> Path:
     return output_path
 
 
-def set_wallpaper(wall: Path, no_smart: bool) -> None:
+def set_wallpaper(wall: Path, no_smart: bool) -> Path:
     # Make path absolute
     wall = Path(wall).resolve()
 
@@ -214,8 +215,6 @@ def set_wallpaper(wall: Path, no_smart: bool) -> None:
     wall_cache = extract_first_frame(wall) if is_animated(wall) else wall
 
     # Update files
-    wallpaper_path_path.parent.mkdir(parents=True, exist_ok=True)
-    wallpaper_path_path.write_text(str(wall))
     wallpaper_link_path.parent.mkdir(parents=True, exist_ok=True)
     wallpaper_link_path.unlink(missing_ok=True)
     try:
@@ -246,8 +245,11 @@ def set_wallpaper(wall: Path, no_smart: bool) -> None:
     scheme.update_colours()
     apply_colours(scheme.colours, scheme.mode)
 
-    # Run custom post-hook if configured
     cfg = get_config().get("wallpaper", {})
+    # Commit once required preparation succeeds. Post-hooks still see the new selection.
+    atomic_write(wallpaper_path_path, str(wall))
+
+    # Run custom post-hook if configured
     if post_hook := cfg.get("postHook"):
         subprocess.run(
             post_hook,
@@ -264,6 +266,8 @@ def set_wallpaper(wall: Path, no_smart: bool) -> None:
             },
             stderr=subprocess.DEVNULL,
         )
+
+    return wall
 
 
 def set_random(args: Namespace) -> None:

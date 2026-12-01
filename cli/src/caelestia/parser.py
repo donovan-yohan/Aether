@@ -112,6 +112,7 @@ def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
         "-r", "--random", nargs="?", const=wallpapers_dir, metavar="DIR", help="switch to a random wallpaper"
     )
     wallpaper_parser.add_argument("-f", "--file", help="the path to the wallpaper to switch to")
+    wallpaper_parser.add_argument("--commit-receipt", action="store_true", help=argparse.SUPPRESS)
     wallpaper_parser.add_argument("-n", "--no-filter", action="store_true", help="do not filter by size")
     wallpaper_parser.add_argument(
         "-t",

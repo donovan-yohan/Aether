@@ -1,15 +1,33 @@
-# Match Windows backgrounds to Aether
+# Windows backgrounds in Aether
 
-Open **Aether Settings → Wallpaper → Windows backgrounds**. Desktop and lock-screen sync are separate opt-ins and default to off. Turn on a target or press **Sync now** to publish the currently saved wallpaper. Later wallpaper choices update Windows after Aether commits them; previews, shell startup and live animation do not publish anything.
+Open **Aether Settings → Wallpaper → Windows backgrounds**. These controls set what Windows shows without Aether running; they do not capture apps, animation, or widgets.
 
-Windows shows the saved pictures without Aether running. Choose a different still for each physical display if it has its own art. Unassigned displays follow Aether's shared picture. If the shared wallpaper is a video, select a still for every display and the lock screen you sync. This feature does not capture apps or widgets. Per-display pictures require a single **native Windows virtual desktop**. AetherWM workspaces are separate and don't count against this limit.
+## Windows desktop
 
-The native Windows lock screen uses one still. Set Windows **Settings → Personalization → Lock screen** to **Picture** first. Aether won't change Spotlight or Slideshow mode, Windows sign-in settings, or the separate Aether lock overlay. The lock-screen still can follow the wallpaper or be selected separately.
+**Match the Windows desktop** is off by default. Turn it on, then press **Sync now** to apply the saved Aether wallpaper. A later wallpaper choice in Aether can update the Windows desktop after its save completes. Previews, startup, and changes merely observed on disk or mirrored from Ryogami do not publish automatically. Turning sync off leaves the last Windows desktop pictures in place.
 
-The settings are stored in `windows.json` as `syncWindowsDesktop`, `syncWindowsLockScreen`, `windowsDesktopStills` (a map keyed by Windows monitor device path), and `windowsLockStill`. `qs ipc call wallpaper windowsDisplays` prints the active monitor identities for local setup. Keep machine-specific IDs and image paths out of shared defaults. The engine keeps the published images in a local AetherShell data folder so Windows doesn't depend on a removable source volume.
+Choose a different still for any physical display. Unassigned displays follow Aether’s shared wallpaper. If the shared wallpaper is a video, choose a still for each display. Per-display pictures require one **native Windows virtual desktop**; AetherWM workspaces do not count toward that limit.
 
-Turning sync off leaves the last pictures in Windows. To change them afterward, use normal Windows Personalization. There is no service, new sign-in task, restart, or animation capture involved in this feature.
+For multiple native Windows desktops, use [Windows Settings → Personalization → Background](https://support.microsoft.com/en-us/windows/experience/personalization/change-the-desktop-background-in-windows). Select **Picture**, add the still if needed, then right-click it under **Recent images** and choose **Set for all desktops**. This sets a shared Windows picture, not per-monitor overrides. Aether does not automatically apply per-display stills across native virtual desktops.
+
+## Windows lock screen
+
+Set Windows **Settings → Personalization → Lock screen** to **Picture**, then select **Set Windows lock screen** in Aether. It uses the saved shared Aether still at the time you click, not a preview, monitor override, or unsaved fallback. Save a still in Aether first if the shared wallpaper is blank or a video. Desktop sync does not need to be on. Workspace switches and later wallpaper changes leave the Windows lock screen unchanged; select the action again to replace it.
+
+Aether requires Spotlight and Slideshow to be explicitly off, as [observed when Picture is selected in Windows 11 Settings](https://www.elevenforum.com/t/change-lock-screen-background-to-spotlight-picture-or-slideshow-in-windows-11.911/). Missing, inaccessible, malformed, or conflicting mode values are not treated as Picture. Aether does not switch modes, change sign-in settings, or alter the separate Aether lock overlay.
+
+Desktop preferences are stored in `windows.json` as `syncWindowsDesktop` and `windowsDesktopStills`. The still map is keyed by Windows monitor device path; `qs ipc call wallpaper windowsDisplays` prints the active monitor identities. The engine caches applied stills locally so Windows can reopen them without the original source volume.
 
 ## Verification
 
-Run `node --test tests/windows-background-sync/sync.test.mjs` to exercise the commit and target policy. On a Windows test profile, set both targets to distinct images, pick two distinct per-display stills, and close Aether. Read back the OS desktop assignments and use Win+L to inspect the Windows lock screen. Relaunch Aether and verify the live desktop takes over. Repeat with both switches off, Spotlight selected, and two native virtual desktops to check that their existing backgrounds are not replaced by the incompatible route.
+Host checks (no Windows settings writes):
+
+```sh
+node --test tests/windows-background-sync/*.test.mjs
+python3 tests/windows-background-sync/cli-host.py
+python3 tests/windows-background-sync/lock-host.py
+```
+
+These exercise the QML callbacks with controlled process/file/native boundaries, the CLI commit against disposable files, and the C++ lock-mode and setter boundaries with fixtures. They do not qualify the mounted Windows shell or actual Windows background effects.
+
+On an isolated Windows test profile, use distinct shared, preview, and per-display images. With desktop sync off, set the lock screen once in Picture mode and inspect it with Win+L. Switch workspaces and save another wallpaper; verify the lock still is unchanged. Check that blank/video wallpaper and Spotlight/Slideshow do not replace it. Separately enable desktop sync and verify per-display assignment with one native virtual desktop, refusal with two, and that the lock still is unchanged. The final Picture read is immediately before the setter, not an atomic transaction with Windows Settings.
