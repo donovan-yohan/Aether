@@ -475,6 +475,7 @@ impl WindowManager {
                 }
             }
             SocketMessage::InitialWorkspaceRule(identifier, ref id, monitor_idx, workspace_idx) => {
+                crate::hypr::check_numbered_workspace_slot(workspace_idx)?;
                 let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
                 let workspace_matching_rule = WorkspaceMatchingRule {
                     monitor_index: monitor_idx,
@@ -513,6 +514,7 @@ impl WindowManager {
                 }
             }
             SocketMessage::WorkspaceRule(identifier, ref id, monitor_idx, workspace_idx) => {
+                crate::hypr::check_numbered_workspace_slot(workspace_idx)?;
                 let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
                 let workspace_matching_rule = WorkspaceMatchingRule {
                     monitor_index: monitor_idx,
@@ -1257,9 +1259,23 @@ impl WindowManager {
                     self.focus_monitor(monitor_idx)?;
                 }
 
-                let mut can_close = false;
-
-                if let Some(monitor) = self.focused_monitor_mut() {
+                if crate::hypr::numbered_workspaces() {
+                    let m = self.focused_monitor_idx();
+                    if let Some(monitor) = self.focused_monitor() {
+                        let slot = monitor.focused_workspace_idx();
+                        if monitor.workspaces()[slot].member_windows().next().is_none()
+                            && !monitor.retains_numbered_workspace(m, slot)
+                            && !monitor.desktop_reveal.is_active()
+                            && !crate::hypr::launch_workspace::owns_numbered_workspace(&monitor.workspaces()[slot])
+                            && let Some(next) = (0..monitor.workspaces().len().min(crate::hypr::ipc::IDS_PER_MONITOR))
+                                .filter(|&other| other != slot && monitor.shows_numbered_workspace(m, other))
+                                .min_by_key(|&other| (other.abs_diff(slot), other))
+                        {
+                            self.focus_workspace(next)?;
+                        }
+                    }
+                } else if let Some(monitor) = self.focused_monitor_mut() {
+                    let mut can_close = false;
                     let focused_workspace_idx = monitor.focused_workspace_idx();
                     let next_focused_workspace_idx = focused_workspace_idx.saturating_sub(1);
 
@@ -1820,7 +1836,8 @@ impl WindowManager {
             }
             SocketMessage::ReplaceConfiguration(ref config) => {
                 // Check that this is a valid static config file first
-                if StaticConfig::read(config).is_ok() {
+                if let Ok(incoming) = StaticConfig::read(config) {
+                    incoming.check_numbered_workspace_capacity()?;
                     // Clear workspace rules; these will need to be replaced
                     WORKSPACE_MATCHING_RULES.lock().clear();
                     // Pause so that restored windows come to the foreground from all workspaces
@@ -2402,6 +2419,9 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
                 theme_manager::send_notification(*theme.clone());
             }
             SocketMessage::ApplyState(ref state) => {
+                if crate::hypr::numbered_workspaces() && state.monitors.elements().iter().any(|monitor| !monitor.fits_numbered_workspaces()) {
+                    eyre::bail!("state not applied: workspace routes exceed numbered mode capacity");
+                }
                 self.apply_state(state.clone());
             }
             // Deprecated commands
@@ -2409,7 +2429,7 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
             | SocketMessage::IdentifyBorderOverflowApplication(_, _) => {}
         };
 
-        if !matches!(message, SocketMessage::ToggleDesktop) {
+        if crate::hypr::numbered_workspaces() || !matches!(message, SocketMessage::ToggleDesktop) {
             self.tidy_dynamic_workspaces();
         }
 

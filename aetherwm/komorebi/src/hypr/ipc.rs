@@ -91,6 +91,7 @@ pub struct Monitor {
     pub reserved: [i64; 4],
     pub focused_workspace: usize,
     pub workspace_names: Vec<Option<String>>,
+    numbered_slots: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -137,6 +138,7 @@ impl Model {
                 reserved: [wl - x, wt - y, (x + w) - (wl + ww), (y + h) - (wt + wh)],
                 focused_workspace: focused_ws,
                 workspace_names: workspaces.iter().map(|ws| ws["name"].as_str().map(str::to_string)).collect(),
+                numbered_slots: None,
             });
             for (w_idx, ws) in workspaces.iter().enumerate() {
                 let push = |win: &Value, floating: bool, fullscreen: bool, model: &mut Model| {
@@ -214,6 +216,18 @@ impl Model {
         model
     }
 
+    fn from_wm_state(state: &State) -> Self {
+        let mut model = Self::from_state(&serde_json::to_value(state).unwrap_or_default());
+        if super::numbered_workspaces() {
+            for (m, monitor) in model.monitors.iter_mut().enumerate() {
+                let source = &state.monitors.elements()[m];
+                monitor.numbered_slots = Some((0..source.workspaces().len().min(IDS_PER_MONITOR))
+                    .filter(|&slot| source.shows_numbered_workspace(m, slot)).collect());
+            }
+        }
+        model
+    }
+
     pub fn ws_name(&self, monitor: usize, workspace: usize) -> String {
         self.monitors
             .get(monitor)
@@ -230,7 +244,12 @@ impl Model {
         let mut out = Vec::new();
         for (m, monitor) in self.monitors.iter().enumerate() {
             for w in 0..monitor.workspace_names.len() {
-                if w == monitor.focused_workspace || self.clients.iter().any(|c| c.monitor == m && c.workspace == w) {
+                let shown = match &monitor.numbered_slots {
+                    Some(slots) if w < IDS_PER_MONITOR => slots.contains(&w),
+                    Some(_) => continue,
+                    None => w == monitor.focused_workspace,
+                };
+                if shown || self.clients.iter().any(|c| c.monitor == m && c.workspace == w) {
                     out.push((m, w));
                 }
             }
@@ -588,7 +607,7 @@ fn current_model() -> Model {
     match wm {
         Some(wm) => {
             let state = { State::from(&*wm.lock()) };
-            Model::from_state(&serde_json::to_value(&state).unwrap_or_default())
+            Model::from_wm_state(&state)
         }
         None => LAST.lock().clone().unwrap_or_default(),
     }
@@ -599,7 +618,7 @@ pub fn on_state(state: &State) {
     if !STARTED.load(Ordering::SeqCst) {
         return;
     }
-    let model = Model::from_state(&serde_json::to_value(state).unwrap_or_default());
+    let model = Model::from_wm_state(state);
     let mut last = LAST.lock();
     if let Some(old) = last.as_ref() {
         for client in &model.clients {
@@ -619,6 +638,12 @@ pub fn on_state(state: &State) {
     *last = Some(model);
     drop(last);
     broadcast(&events);
+}
+
+pub(crate) fn with_overview_wm(apply: impl FnOnce(&mut WindowManager) -> bool) -> bool {
+    let Some(wm) = WM.lock().clone() else { return false };
+    let Some(mut wm) = wm.try_lock_for(std::time::Duration::from_secs(1)) else { return false };
+    !wm.is_paused && super::numbered_workspaces() && apply(&mut wm)
 }
 
 pub fn start(wm: Arc<Mutex<WindowManager>>) {
@@ -688,16 +713,18 @@ pub fn handle_request(request: &str) -> String {
             }
         }
         "getoption" => {
-            let conf = super::load_config();
-            match conf.get(args) {
+            match super::accepted_option(args) {
                 Some(v) => out(json!({ "option": args, "str": v, "int": v.trim().parse::<i64>().unwrap_or(0), "float": v.trim().parse::<f64>().unwrap_or(0.0), "set": true }), format!("str: {v}\nset: true\n")),
                 None => out(json!({ "option": args, "set": false }), "no such option\n".into()),
             }
         }
         "binds" => {
-            let conf = super::load_config();
-            let list: Vec<Value> = conf
-                .binds
+            let binds = if super::numbered_workspaces() {
+                super::binds::current_binds()
+            } else {
+                super::CONFIGURED_BINDS.lock().clone()
+            };
+            let list: Vec<Value> = binds
                 .iter()
                 .map(|b| {
                     let mut mask = 0;
@@ -711,69 +738,34 @@ pub fn handle_request(request: &str) -> String {
                             "description": b.description.clone().unwrap_or_default(), "dispatcher": b.dispatcher, "arg": b.arg })
                 })
                 .collect();
-            out(Value::Array(list), format!("{} binds\n", conf.binds.len()))
+            out(Value::Array(list), format!("{} binds\n", binds.len()))
         }
         "version" => out(
             json!({ "branch": "aether", "commit": "komorebi-fork", "version": "0.50.0", "dirty": false, "commit_message": "Hyprland on Windows (Aether)", "commit_date": "", "tag": "v0.50.0", "commits": "0", "buildAquamarine": "", "flags": [] }),
             "AetherWM (Aether's window manager, based on komorebi) - Hyprland IPC v0.50 compatible\n".into(),
         ),
         "reload" => {
-            if let Some(wm) = WM.lock().clone() {
-                std::thread::spawn(move || super::reload(&wm));
+            let manager = WM.lock().clone();
+            if let Some(wm) = manager {
+                match super::reload(&wm) {
+                    Ok(()) => "ok".into(),
+                    Err(error) => {
+                        tracing::warn!(%error, "hypr: reload refused");
+                        format!("error: {error}")
+                    }
+                }
+            } else {
+                "no window manager".into()
             }
-            "ok".into()
         }
         "keyword" => {
-            // a keyword is a one-line config: the same path as hyprland.conf (gaps, borders, colours, layout, binds)
             let (key, value) = args.split_once(char::is_whitespace).map_or((args, ""), |(k, v)| (k.trim(), v.trim()));
-            let conf = super::conf::HyprConf::parse_str(&format!("{key} = {value}"), &super::config_path());
-            if key == "animations:enabled" {
-                *super::looks::ANIM_OVERRIDE.lock().unwrap() = conf.get_bool(key);
-            }
-            if !conf.window_rules.is_empty() {
-                super::rules::add_rules(&conf.window_rules);
-                return "ok".into();
-            }
-            if !conf.binds.is_empty() {
-                let mut all: Vec<super::conf::Bind> = super::binds::current_binds();
-                all.extend(conf.binds.iter().cloned());
-                super::binds::set_binds(&all);
-                return "ok".into();
-            }
-            match WM.lock().clone() {
-                Some(wm) => {
-                    let workspaces: Vec<(usize, usize)> = {
-                        let wm = wm.lock();
-                        wm.monitors().iter().enumerate().flat_map(|(m, mon)| (0..mon.workspaces().len()).map(move |w| (m, w))).collect()
-                    };
-                    let messages = super::apply_messages(&conf, &workspaces);
-                    let layout_keyword = key.starts_with("general:layout") || key.starts_with("master:") || key.starts_with("dwindle:");
-                    if messages.is_empty() && !layout_keyword && !key.starts_with("animation") && !key.starts_with("bezier") && !key.starts_with("decoration:") {
-                        tracing::info!("hypr ipc: keyword {key} is not applied at runtime yet");
-                    }
-                    for message in messages {
-                        let _ = crate::process_command::run_command(&wm, message);
-                    }
-                    if layout_keyword {
-                        // master:/dwindle: options need the layout too: take it from the file unless this sets it
-                        let mut full = super::load_config();
-                        for (k, v) in &conf.options {
-                            full.options.insert(k.clone(), v.clone());
-                        }
-                        super::apply_layouts(&wm, &full);
-                    }
-                    // animations / beziers / decoration: the looks again, with this keyword on top of the file
-                    if key.starts_with("animation") || key.starts_with("bezier") || key.starts_with("decoration:") || key.starts_with("general:col") || key.starts_with("aether:") {
-                        let mut full = super::load_config();
-                        for (k, v) in &conf.options {
-                            full.options.insert(k.clone(), v.clone());
-                        }
-                        full.beziers.extend(conf.beziers.iter().cloned());
-                        full.animations.extend(conf.animations.iter().cloned());
-                        super::looks::apply(&wm, &full);
-                    }
-                    "ok".into()
-                }
+            let manager = WM.lock().clone();
+            match manager {
+                Some(wm) => match super::apply_keyword(&wm, key, value) {
+                    Ok(()) => "ok".into(),
+                    Err(error) => format!("error: {error}"),
+                },
                 None => "no window manager".into(),
             }
         }

@@ -101,6 +101,11 @@ pub fn display_change_in_progress(grace_period: std::time::Duration) -> bool {
     (now - last) < grace_period.as_millis() as i64
 }
 
+/// Called with the WM lock, matching the reconciliator's WM -> cache order.
+pub(crate) fn cached_monitors_fit_numbered_workspaces() -> bool {
+    MONITOR_CACHE.get().is_none_or(|cache| cache.lock().values().all(Monitor::fits_numbered_workspaces))
+}
+
 pub fn insert_in_monitor_cache(serial_or_device_id: &str, monitor: Monitor) {
     let dip = DISPLAY_INDEX_PREFERENCES.read();
     let mut dip_ids = dip.values();

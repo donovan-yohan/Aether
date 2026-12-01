@@ -225,6 +225,9 @@ impl WindowManager {
     /* WM_POLICY */
 }
 mod hypr {
+    fn numbered_workspaces() -> bool { false }
+    macro_rules! slot_bail { ($($t:tt)*) => { return Err("workspace number out of range") }; }
+    /* WORKSPACE_SLOT_CHECK */
     pub mod special {
         pub fn overlays_monitor(_: usize, _: isize) -> bool {
             false
@@ -236,7 +239,7 @@ mod hypr {
             use std::sync::{Mutex, MutexGuard};
 
             struct Location { workspace: u64 }
-            struct Lease { temporary: Location }
+            struct Lease { temporary: Location, origin: Location }
             struct Running { lease: Lease }
             struct Active(Mutex<Vec<Running>>);
             impl Active {
@@ -246,7 +249,9 @@ mod hypr {
 
             pub(crate) fn reserve(ws: &mut Workspace) {
                 let workspace = ws.launch_identity.capture().unwrap().get();
-                ACTIVE.lock().push(Running { lease: Lease { temporary: Location { workspace } } });
+                ACTIVE.lock().push(Running { lease: Lease {
+                    temporary: Location { workspace }, origin: Location { workspace: 0 },
+                } });
             }
             pub(crate) fn clear() { ACTIVE.lock().clear(); }
             /* LAUNCHER_RESERVATION */

@@ -51,7 +51,11 @@ mod special {
     pub fn canvas_snapshot() -> (Vec<isize>, Option<(usize, usize)>) { (vec![28], crate::CANVAS.get()) }
     pub fn with_canvas_selection<T>(f: impl FnOnce(Option<(usize, usize)>) -> T) -> T { f(crate::CANVAS.get()) }
 }
-mod hypr { pub mod launch_workspace {
+mod hypr {
+    // This predates numbered mode; the launcher custody traces are off-mode controls.
+    pub fn numbered_workspaces() -> bool { false }
+    pub fn check_numbered_workspace_slot(_: usize) -> crate::Result<()> { Ok(()) }
+    pub mod launch_workspace {
     #[cfg(retirement_probe)] pub(crate) use crate::{Retirement, prod::apply_retirement, retirement::wake_retirements};
     pub fn navigation_changed() { crate::EPOCH.update(|e| e + 1); }
 } }
@@ -163,6 +167,7 @@ impl Monitor {
 }
 struct WindowManager { monitors: Ring<Monitor>, is_paused: bool, mouse_follows_focus: bool, known_hwnds: HashMap<isize,(usize,usize)> }
 impl WindowManager {
+    fn tidy_dynamic_workspaces(&mut self) { unreachable!("numbered workspaces disabled in this fixture") }
     fn focused_monitor_idx(&self) -> usize { self.monitors.focused_idx() }
     fn focused_monitor(&self) -> Option<&Monitor> { self.monitors().get(self.focused_monitor_idx()) }
     fn focused_monitor_mut(&mut self) -> Option<&mut Monitor> { let idx = self.focused_monitor_idx(); self.monitors_mut().get_mut(idx) }

@@ -316,9 +316,9 @@ fn modifier_bit(vk: u32) -> u8 {
 /// Hyprland key name (xkb keysym) -> Windows virtual key
 pub fn vk_for(name: &str) -> Option<u32> {
     let n = name.trim();
-    if let Some(code) = n.strip_prefix("code:") {
+    if n.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("code:")) {
         // xkb keycode = evdev code + 8; evdev codes are PC scancodes for the main block
-        let code: u32 = code.trim().parse().ok()?;
+        let code: u32 = n[5..].trim().parse().ok()?;
         let vk = unsafe { MapVirtualKeyW(code.checked_sub(8)?, MAPVK_VSC_TO_VK) };
         return (vk != 0).then_some(vk);
     }
@@ -410,6 +410,10 @@ pub const RESERVED_SUPER_KEYS: &[&str] = &["L"];
 /// `alt_too`: every SUPER bind also works with ALT instead (unless that ALT combo is bound already), so ALT can be
 /// the main modifier while SUPER keeps working - and SUPER+L, which Windows keeps for locking, gets a usable ALT+L.
 pub fn with_alt_variants(binds: &[Bind]) -> Vec<Bind> {
+    alt_variants(binds, false)
+}
+
+pub(super) fn alt_variants(binds: &[Bind], numbered: bool) -> Vec<Bind> {
     let mut out: Vec<Bind> = binds.to_vec();
     for bind in binds {
         if !bind.mods.sup || bind.mods.alt {
@@ -421,7 +425,17 @@ pub fn with_alt_variants(binds: &[Bind]) -> Vec<Bind> {
         let taken = binds.iter().any(|b| {
             b.key.eq_ignore_ascii_case(&alt.key) && b.mods == alt.mods && b.submap == alt.submap && b.flags.release == alt.flags.release
         });
-        if !taken {
+        let numbered_taken = numbered
+            && alt.submap.is_none()
+            && mod_bits(&alt.mods) == ALT
+            && trigger_for(&alt.key).is_some_and(|trigger| {
+                matches!(trigger, Trigger::Key(0x30..=0x39)) && binds.iter().any(|b| {
+                    b.submap.is_none()
+                        && (b.flags.ignore_mods || mod_bits(&b.mods) == ALT)
+                        && trigger_for(&b.key) == Some(trigger)
+                })
+            });
+        if !taken && !numbered_taken {
             out.push(alt);
         }
     }
@@ -429,7 +443,7 @@ pub fn with_alt_variants(binds: &[Bind]) -> Vec<Bind> {
 }
 
 /// Replaces the bind table (config load / reload). Returns the keys that could not be understood.
-pub fn set_binds(binds: &[Bind]) -> Vec<String> {
+pub fn set_binds(binds: &[Bind], numbered: bool) -> Vec<String> {
     let mut table = Vec::new();
     let mut unknown = Vec::new();
     for bind in binds {
@@ -439,6 +453,31 @@ pub fn set_binds(binds: &[Bind]) -> Vec<String> {
         match trigger_for(&bind.key) {
             Some(trigger) => table.push(Compiled { trigger, mods: mod_bits(&bind.mods), bind: bind.clone() }),
             None => unknown.push(bind.key.clone()),
+        }
+    }
+    if numbered {
+        for number in 1..=super::ipc::IDS_PER_MONITOR {
+            let vk = 0x30 + (number % 10) as u32;
+            let trigger = Trigger::Key(vk);
+            // A release-only or non-consuming explicit binding owns the chord, too.
+            if table.iter().any(|c| {
+                c.trigger == trigger
+                    && c.bind.submap.is_none()
+                    && (c.mods == ALT || c.bind.flags.ignore_mods)
+            }) {
+                continue;
+            }
+            table.push(Compiled {
+                trigger,
+                mods: ALT,
+                bind: Bind {
+                    mods: Mods { alt: true, ..Mods::default() },
+                    key: (vk as u8 as char).to_string(),
+                    dispatcher: "workspace".into(),
+                    arg: number.to_string(),
+                    ..Bind::default()
+                },
+            });
         }
     }
     *TABLE.write() = table;
@@ -1107,7 +1146,7 @@ bind = SUPER ALT, X, exec, b
             "$mainMod = SUPER\nbind = $mainMod, Return, exec, wt.exe\nbind = $mainMod CTRL, left, resizeactive, -40 0\nbindm = $mainMod, mouse:272, movewindow\nbind = $mainMod, S, togglespecialworkspace, magic\n",
             std::path::Path::new("."),
         );
-        assert!(set_binds(&conf.binds).is_empty());
+        assert!(set_binds(&conf.binds, false).is_empty());
         let table = TABLE.read();
         assert_eq!(table.len(), 4);
         assert_eq!(table[1].mods, SUPER | CTRL);

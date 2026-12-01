@@ -1739,8 +1739,13 @@ impl WindowManager {
         move_direction: Option<OperationDirection>,
         selected_rule_hwnd: Option<isize>,
     ) -> eyre::Result<()> {
+        if let Some(slot) = workspace_idx {
+            crate::hypr::check_numbered_workspace_slot(slot)?;
+        }
         self.handle_unmanaged_window_behaviour()?;
-        if selected_rule_hwnd.is_some() && self.monitors().get(monitor_idx).is_none() {
+        if (selected_rule_hwnd.is_some() || crate::hypr::numbered_workspaces())
+            && self.monitors().get(monitor_idx).is_none()
+        {
             bail!("there is no target monitor");
         }
 
@@ -1907,6 +1912,12 @@ impl WindowManager {
     /// adds one when the last fills up, and drops extra empty unnamed ones at the end that are not focused
     /// (named workspaces come from the config and are never dropped).
     pub fn tidy_dynamic_workspaces(&mut self) {
+        if crate::hypr::numbered_workspaces() {
+            for (m, monitor) in self.monitors_mut().iter_mut().enumerate() {
+                monitor.settle_numbered_workspaces(m);
+            }
+            return;
+        }
         if !crate::DYNAMIC_WORKSPACES.load(Ordering::SeqCst) {
             return;
         }
@@ -1950,6 +1961,9 @@ impl WindowManager {
     #[tracing::instrument(skip(self))]
     pub fn move_workspace_to_monitor(&mut self, idx: usize) -> eyre::Result<()> {
         tracing::info!("moving workspace");
+        if crate::hypr::numbered_workspaces() {
+            bail!("moving a whole workspace would renumber slots; move its windows instead");
+        }
         let mouse_follows_focus = self.mouse_follows_focus;
         let offset = self.work_area_offset;
         let workspace = self
@@ -3735,7 +3749,13 @@ impl WindowManager {
             .get_mut(monitor_idx)
             .ok_or_eyre("there is no monitor")?;
 
+        if let Some(slot) = workspace_count.checked_sub(1) {
+            crate::hypr::check_numbered_workspace_slot(slot)?;
+        }
         monitor.ensure_workspace_count(workspace_count);
+        for workspace in monitor.workspaces_mut().iter_mut().take(workspace_count) {
+            workspace.numbered_persistent = true;
+        }
 
         Ok(())
     }
@@ -3753,6 +3773,9 @@ impl WindowManager {
             .get_mut(monitor_idx)
             .ok_or_eyre("there is no monitor")?;
 
+        if let Some(slot) = names.len().checked_sub(1) {
+            crate::hypr::check_numbered_workspace_slot(slot)?;
+        }
         monitor.ensure_workspace_count(names.len());
 
         for (workspace_idx, name) in names.iter().enumerate() {
@@ -4294,7 +4317,11 @@ impl WindowManager {
         self.focused_monitor_mut()
             .ok_or_eyre("there is no workspace")?
             .focus_workspace(idx)?;
-        self.load_selected_workspace()
+        let result = self.load_selected_workspace();
+        if crate::hypr::numbered_workspaces() {
+            self.tidy_dynamic_workspaces();
+        }
+        result
     }
 
     // Publish the actual selection, including an inverse that must neither allocate nor focus a HWND.
@@ -4358,6 +4385,9 @@ impl WindowManager {
             .ok_or_eyre("there is no workspace")?;
 
         monitor.focus_workspace(monitor.new_workspace_idx())?;
+        if let Some(workspace) = monitor.focused_workspace_mut() {
+            workspace.numbered_persistent = true;
+        }
         monitor.load_focused_workspace(mouse_follows_focus)?;
 
         self.update_focused_workspace(self.mouse_follows_focus, false)

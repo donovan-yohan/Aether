@@ -119,6 +119,7 @@ pub struct WorkspaceView {
     pub windows: Vec<WindowView>,
     pub focused: Option<isize>,
     route: Option<WorkspaceRoute>,
+    numbered_selection: Option<WorkspaceRoute>,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +130,7 @@ pub struct MonitorView {
     pub work_area: Rect,
     pub focused_workspace: usize,
     pub workspaces: Vec<WorkspaceView>,
+    numbered: bool,
 }
 
 enum Job {
@@ -187,6 +189,10 @@ fn accepts_drop(workspace: &Workspace) -> bool {
 
 impl WorkspaceRoute {
     fn resolve(self, wm: &WindowManager) -> Option<(usize, usize)> {
+        self.resolve_live(wm, true)
+    }
+
+    fn resolve_live(self, wm: &WindowManager, for_drop: bool) -> Option<(usize, usize)> {
         let m = unique_monitor_index(wm.monitors().iter().map(|monitor| monitor.id), self.monitor)?;
         let monitor = &wm.monitors()[m];
         if monitor.desktop_reveal.is_active()
@@ -195,11 +201,38 @@ impl WorkspaceRoute {
         {
             return None;
         }
-        let w = monitor.workspaces().iter().position(|workspace| {
-            workspace.drag_route_identity.get() == Some(self.identity) && accepts_drop(workspace)
+        let numbered = crate::hypr::numbered_workspaces();
+        let w = monitor.workspaces().iter().enumerate().position(|(w, workspace)| {
+            let identity = if numbered {
+                if !monitor.shows_numbered_workspace(m, w) {
+                    return false;
+                }
+                workspace.numbered_overview_identity.get()
+            } else {
+                workspace.drag_route_identity.get()
+            };
+            identity == Some(self.identity) && (!for_drop || accepts_drop(workspace))
         })?;
         Some((m, w))
     }
+}
+
+fn select_numbered_workspace(route: WorkspaceRoute, window: Option<isize>) -> bool {
+    crate::hypr::ipc::with_overview_wm(|wm| {
+        let Some((m, slot)) = route.resolve_live(wm, false) else { return false };
+        if wm.process_command(SocketMessage::FocusMonitorWorkspaceNumber(m, slot), std::io::sink()).is_err() {
+            return false;
+        }
+        if wm.focused_monitor_idx() != m || wm.monitors()[m].focused_workspace_idx() != slot {
+            return false;
+        }
+        if let Some(hwnd) = window
+            && wm.monitors()[m].workspaces()[slot].contains_window(hwnd)
+        {
+            unsafe { let _ = SetForegroundWindow(HWND(hwnd as _)); }
+        }
+        true
+    })
 }
 
 /// Apply one release under the WM lock, after revalidating both live workspace incarnations.
@@ -318,6 +351,7 @@ pub fn toggle(wm: &mut WindowManager) {
 
 fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
     let mut monitors = vec![];
+    let numbered = crate::hypr::numbered_workspaces();
     let focused_monitor = wm.monitors.focused_idx();
     for (m_idx, monitor) in wm.monitors.elements_mut().iter_mut().enumerate() {
         let work_area = monitor.work_area_size;
@@ -327,12 +361,18 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
             || crate::hypr::special::overlays_monitor(m_idx, monitor_id)
             || crate::animation::workspace::is_switching_workspace(monitor_id);
         let mut workspaces = vec![];
+        let visible_slots: Vec<_> = (0..monitor.workspaces().len())
+            .filter(|&slot| !numbered || monitor.shows_numbered_workspace(m_idx, slot))
+            .collect();
+        let focused_card = visible_slots.iter().position(|&slot| slot == focused_workspace).unwrap_or_default();
 
-        for (idx, workspace) in monitor.workspaces_mut().iter_mut().enumerate() {
+        for idx in visible_slots {
+            let workspace = &mut monitor.workspaces_mut()[idx];
             let shown = idx == focused_workspace;
-            let route = if !blocked && accepts_drop(workspace) {
-                workspace
-                    .drag_route_identity
+            let drop_allowed = !blocked && accepts_drop(workspace);
+            let selection = if !blocked && (numbered || drop_allowed) {
+                let identity = if numbered { &mut workspace.numbered_overview_identity } else { &mut workspace.drag_route_identity };
+                identity
                     .capture()
                     .map(|identity| WorkspaceRoute {
                         monitor: monitor_id,
@@ -341,6 +381,7 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
             } else {
                 None
             };
+            let route = selection.filter(|_| drop_allowed);
             let mut windows = vec![];
 
             let tiles = workspace.containers().len();
@@ -406,6 +447,7 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
                 windows,
                 focused,
                 route,
+                numbered_selection: selection.filter(|_| numbered),
             });
         }
 
@@ -413,8 +455,9 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
             focused: m_idx == focused_monitor,
             size: monitor.size,
             work_area,
-            focused_workspace,
+            focused_workspace: focused_card,
             workspaces,
+            numbered,
         });
     }
     monitors
@@ -1349,9 +1392,18 @@ fn run(receiver: Receiver<Job>) {
         }
 
         // switch underneath the overlay, then zoom into the chosen workspace
-        if let Some((m, ws, _)) = chosen {
-            send(&SocketMessage::FocusMonitorWorkspaceNumber(m, ws));
-            screens[m].zoom_into = ws;
+        if let Some((m, card, window)) = chosen {
+            if screens[m].view.numbered {
+                if screens[m].view.workspaces[card].numbered_selection.is_some_and(|route| select_numbered_workspace(route, window)) {
+                    screens[m].zoom_into = card;
+                }
+                chosen = None; // the validated route already handled foreground
+            } else if !crate::hypr::numbered_workspaces() {
+                send(&SocketMessage::FocusMonitorWorkspaceNumber(m, card));
+                screens[m].zoom_into = card;
+            } else {
+                chosen = None;
+            }
         }
         animate(&screens, false);
         if let Some((_, _, Some(hwnd))) = chosen {
@@ -1626,6 +1678,7 @@ mod drop_tests {
             windows: vec![],
             focused: None,
             route: Some(route),
+            numbered_selection: None,
         };
         let screen = Screen {
             overlay: -7,
@@ -1635,6 +1688,7 @@ mod drop_tests {
                 work_area: area,
                 focused_workspace: 0,
                 workspaces: vec![card(source), card(target)],
+                numbered: false,
             },
             tiles: vec![
                 RECT {

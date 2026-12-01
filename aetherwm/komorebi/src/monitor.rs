@@ -389,6 +389,69 @@ impl Monitor {
         }
     }
 
+    pub(crate) fn retains_numbered_workspace(&self, monitor_index: usize, slot: usize) -> bool {
+        let workspace = &self.workspaces()[slot];
+        workspace.numbered_persistent
+            || workspace.workspace_config.is_some()
+            || workspace.name.is_some()
+            || self.workspace_names.contains_key(&slot)
+            || (slot < crate::hypr::ipc::IDS_PER_MONITOR
+                && crate::hypr::rules::has_workspace_rule(crate::hypr::ipc::workspace_id(monitor_index, slot)))
+    }
+
+    pub(crate) fn shows_numbered_workspace(&self, monitor_index: usize, slot: usize) -> bool {
+        slot == self.focused_workspace_idx()
+            || self.workspaces()[slot].member_windows().next().is_some()
+            || self.retains_numbered_workspace(monitor_index, slot)
+    }
+
+    pub(crate) fn fits_numbered_workspaces(&self) -> bool {
+        let cap = crate::hypr::ipc::IDS_PER_MONITOR;
+        // An empty legacy tail can still have an independently configured route.
+        self.workspaces().len() <= cap
+            && self.focused_workspace_idx() < cap
+            && self.last_focused_workspace.is_none_or(|slot| slot < cap)
+            && self.workspace_names.keys().all(|&slot| slot < cap)
+    }
+
+    /// Admission for a temporary owner, not ordinary numbered navigation.
+    /// The caller serializes selection with this check using the WM lock.
+    pub(crate) fn numbered_temporary_workspace_available(&self, monitor_index: usize, slot: usize) -> bool {
+        slot < crate::hypr::ipc::IDS_PER_MONITOR
+            && slot != self.focused_workspace_idx()
+            && Some(slot) != self.last_focused_workspace
+            && !self.workspace_names.contains_key(&slot)
+            && self.workspaces().get(slot).is_none_or(|workspace| {
+                workspace.is_empty()
+                    && !self.retains_numbered_workspace(monitor_index, slot)
+                    && !crate::hypr::launch_workspace::owns_numbered_workspace(workspace)
+            })
+            && !crate::hypr::rules::has_workspace_rule(crate::hypr::ipc::workspace_id(monitor_index, slot))
+            && !crate::WORKSPACE_MATCHING_RULES.lock().iter().any(|rule| {
+                rule.monitor_index == monitor_index && rule.workspace_index == slot
+            })
+            && !self.desktop_reveal.is_active()
+            && !crate::hypr::special::overlays_monitor(monitor_index, self.id)
+            && !crate::animation::workspace::is_switching_workspace(self.id)
+    }
+
+    pub(crate) fn settle_numbered_workspaces(&mut self, monitor_index: usize) {
+        let presentation_owned = self.desktop_reveal.is_active()
+            || crate::hypr::special::overlays_monitor(monitor_index, self.id)
+            || crate::animation::workspace::is_switching_workspace(self.id);
+        for slot in 0..self.workspaces().len().min(crate::hypr::ipc::IDS_PER_MONITOR) {
+            if !self.shows_numbered_workspace(monitor_index, slot) {
+                let workspace = &mut self.workspaces_mut()[slot];
+                workspace.numbered_overview_identity = Default::default();
+                if !presentation_owned
+                    && !crate::hypr::launch_workspace::owns_numbered_workspace(workspace)
+                {
+                    workspace.retire_numbered_workspace();
+                }
+            }
+        }
+    }
+
     pub fn remove_workspaces(&mut self) -> VecDeque<Workspace> {
         self.workspaces_mut().drain(..).collect()
     }
@@ -410,6 +473,7 @@ impl Monitor {
         direction: Option<OperationDirection>,
         selected_rule_hwnd: Option<isize>,
     ) -> eyre::Result<()> {
+        crate::hypr::check_numbered_workspace_slot(target_workspace_idx)?;
         let workspace = self
             .focused_workspace_mut()
             .ok_or_eyre("there is no workspace")?;
@@ -490,6 +554,7 @@ impl Monitor {
     #[tracing::instrument(skip(self))]
     pub fn focus_workspace(&mut self, idx: usize) -> eyre::Result<()> {
         tracing::info!("focusing workspace");
+        crate::hypr::check_numbered_workspace_slot(idx)?;
         crate::desktop_reveal::note_app_input();
         if self.focused_workspace_idx() != idx {
             crate::desktop_reveal::route_changed();

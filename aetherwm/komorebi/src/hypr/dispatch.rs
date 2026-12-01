@@ -91,14 +91,21 @@ fn workspace_messages(arg: &str, mode: WorkspaceMode) -> Option<Vec<SocketMessag
     // relative: "+1", "-1", "e+1", "r-1", "m+1" (all treated as next/previous on this monitor for now)
     let relative = arg.trim_start_matches(['e', 'r', 'm']);
     if let Some(step) = relative.strip_prefix('+').and_then(|n| n.parse::<usize>().ok()) {
+        if super::numbered_workspaces() && step > super::ipc::IDS_PER_MONITOR {
+            return None;
+        }
         return Some(cycle(CycleDirection::Next, step, mode));
     }
     if let Some(step) = relative.strip_prefix('-').and_then(|n| n.parse::<usize>().ok()) {
+        if super::numbered_workspaces() && step > super::ipc::IDS_PER_MONITOR {
+            return None;
+        }
         return Some(cycle(CycleDirection::Previous, step, mode));
     }
     // absolute: "3" (Hyprland numbers start at 1)
     let number = arg.parse::<usize>().ok().filter(|n| *n >= 1)?;
     let index = number - 1;
+    super::check_numbered_workspace_slot(index).ok()?;
     Some(vec![match mode {
         WorkspaceMode::Focus => SocketMessage::FocusWorkspaceNumber(index),
         WorkspaceMode::Move => SocketMessage::MoveContainerToWorkspaceNumber(index),

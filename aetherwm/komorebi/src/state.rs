@@ -245,6 +245,8 @@ impl From<&WindowManager> for State {
                         .iter()
                         .map(|workspace| Workspace {
                             name: workspace.name.clone(),
+                            numbered_persistent: workspace.numbered_persistent || workspace.workspace_config.is_some(),
+                            numbered_overview_identity: Default::default(),
                             drag_route_identity: Default::default(),
                             launch_identity: Default::default(),
                             containers: workspace.containers.clone(),
