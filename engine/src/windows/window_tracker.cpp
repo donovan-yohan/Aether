@@ -317,6 +317,7 @@ void TrackedWindow::refreshState() {
 	this->bMinimized = minimized;
 	this->bMaximized = maximized;
 	this->bFullscreen = fullscreen;
+	this->bVisibleFullscreen = fullscreen && IsWindowVisible(this->mHwnd) && isShown(this->mHwnd);
 	this->bScreen = screen;
 
 	if (screen != nullptr && rects.valid) {
@@ -603,10 +604,15 @@ void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time) {
 	case EVENT_OBJECT_HIDE:
 		if (!tracked) return;
 		this->dirty[hwnd].eligibility = true;
+		this->dirty[hwnd].state = true;
 		break;
 	case EVENT_OBJECT_SHOW:
-		if (tracked) this->dirty[hwnd].eligibility = true;
-		else this->candidates.insert(hwnd);
+		if (tracked) {
+			this->dirty[hwnd].eligibility = true;
+			this->dirty[hwnd].state = true;
+		} else {
+			this->candidates.insert(hwnd);
+		}
 		break;
 	case EVENT_OBJECT_NAMECHANGE:
 		if (tracked) this->dirty[hwnd].title = true;

@@ -94,8 +94,27 @@ Singleton {
     }
 
     function hasFullscreenOn(workspace: HyprlandWorkspace, monitor: HyprlandMonitor): bool {
-        // On Windows, an unmanaged window can be listed on the focused workspace of another display.
-        return !!monitor && (workspace?.toplevels.values.some(t => t.monitor === monitor && t.lastIpcObject.fullscreen > 1) ?? false);
+        if (!monitor)
+            return false;
+
+        if (Qt.platform.os === "windows") {
+            // The workspace of an unassigned HWND is only a focus fallback. Its visible surface
+            // belongs to the physical display's normal workspace, not to the focused workspace.
+            const normal = workspace === monitor.activeWorkspace;
+            return root.toplevels.values.some(t => t.monitor === monitor && t.lastIpcObject.visibleFullscreen
+                && (t.lastIpcObject.workspaceFallback ? normal : !!workspace && t.workspace === workspace));
+        }
+
+        return workspace?.toplevels.values.some(t => t.monitor === monitor && t.lastIpcObject.fullscreen > 1) ?? false;
+    }
+
+    function hasFullscreenOnSelectedWorkspace(monitor: HyprlandMonitor): bool {
+        const specialName = monitor?.lastIpcObject.specialWorkspace?.name;
+        if (specialName) {
+            const special = root.workspaces.values.find(ws => ws.name === specialName);
+            return !!special && root.hasFullscreenOn(special, monitor);
+        }
+        return root.hasFullscreenOn(monitor?.activeWorkspace ?? null, monitor);
     }
 
     function trimWsName(name: string): string {
