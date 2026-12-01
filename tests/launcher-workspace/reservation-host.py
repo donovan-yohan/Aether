@@ -40,7 +40,8 @@ sections = {
     'MANAGER_WORKSPACE': cut('window_manager.rs', '    pub fn focus_workspace(', '    #[tracing::instrument(skip(self))]\n    pub fn monitor_workspace_index_by_name('),
     'MONITOR_LOAD': cut('monitor.rs', '    pub fn load_focused_workspace(', '    /// Updates the `globals` field of all workspaces'),
     'MONITOR_FOCUS': cut('monitor.rs', '    pub fn focus_workspace(', '    pub fn update_focused_workspace('),
-    'WORKSPACE_RESTORE': cut('workspace.rs', '    pub fn restore(', '    pub fn update('),
+    'WORKSPACE_RESTORE': cut('workspace.rs', '    pub fn restore(', '    pub(crate) fn layout_area('
+                             if 'fn layout_area(' in (root / 'workspace.rs').read_text() else '    pub fn update('),
     'QUIT_INGRESS': cut('quit.rs', '#[derive(Debug, Clone, Copy, PartialEq, Eq)]', '// Seal ordinary visibility'),
     'RETIREMENT_FIXTURE': '',
 }

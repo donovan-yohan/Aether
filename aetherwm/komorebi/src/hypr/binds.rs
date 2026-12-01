@@ -648,6 +648,23 @@ fn queue(bind: &Bind) {
     }
 }
 
+fn route_overview_layout(bind: &Bind, dispatch: bool) -> bool {
+    RELEASE_WM.get().is_some_and(|wm| {
+        crate::overview::LayoutEdit::from_binding(&bind.dispatcher, &bind.arg)
+            .is_some_and(|edit| crate::overview::queue_layout_edit(wm, edit, dispatch))
+    })
+}
+
+fn queue_key(bind: &Bind, dispatch: bool) -> bool {
+    if route_overview_layout(bind, dispatch) {
+        return true;
+    }
+    if dispatch {
+        queue(bind);
+    }
+    false
+}
+
 fn inject_mask() {
     let key = |up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -710,7 +727,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if lone {
                 let binds = matching(Trigger::Key(vk), mods, true);
                 for bind in &binds {
-                    queue(bind);
+                    queue_key(bind, true);
                 }
             }
         } else {
@@ -744,10 +761,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         drop(held_guard);
         let binds = matching(Trigger::Key(vk), mods, true);
         if !binds.is_empty() {
+            let mut overview_owned = false;
             for bind in &binds {
-                queue(bind);
+                overview_owned |= queue_key(bind, true);
             }
-            if binds.iter().any(|b| !b.flags.non_consuming) {
+            if overview_owned || binds.iter().any(|b| !b.flags.non_consuming) {
                 return LRESULT(1);
             }
         }
@@ -774,15 +792,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     {
         crate::desktop_reveal::note_app_input();
     }
-    if binds.is_empty() {
-        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-    }
+    let mut overview_owned = false;
     for bind in &binds {
-        if !repeat || bind.flags.repeat {
-            queue(bind);
-        }
+        overview_owned |= queue_key(bind, !repeat || bind.flags.repeat);
     }
-    if binds.iter().all(|b| b.flags.non_consuming) {
+    // A release binding must reach key-up, not first open the highlighted card on key-down.
+    if !overview_owned && binds.iter().all(|b| b.flags.non_consuming) {
+        overview_owned = matching(Trigger::Key(vk), mods, true)
+            .iter()
+            .any(|bind| route_overview_layout(bind, false));
+    }
+    if !overview_owned && binds.iter().all(|b| b.flags.non_consuming) {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
     if !repeat && mods & (SUPER | ALT) != 0 {

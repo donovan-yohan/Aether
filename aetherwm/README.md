@@ -75,6 +75,21 @@ when no `overview` entry is set, or Caelestia's 350 ms fast spatial curve when n
 These settings apply to opening and normal closing. Dragged thumbnails track the pointer directly,
 and accepted drops still dismiss immediately so a stale preview cannot be mistaken for the move.
 
+### Edit a workspace layout from the overview
+
+While the overview has keyboard focus, use an existing Hyprland layout binding over a workspace
+card. The card under the pointer wins; move the pointer between cards to use the keyboard-selected
+card (Left/Right, H/L, or A/D). An accent outline marks the card that changed. Editing keeps the
+overview open without switching workspaces. An inactive card is reprojected without moving its
+real windows.
+
+Supported bindings are `setlayout` with a known layout, `layoutmsg orientation…` on a master
+layout, and `togglesplit` (or `layoutmsg togglesplit`) on a supported Dwindle split. Dwindle edits
+rotate one split, never mirror the whole layout. Cards that retired or aren't editable, and edits
+that would conflict with a current layout rule, don't fall back to the underlying workspace.
+Unsupported layout bindings are ignored while the overview owns the keyboard. Other bindings and
+commands sent directly over IPC keep their usual behavior. No new keys are assigned by the overview.
+
 ### Reveal the desktop on all monitors
 
 `toggledesktop` is opt-in and requires `--hyprland` without `--niri`. Classic and Niri modes reject

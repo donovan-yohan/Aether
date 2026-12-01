@@ -9,6 +9,8 @@
 //! (see `park.rs`) where DWM keeps drawing them, so their thumbnails are live too.
 
 use crate::DATA_DIR;
+use crate::core::DefaultLayout;
+use crate::core::Layout;
 use crate::core::Rect;
 use crate::core::SocketMessage;
 use crate::hypr::looks::overview_motion;
@@ -28,9 +30,10 @@ use crossbeam_channel::Sender;
 use lazy_static::lazy_static;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::num::NonZeroU64;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
 use uds_windows::UnixStream;
@@ -153,6 +156,183 @@ enum Input {
     Step(isize, i32),
     /// Enter / Space: open the highlighted workspace
     Choose(isize),
+    Edit(Arc<Mutex<WindowManager>>, EditTarget, LayoutEdit),
+}
+
+/// Only resolved keyboard bindings enter this path. An unavailable card or layout consumes
+/// an admitted binding rather than handing it to the focus-relative dispatcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutEdit {
+    Select(DefaultLayout),
+    MasterOrientation(&'static str),
+    ToggleSplit,
+    Unsupported,
+}
+
+impl LayoutEdit {
+    pub(crate) fn from_binding(dispatcher: &str, arg: &str) -> Option<Self> {
+        use crate::hypr::dispatch::{Action, translate};
+        Some(match dispatcher.trim() {
+            "setlayout" => match translate(dispatcher, arg) {
+                Action::Wm(messages) => match messages.as_slice() {
+                    [SocketMessage::ChangeLayout(layout)] => Self::Select(*layout),
+                    _ => Self::Unsupported,
+                },
+                _ => Self::Unsupported,
+            },
+            "togglesplit" => Self::ToggleSplit,
+            "layoutmsg" => match arg.trim() {
+                "togglesplit" => Self::ToggleSplit,
+                "orientationleft" => Self::MasterOrientation("left"),
+                "orientationright" => Self::MasterOrientation("right"),
+                "orientationtop" => Self::MasterOrientation("top"),
+                "orientationbottom" => Self::MasterOrientation("bottom"),
+                "orientationcenter" => Self::MasterOrientation("center"),
+                "orientationnext" => Self::MasterOrientation("next"),
+                "orientationprev" => Self::MasterOrientation("prev"),
+                _ => Self::Unsupported,
+            },
+            // These dispatchers would act on the real workspace, never a card.
+            "resizeactive" | "swapsplit" | "niri" => Self::Unsupported,
+            _ => return None,
+        })
+    }
+
+    fn apply(self, workspace: &mut Workspace) -> color_eyre::Result<bool> {
+        let layout = match self {
+            Self::Unsupported => return Ok(false),
+            Self::Select(layout) => layout,
+            Self::MasterOrientation(side) => {
+                let Some(current) = crate::hypr::master_variant(&workspace.layout) else {
+                    return Ok(false);
+                };
+                crate::hypr::master_orientation(current, side)
+            }
+            Self::ToggleSplit => {
+                return Ok(workspace.layout_rule().is_none()
+                    && crate::hypr::toggle_overview_split(workspace));
+            }
+        };
+        if workspace
+            .layout_rule()
+            .is_some_and(|rule| *rule != Layout::Default(layout))
+        {
+            return Ok(false);
+        }
+        let focused = workspace.focused_container().map(|c| c.id.clone());
+        WindowManager::assign_default_layout(workspace, layout)?;
+        if let Some(index) =
+            focused.and_then(|id| workspace.containers().iter().position(|c| c.id == id))
+        {
+            workspace.focus_container(index);
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EditTarget {
+    session: u64,
+    overlay: isize,
+    tile: usize,
+    route: WorkspaceRoute,
+}
+
+struct EditScreen {
+    bounds: Rect,
+    selected: usize,
+    cards: Vec<(RECT, Option<WorkspaceRoute>)>,
+}
+
+#[derive(Default)]
+struct EditSurface {
+    session: u64,
+    ready: bool,
+    screens: Vec<(isize, EditScreen)>,
+}
+
+impl EditSurface {
+    /// None: no overview owns this key. Some(None): owned, but not actionable.
+    fn target(&self, foreground: isize, cursor: Option<POINT>) -> Option<Option<EditTarget>> {
+        let keyboard = self
+            .screens
+            .iter()
+            .find(|(overlay, _)| *overlay == foreground)?;
+        if !self.ready {
+            return Some(None);
+        }
+        let hovered = cursor.and_then(|point| {
+            self.screens.iter().find_map(|(overlay, screen)| {
+                let b = screen.bounds;
+                let local = POINT {
+                    x: point.x - b.left,
+                    y: point.y - b.top,
+                };
+                if !(0..b.right).contains(&local.x) || !(0..b.bottom).contains(&local.y) {
+                    return None;
+                }
+                let tile = screen.cards.iter().position(|(rect, _)| {
+                    (rect.left..rect.right).contains(&local.x)
+                        && (rect.top..rect.bottom).contains(&local.y)
+                })?;
+                Some((*overlay, screen, tile))
+            })
+        });
+        let (overlay, screen, tile) =
+            hovered.unwrap_or((keyboard.0, &keyboard.1, keyboard.1.selected));
+        Some(
+            screen
+                .cards
+                .get(tile)
+                .and_then(|(_, route)| *route)
+                .map(|route| EditTarget {
+                    session: self.session,
+                    overlay,
+                    tile,
+                    route,
+                }),
+        )
+    }
+
+    fn is_live(&self, target: EditTarget) -> bool {
+        self.ready
+            && self.session == target.session
+            && self.screens.iter().any(|(overlay, screen)| {
+                *overlay == target.overlay
+                    && screen
+                        .cards
+                        .get(target.tile)
+                        .is_some_and(|(_, route)| *route == Some(target.route))
+            })
+    }
+}
+
+static EDIT_SURFACE: Mutex<EditSurface> = parking_lot::const_mutex(EditSurface {
+    session: 0,
+    ready: false,
+    screens: Vec::new(),
+});
+
+/// Return ownership separately from apply: stale, unsupported, and non-repeating input
+/// must not leak into the focus-relative dispatcher or the overlay's own navigation keys.
+pub(crate) fn queue_layout_edit(
+    wm: &Arc<Mutex<WindowManager>>,
+    edit: LayoutEdit,
+    dispatch: bool,
+) -> bool {
+    let Ok(foreground) = WindowsApi::foreground_window() else {
+        return false;
+    };
+    let cursor = dispatch.then(|| WindowsApi::cursor_pos().ok()).flatten();
+    let target = EDIT_SURFACE.lock().target(foreground, cursor);
+    if cursor.is_some()
+        && edit != LayoutEdit::Unsupported
+        && let Some(Some(target)) = target
+        && CAPTURED.lock().is_none()
+    {
+        INPUT.lock().push(Input::Edit(Arc::clone(wm), target, edit));
+    }
+    target.is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,14 +515,15 @@ lazy_static! {
     static ref INPUT: Mutex<Vec<Input>> = Mutex::new(vec![]);
     static ref CAPTURED: Mutex<Option<(isize, POINT, bool)>> = Mutex::new(None);
     static ref DROP_TARGET: Mutex<Option<(isize, usize)>> = Mutex::new(None);
-    /// overlay -> (tile rects in overlay coordinates, index of the highlighted tile)
-    static ref PAINT: Mutex<HashMap<isize, (Vec<RECT>, usize)>> = Mutex::new(HashMap::new());
+    /// overlay -> (painted rects, keyboard selection, last edited card)
+    static ref PAINT: Mutex<HashMap<isize, (Vec<RECT>, usize, Option<usize>)>> = Mutex::new(HashMap::new());
 }
 
 static OVERVIEW: OnceLock<Sender<Job>> = OnceLock::new();
 
 /// Opens the overview, or closes it when it is open
 pub fn toggle(wm: &mut WindowManager) {
+    EDIT_SURFACE.lock().ready = false;
     let snapshot = snapshot(wm);
     let sender = OVERVIEW.get_or_init(|| {
         let (sender, receiver) = crossbeam_channel::unbounded();
@@ -356,6 +537,7 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
     let mut monitors = vec![];
     let numbered = crate::hypr::numbered_workspaces();
     let focused_monitor = wm.monitors.focused_idx();
+    let offset = wm.work_area_offset;
     for (m_idx, monitor) in wm.monitors.elements_mut().iter_mut().enumerate() {
         let work_area = monitor.work_area_size;
         let focused_workspace = monitor.focused_workspace_idx();
@@ -370,88 +552,30 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
         let focused_card = visible_slots.iter().position(|&slot| slot == focused_workspace).unwrap_or_default();
 
         for idx in visible_slots {
-            let workspace = &mut monitor.workspaces_mut()[idx];
             let shown = idx == focused_workspace;
-            let drop_allowed = !blocked && accepts_drop(workspace);
+            let drop_allowed = !blocked && accepts_drop(&monitor.workspaces()[idx]);
+            if !shown && drop_allowed {
+                monitor.update_workspace_globals(idx, offset);
+            }
+            let workspace = &mut monitor.workspaces_mut()[idx];
             let selection = if !blocked && (numbered || drop_allowed) {
-                let identity = if numbered { &mut workspace.numbered_overview_identity } else { &mut workspace.drag_route_identity };
-                identity
-                    .capture()
-                    .map(|identity| WorkspaceRoute {
-                        monitor: monitor_id,
-                        identity,
-                    })
+                let identity = if numbered {
+                    &mut workspace.numbered_overview_identity
+                } else {
+                    &mut workspace.drag_route_identity
+                };
+                identity.capture().map(|identity| WorkspaceRoute {
+                    monitor: monitor_id,
+                    identity,
+                })
             } else {
                 None
             };
             let route = selection.filter(|_| drop_allowed);
-            let mut windows = vec![];
-
-            let tiles = workspace.containers().len();
-            let layout_is_current = workspace.latest_layout.len() == tiles;
-            for (c_idx, container) in workspace.containers.elements().iter().enumerate() {
-                let Some(window) = container.focused_window() else {
-                    continue;
-                };
-                // the shown workspace: where the window really is; a hidden one: its tile
-                let rect = if shown {
-                    frame(window.hwnd).unwrap_or_default()
-                } else if layout_is_current {
-                    workspace
-                        .latest_layout
-                        .get(c_idx)
-                        .copied()
-                        .unwrap_or_default()
-                } else {
-                    // A hidden workspace can change membership without being laid out. Give
-                    // its actual windows pickable thumbnails, without changing resize history.
-                    fallback_tile(work_area, c_idx, tiles)
-                };
-                let move_owner =
-                    (route.is_some() && !container.locked && container.windows().len() == 1)
-                        .then(|| WindowsApi::window_thread_process_id(window.hwnd))
-                        .filter(|owner| owner.0 != 0 && owner.1 != 0);
-                windows.push(WindowView {
-                    hwnd: window.hwnd,
-                    rect,
-                    move_owner,
-                });
-            }
-
-            if let Some(monocle) = &workspace.monocle_container
-                && let Some(window) = monocle.focused_window()
-            {
-                windows.push(WindowView {
-                    hwnd: window.hwnd,
-                    rect: work_area,
-                    move_owner: None,
-                });
-            }
-
-            for window in workspace.floating_windows.elements() {
-                let rect = if shown {
-                    frame(window.hwnd).unwrap_or_default()
-                } else {
-                    parked_rect(window.hwnd).unwrap_or_default()
-                };
-                windows.push(WindowView {
-                    hwnd: window.hwnd,
-                    rect,
-                    move_owner: None,
-                });
-            }
-
-            let focused = workspace
-                .focused_container()
-                .and_then(|c| c.focused_window())
-                .map(|w| w.hwnd);
-            windows.retain(|w| w.rect.right > 0 && w.rect.bottom > 0);
-            workspaces.push(WorkspaceView {
-                windows,
-                focused,
-                route,
-                numbered_selection: selection.filter(|_| numbered),
-            });
+            let projection = (!shown && route.is_some()).then(|| workspace.project_tiles());
+            let mut view = workspace_view(workspace, work_area, shown, route, projection.as_deref());
+            view.numbered_selection = selection.filter(|_| numbered);
+            workspaces.push(view);
         }
 
         monitors.push(MonitorView {
@@ -464,6 +588,134 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
         });
     }
     monitors
+}
+
+fn workspace_view(
+    workspace: &Workspace,
+    work_area: Rect,
+    shown: bool,
+    route: Option<WorkspaceRoute>,
+    projection: Option<&[Option<Rect>]>,
+) -> WorkspaceView {
+    let mut windows = vec![];
+
+    let tiles = workspace.containers().len();
+    let layout_is_current = workspace.latest_layout.len() == tiles;
+    for (c_idx, container) in workspace.containers.elements().iter().enumerate() {
+        let Some(window) = container.focused_window() else {
+            continue;
+        };
+        // the shown workspace: where the window really is; a hidden one: its tile
+        let rect = if let Some(projection) = projection {
+            let Some(rect) = projection.get(c_idx).copied().flatten() else {
+                continue;
+            };
+            rect
+        } else if shown {
+            frame(window.hwnd).unwrap_or_default()
+        } else if layout_is_current {
+            workspace
+                .latest_layout
+                .get(c_idx)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            // A hidden workspace can change membership without being laid out. Give
+            // its actual windows pickable thumbnails, without changing resize history.
+            fallback_tile(work_area, c_idx, tiles)
+        };
+        let move_owner = (route.is_some() && !container.locked && container.windows().len() == 1)
+            .then(|| WindowsApi::window_thread_process_id(window.hwnd))
+            .filter(|owner| owner.0 != 0 && owner.1 != 0);
+        windows.push(WindowView {
+            hwnd: window.hwnd,
+            rect,
+            move_owner,
+        });
+    }
+
+    if let Some(monocle) = &workspace.monocle_container
+        && let Some(window) = monocle.focused_window()
+    {
+        windows.push(WindowView {
+            hwnd: window.hwnd,
+            rect: work_area,
+            move_owner: None,
+        });
+    }
+
+    for window in workspace.floating_windows.elements() {
+        let rect = if shown {
+            frame(window.hwnd).unwrap_or_default()
+        } else {
+            parked_rect(window.hwnd).unwrap_or_default()
+        };
+        windows.push(WindowView {
+            hwnd: window.hwnd,
+            rect,
+            move_owner: None,
+        });
+    }
+
+    let focused = workspace
+        .focused_container()
+        .and_then(|c| c.focused_window())
+        .map(|w| w.hwnd);
+    windows.retain(|w| w.rect.right > 0 && w.rect.bottom > 0);
+    WorkspaceView {
+        windows,
+        focused,
+        route,
+        numbered_selection: None,
+    }
+}
+
+fn commit_layout_edit(
+    wm: &mut WindowManager,
+    is_live: impl FnOnce(EditTarget) -> bool,
+    target: EditTarget,
+    edit: LayoutEdit,
+) -> color_eyre::Result<Option<WorkspaceView>> {
+    if wm.is_paused
+        || crate::quit::requested()
+        || wm.virtual_desktop_id.as_ref().is_some_and(|desktop| {
+            crate::current_virtual_desktop().as_ref() != Some(desktop)
+        })
+    {
+        return Ok(None);
+    }
+    let Some((m, w)) = target.route.resolve(wm) else {
+        return Ok(None);
+    };
+    if !is_live(target) {
+        return Ok(None);
+    }
+    let offset = wm.work_area_offset;
+    let monitor = &mut wm.monitors_mut()[m];
+    let shown = monitor.focused_workspace_idx() == w;
+    let work_area = monitor.work_area_size;
+    let previous_globals = monitor.workspaces()[w].globals;
+    monitor.update_workspace_globals(w, offset);
+    let workspace = &mut monitor.workspaces_mut()[w];
+    match edit.apply(workspace) {
+        Ok(true) => {}
+        refused => {
+            workspace.globals = previous_globals;
+            return refused.map(|_| None);
+        }
+    }
+    let projection = if shown {
+        workspace.update_overview_tiles()?
+    } else {
+        workspace.project_tiles()
+    };
+    Ok(Some(workspace_view(
+        workspace,
+        work_area,
+        shown,
+        Some(target.route),
+        Some(&projection),
+    )))
 }
 
 fn fallback_tile(area: Rect, index: usize, count: usize) -> Rect {
@@ -603,10 +855,12 @@ extern "system" fn callback(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LP
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
+            EDIT_SURFACE.lock().ready = false;
             INPUT.lock().push(Input::Cancel);
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
+            EDIT_SURFACE.lock().ready = false;
             INPUT.lock().push(Input::Cancel);
             LRESULT(0)
         }
@@ -629,27 +883,32 @@ extern "system" fn callback(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LP
                 let background = CreateSolidBrush(COLORREF(BACKGROUND));
                 FillRect(hdc, &ps.rcPaint, background);
                 let _ = DeleteObject(background.into());
-                if let Some((tiles, highlighted)) = PAINT.lock().get(&(hwnd.0 as isize))
-                    && let Some(tile) = tiles.get(*highlighted)
-                {
-                    let brush = CreateSolidBrush(COLORREF(HIGHLIGHT));
-                    for grow in 2..5 {
-                        let r = RECT {
-                            left: tile.left - grow,
-                            top: tile.top - grow,
-                            right: tile.right + grow,
-                            bottom: tile.bottom + grow,
-                        };
-                        FrameRect(hdc, &r, brush);
+                if let Some((tiles, highlighted, edited)) = PAINT.lock().get(&(hwnd.0 as isize)) {
+                    for (index, colour, outset) in [
+                        (Some(*highlighted), HIGHLIGHT, 2),
+                        (*edited, 0x00AC_E187, 5),
+                    ] {
+                        if let Some(tile) = index.and_then(|index| tiles.get(index)) {
+                            let brush = CreateSolidBrush(COLORREF(colour));
+                            for grow in outset..outset + 3 {
+                                let r = RECT {
+                                    left: tile.left - grow,
+                                    top: tile.top - grow,
+                                    right: tile.right + grow,
+                                    bottom: tile.bottom + grow,
+                                };
+                                FrameRect(hdc, &r, brush);
+                            }
+                            let _ = DeleteObject(brush.into());
+                        }
                     }
-                    let _ = DeleteObject(brush.into());
                 }
                 if let Some((overlay, target)) = *DROP_TARGET.lock()
                     && overlay == hwnd.0 as isize
                     && let Some(tile) = PAINT
                         .lock()
                         .get(&overlay)
-                        .and_then(|(tiles, _)| tiles.get(target))
+                        .and_then(|(tiles, _, _)| tiles.get(target))
                         .copied()
                 {
                     let brush = CreateSolidBrush(COLORREF(0x0079_C7E7));
@@ -894,6 +1153,7 @@ struct Screen {
     thumbs: Vec<Thumb>,
     /// which tile the zoom starts from / ends in
     zoom_into: usize,
+    edited: Option<usize>,
     /// the free camera over the zoomed-out canvas (mouse wheel zooms around the cursor, dragging pans):
     /// a point p of the canvas is drawn at (p - centre) * zoom + centre + pan
     zoom: f64,
@@ -970,37 +1230,7 @@ impl Screen {
                 });
             }
 
-            for window in &workspace.windows {
-                let Ok(id) =
-                    (unsafe { DwmRegisterThumbnail(HWND(overlay as _), HWND(window.hwnd as _)) })
-                else {
-                    continue;
-                };
-                let raw = raw_rect(window.hwnd).unwrap_or_default();
-                let f = frame(window.hwnd).unwrap_or(Rect {
-                    left: raw.left,
-                    top: raw.top,
-                    right: raw.right - raw.left,
-                    bottom: raw.bottom - raw.top,
-                });
-                thumbs.push(Thumb {
-                    id,
-                    rect: Rect {
-                        left: window.rect.left - wa.left,
-                        top: window.rect.top - wa.top,
-                        right: window.rect.right,
-                        bottom: window.rect.bottom,
-                    },
-                    source: RECT {
-                        left: f.left - raw.left,
-                        top: f.top - raw.top,
-                        right: f.left - raw.left + f.right,
-                        bottom: f.top - raw.top + f.bottom,
-                    },
-                    workspace: ws_idx,
-                    hwnd: Some(window.hwnd),
-                });
-            }
+            Self::register_windows(overlay, wa, ws_idx, workspace, &mut thumbs);
         }
 
         let zoom_into = view.focused_workspace;
@@ -1011,9 +1241,69 @@ impl Screen {
             scale,
             thumbs,
             zoom_into,
+            edited: None,
             zoom: 1.0,
             pan: (0.0, 0.0),
         })
+    }
+
+    fn register_windows(
+        overlay: isize,
+        wa: Rect,
+        ws_idx: usize,
+        workspace: &WorkspaceView,
+        thumbs: &mut Vec<Thumb>,
+    ) {
+        for window in &workspace.windows {
+            let Ok(id) =
+                (unsafe { DwmRegisterThumbnail(HWND(overlay as _), HWND(window.hwnd as _)) })
+            else {
+                continue;
+            };
+            let raw = raw_rect(window.hwnd).unwrap_or_default();
+            let f = frame(window.hwnd).unwrap_or(Rect {
+                left: raw.left,
+                top: raw.top,
+                right: raw.right - raw.left,
+                bottom: raw.bottom - raw.top,
+            });
+            thumbs.push(Thumb {
+                id,
+                rect: Rect {
+                    left: window.rect.left - wa.left,
+                    top: window.rect.top - wa.top,
+                    right: window.rect.right,
+                    bottom: window.rect.bottom,
+                },
+                source: RECT {
+                    left: f.left - raw.left,
+                    top: f.top - raw.top,
+                    right: f.left - raw.left + f.right,
+                    bottom: f.top - raw.top + f.bottom,
+                },
+                workspace: ws_idx,
+                hwnd: Some(window.hwnd),
+            });
+        }
+    }
+
+    fn refresh_card(&mut self, tile: usize, mut workspace: WorkspaceView) {
+        workspace.numbered_selection = self.view.workspaces[tile].numbered_selection;
+        self.thumbs.retain(|thumb| {
+            let keep = thumb.workspace != tile || thumb.hwnd.is_none();
+            if !keep {
+                let _ = unsafe { DwmUnregisterThumbnail(thumb.id) };
+            }
+            keep
+        });
+        Self::register_windows(
+            self.overlay,
+            self.view.work_area,
+            tile,
+            &workspace,
+            &mut self.thumbs,
+        );
+        self.view.workspaces[tile] = workspace;
     }
 
     fn centre(&self) -> (f64, f64) {
@@ -1124,7 +1414,23 @@ impl Screen {
             update(thumb.id, to_rect(l, t, r, b), thumb.source);
         }
 
-        PAINT.lock().insert(self.overlay, (tiles, self.zoom_into));
+        if e == 1.0
+            && let Some((_, screen)) = EDIT_SURFACE
+                .lock()
+                .screens
+                .iter_mut()
+                .find(|(overlay, _)| *overlay == self.overlay)
+        {
+            screen.selected = self.zoom_into;
+            screen.cards = tiles
+                .iter()
+                .copied()
+                .zip(self.view.workspaces.iter().map(|workspace| workspace.route))
+                .collect();
+        }
+        PAINT
+            .lock()
+            .insert(self.overlay, (tiles, self.zoom_into, self.edited));
         unsafe {
             let _ = InvalidateRect(Some(HWND(self.overlay as _)), None, false);
         }
@@ -1180,6 +1486,10 @@ impl Screen {
         unsafe {
             let _ = DestroyWindow(HWND(self.overlay as _));
         }
+        EDIT_SURFACE
+            .lock()
+            .screens
+            .retain(|(overlay, _)| *overlay != self.overlay);
     }
 }
 
@@ -1271,6 +1581,25 @@ fn run(receiver: Receiver<Job>) {
             continue;
         }
 
+        {
+            let mut surface = EDIT_SURFACE.lock();
+            surface.session += 1;
+            surface.ready = false;
+            surface.screens = screens
+                .iter()
+                .map(|s| {
+                    (
+                        s.overlay,
+                        EditScreen {
+                            bounds: s.view.size,
+                            selected: s.zoom_into,
+                            cards: Vec::new(),
+                        },
+                    )
+                })
+                .collect();
+        }
+
         // show at e = 0 (identical to the screen), then zoom out
         for screen in &screens {
             screen.place(0.0);
@@ -1296,11 +1625,13 @@ fn run(receiver: Receiver<Job>) {
         animate(&screens, true);
         clear_capture();
         INPUT.lock().clear();
+        EDIT_SURFACE.lock().ready = true;
 
         // wait for a choice
         let mut chosen: Option<(usize, usize, Option<isize>)> = None;
         let mut press: Option<Press> = None;
         let mut intent = None;
+        let mut edits = VecDeque::<(Arc<Mutex<WindowManager>>, EditTarget, LayoutEdit)>::new();
         'wait: loop {
             pump();
             if receiver.try_recv().is_ok() {
@@ -1316,6 +1647,7 @@ fn run(receiver: Receiver<Job>) {
                     }
                     Input::Press(overlay, point) => {
                         if let Some(index) = screens.iter().position(|s| s.overlay == overlay) {
+                            edits.clear();
                             press = Some(Press::new(index, &screens[index], point));
                             highlight_target(None);
                         }
@@ -1381,10 +1713,15 @@ fn run(receiver: Receiver<Job>) {
                     }
 
                     Input::Step(overlay, step) => {
+                        for screen in &mut screens {
+                            screen.edited = None;
+                        }
                         if let Some(screen) = screens.iter_mut().find(|s| s.overlay == overlay) {
                             let last = screen.tiles.len().saturating_sub(1) as i32;
                             screen.zoom_into =
                                 (screen.zoom_into as i32 + step).clamp(0, last) as usize;
+                        }
+                        for screen in &screens {
                             screen.place(1.0);
                         }
                     }
@@ -1394,11 +1731,57 @@ fn run(receiver: Receiver<Job>) {
                             break 'wait;
                         }
                     }
+                    Input::Edit(wm, target, edit) => {
+                        if press.is_none() {
+                            edits.push_back((wm, target, edit));
+                        }
+                    }
+                }
+            }
+            while let Some((wm, target, edit)) = edits.front() {
+                // Never wait on a WM operation that might be waiting for this window's pump.
+                let Some(mut wm) = wm.try_lock() else { break };
+                let result = commit_layout_edit(
+                    &mut wm,
+                    |target| {
+                        let foreground = WindowsApi::foreground_window().ok();
+                        let surface = EDIT_SURFACE.lock();
+                        surface.is_live(target)
+                            && surface
+                                .screens
+                                .iter()
+                                .any(|(overlay, _)| Some(*overlay) == foreground)
+                    },
+                    *target,
+                    *edit,
+                );
+                drop(wm);
+                let target = *target;
+                edits.pop_front();
+                match result {
+                    Ok(Some(workspace)) => {
+                        for screen in &mut screens {
+                            screen.edited = None;
+                        }
+                        if let Some(screen) = screens
+                            .iter_mut()
+                            .find(|screen| screen.overlay == target.overlay)
+                        {
+                            screen.refresh_card(target.tile, workspace);
+                            screen.edited = Some(target.tile);
+                        }
+                        for screen in &screens {
+                            screen.place(1.0);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "overview layout edit failed"),
                 }
             }
             std::thread::sleep(Duration::from_millis(8));
         }
 
+        EDIT_SURFACE.lock().ready = false;
         clear_capture();
         highlight_target(None);
         drop(press);
@@ -1437,6 +1820,353 @@ fn run(receiver: Receiver<Job>) {
         }
         // toggles which came in while it was closing
         while receiver.try_recv().is_ok() {}
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use crate::{Window, container::Container, monitor::Monitor};
+    use color_eyre::eyre::OptionExt;
+
+    const BOUNDS: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    };
+
+    fn route(monitor: isize, value: u64) -> WorkspaceRoute {
+        WorkspaceRoute {
+            monitor,
+            identity: NonZeroU64::new(value).unwrap(),
+        }
+    }
+
+    fn card(x: i32, route: Option<WorkspaceRoute>) -> (RECT, Option<WorkspaceRoute>) {
+        (
+            RECT {
+                left: x,
+                top: 60,
+                right: x + 100,
+                bottom: 160,
+            },
+            route,
+        )
+    }
+
+    #[test]
+    fn pointer_wins_and_invalid_pointer_does_not_fall_back() {
+        let keyboard = route(17, 21);
+        let pointer = route(18, 22);
+        let mut surface = EditSurface {
+            session: 7,
+            ready: true,
+            screens: vec![
+                (
+                    301,
+                    EditScreen {
+                        bounds: BOUNDS,
+                        selected: 1,
+                        cards: vec![card(0, None), card(120, Some(keyboard))],
+                    },
+                ),
+                (
+                    302,
+                    EditScreen {
+                        bounds: Rect {
+                            left: -800,
+                            ..BOUNDS
+                        },
+                        selected: 0,
+                        cards: vec![card(0, Some(pointer)), card(120, None)],
+                    },
+                ),
+            ],
+        };
+        let selected = |x| surface.target(301, Some(POINT { x, y: 90 }));
+        let captured = selected(-785).flatten().unwrap();
+        assert_eq!(
+            captured.route, pointer,
+            "pointer card on the other monitor wins"
+        );
+        assert_eq!(captured.overlay, 302);
+        assert_eq!(
+            selected(-680),
+            Some(None),
+            "invalid hover does not try the selected card"
+        );
+        assert_eq!(
+            selected(-692).flatten().unwrap().route,
+            keyboard,
+            "card gap uses keyboard selection"
+        );
+        assert_eq!(
+            surface.target(999, Some(POINT { x: -785, y: 90 })),
+            None,
+            "app foreground uses normal dispatch"
+        );
+
+        surface.ready = false;
+        assert_eq!(surface.target(301, None), Some(None));
+        assert!(!surface.is_live(captured));
+        surface.session += 1;
+        surface.ready = true;
+        assert!(
+            !surface.is_live(captured),
+            "same HWND/card in a reopened session is not the old target"
+        );
+        let fresh = surface
+            .target(301, Some(POINT { x: -785, y: 90 }))
+            .flatten()
+            .unwrap();
+        surface.screens[1].1.cards[0].1 = Some(route(18, 23));
+        assert!(
+            !surface.is_live(fresh),
+            "new route in the same card retires the captured intent"
+        );
+    }
+
+    struct FixtureForeground(Option<isize>);
+    impl Drop for FixtureForeground {
+        fn drop(&mut self) {
+            crate::windows_api::FIXTURE_FOREGROUND.set(self.0);
+        }
+    }
+
+    struct FixtureWindow(isize);
+    impl Drop for FixtureWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(HWND(self.0 as _)) };
+        }
+    }
+
+    #[test]
+    fn hidden_edit_updates_only_the_exact_route_and_projects_real_tiles_without_hwnd_movement()
+    -> color_eyre::Result<()> {
+        let one = FixtureWindow(create_overlay(BOUNDS).ok_or_eyre("create fixture 1")?);
+        let two = FixtureWindow(create_overlay(BOUNDS).ok_or_eyre("create fixture 2")?);
+        let geometry = || [raw_rect(one.0).unwrap(), raw_rect(two.0).unwrap()];
+        let before = geometry();
+        let (_sender, receiver) = crossbeam_channel::unbounded();
+        let mut wm = WindowManager::new(receiver, Some(DATA_DIR.join("overview-edit.sock")))?;
+        let _ = wm.monitors_mut().clear();
+        wm.virtual_desktop_id = None;
+        wm.mouse_follows_focus = true;
+        for id in [17, 18] {
+            let mut monitor = Monitor::placeholder();
+            monitor.id = id;
+            monitor.size = BOUNDS;
+            monitor.work_area_size = BOUNDS;
+            monitor.workspaces_mut().resize_with(2, Workspace::default);
+            for workspace in monitor.workspaces_mut() {
+                workspace.layout = Layout::Default(DefaultLayout::Columns);
+                workspace.tile = true;
+                workspace.workspace_padding = Some(12);
+                workspace.container_padding = Some(9);
+            }
+            wm.monitors_mut().push_back(monitor);
+        }
+        let shown = create_overlay(BOUNDS)
+            .map(FixtureWindow)
+            .ok_or_eyre("create foreground witness")?;
+        let system_foreground =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let _foreground_override = FixtureForeground(
+            crate::windows_api::FIXTURE_FOREGROUND.replace(Some(shown.0)),
+        );
+        let foreground = WindowsApi::foreground_window()?;
+        let model_focus = wm.focused_monitor_idx();
+        let work = &mut wm.monitors_mut()[1].workspaces_mut()[1];
+        for hwnd in [one.0, two.0] {
+            let mut container = Container::default();
+            container.add_window(Window { hwnd });
+            work.add_container_to_back(container);
+        }
+        let focused = work.focused_container_idx();
+        let latest = work.latest_layout.clone();
+        let route = WorkspaceRoute {
+            monitor: 18,
+            identity: work.drag_route_identity.capture().unwrap(),
+        };
+        let surface = EditSurface {
+            session: 1,
+            ready: true,
+            screens: vec![(
+                42,
+                EditScreen {
+                    bounds: BOUNDS,
+                    selected: 0,
+                    cards: vec![card(0, Some(route))],
+                },
+            )],
+        };
+        let target = surface.target(42, None).flatten().unwrap();
+        let edit = LayoutEdit::from_binding("setlayout", "ROWS").unwrap();
+        let projected =
+            commit_layout_edit(&mut wm, |target| surface.is_live(target), target, edit)?
+                .ok_or_eyre("edit not applied")?;
+        assert_eq!(projected.route, Some(route));
+        assert_eq!(projected.windows.len(), 2);
+        let work = &wm.monitors()[1].workspaces()[1];
+        assert_eq!(work.layout, Layout::Default(DefaultLayout::Rows));
+        assert_eq!(
+            work.latest_layout, latest,
+            "projection is not an actual placement history"
+        );
+        assert_eq!(work.focused_container_idx(), focused);
+        let mut expected = Layout::Default(DefaultLayout::Rows)
+            .as_boxed_arrangement()
+            .calculate(
+                &work.layout_area(),
+                std::num::NonZeroUsize::new(2).unwrap(),
+                Some(9),
+                None,
+                &work.resize_dimensions,
+                focused,
+                work.effective_layout_options(),
+                &latest,
+            );
+        for rect in &mut expected {
+            rect.add_padding(work.globals.border_offset);
+            rect.add_padding(work.globals.border_width);
+        }
+        assert_eq!(
+            projected.windows.iter().map(|w| w.rect).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            projected.windows[0].rect.left, projected.windows[1].rect.left,
+            "rows share x"
+        );
+        assert!(
+            projected.windows[0].rect.top < projected.windows[1].rect.top,
+            "rows differ in y"
+        );
+        for (m, monitor) in wm.monitors().iter().enumerate() {
+            assert_eq!(monitor.focused_workspace_idx(), 0);
+            for (w, workspace) in monitor.workspaces().iter().enumerate() {
+                if (m, w) != (1, 1) {
+                    assert_eq!(workspace.layout, Layout::Default(DefaultLayout::Columns));
+                }
+            }
+        }
+        assert_eq!(wm.focused_monitor_idx(), model_focus);
+        assert_eq!(WindowsApi::foreground_window()?, foreground);
+        assert_eq!(
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
+            system_foreground
+        );
+        assert_eq!(geometry(), before);
+        assert!(!crate::placement_lane::is_pending(one.0));
+        assert!(!crate::placement_lane::is_pending(two.0));
+
+        // A replacement at the same index has never owned the route captured by the key.
+        let replaced = &mut wm.monitors_mut()[1].workspaces_mut()[1];
+        *replaced = Workspace::default();
+        let unchanged = replaced.layout.clone();
+        assert!(
+            commit_layout_edit(&mut wm, |target| surface.is_live(target), target, edit)?.is_none()
+        );
+        assert_eq!(wm.monitors()[1].workspaces()[1].layout, unchanged);
+        assert_eq!(
+            wm.monitors()[0].workspaces()[0].layout,
+            Layout::Default(DefaultLayout::Columns)
+        );
+
+        let wm = Arc::new(Mutex::new(wm));
+        assert!(!queue_layout_edit(&wm, edit, true), "no overview owns this input");
+        crate::hypr::binds::run(&wm, "setlayout", "grid");
+        let wm = wm.lock();
+        assert_eq!(
+            wm.monitors()[0].workspaces()[0].layout,
+            Layout::Default(DefaultLayout::Grid)
+        );
+        assert_eq!(wm.monitors()[1].workspaces()[1].layout, unchanged);
+        Ok(())
+    }
+
+    #[test]
+    fn only_known_layout_and_orientation_bindings_are_admitted() {
+        assert_eq!(
+            LayoutEdit::from_binding("setlayout", "dwindle"),
+            Some(LayoutEdit::Select(DefaultLayout::BSP))
+        );
+        assert_eq!(
+            LayoutEdit::from_binding("layoutmsg", "orientationnext"),
+            Some(LayoutEdit::MasterOrientation("next"))
+        );
+        assert_eq!(
+            LayoutEdit::from_binding("layoutmsg", "togglesplit"),
+            Some(LayoutEdit::ToggleSplit)
+        );
+        for (d, a) in [
+            ("setlayout", "bad"),
+            ("layoutmsg", "orientationbanana"),
+            ("layoutmsg", "mfact exact 0.5"),
+            ("layoutmsg", "swapwithmaster"),
+            ("resizeactive", "-20 0"),
+            ("swapsplit", ""),
+            ("niri", "maximize-column"),
+        ] {
+            assert_eq!(LayoutEdit::from_binding(d, a), Some(LayoutEdit::Unsupported));
+        }
+        assert_eq!(LayoutEdit::from_binding("exec", "setlayout rows"), None);
+        let mut work = Workspace {
+            layout: Layout::Default(DefaultLayout::Columns),
+            ..Workspace::default()
+        };
+        assert!(!LayoutEdit::ToggleSplit.apply(&mut work).unwrap());
+        assert_eq!(work.layout_flip, None);
+        assert!(
+            !LayoutEdit::MasterOrientation("right")
+                .apply(&mut work)
+                .unwrap()
+        );
+        work.layout = Layout::Default(DefaultLayout::VerticalStack);
+        assert!(
+            LayoutEdit::MasterOrientation("right")
+                .apply(&mut work)
+                .unwrap()
+        );
+        assert_eq!(
+            work.layout,
+            Layout::Default(DefaultLayout::RightMainVerticalStack)
+        );
+    }
+
+    #[test]
+    fn togglesplit_rotates_only_the_focused_parent_in_a_dwindle_tree() {
+        let mut work = Workspace::default();
+        work.layout = Layout::Default(DefaultLayout::BSP);
+        work.layout_options = Some(crate::core::LayoutOptions {
+            scrolling: None,
+            grid: None,
+            column_ratios: None,
+            row_ratios: None,
+            dwindle: Some(Default::default()),
+        });
+        work.globals.work_area = BOUNDS;
+        for hwnd in [1001, 1002, 1003] {
+            let mut container = Container::default();
+            container.add_window(Window { hwnd });
+            work.add_container_to_back(container);
+        }
+        work.focus_container(2);
+        let ids: Vec<_> = work.containers().iter().map(|c| c.id.clone()).collect();
+        crate::dwindle_tree::insert(&ids[..2], &ids, &ids[1], &ids[2], false, false, 0, &[]);
+        let before = work.project_tiles();
+        assert!(LayoutEdit::ToggleSplit.apply(&mut work).unwrap());
+        let after = work.project_tiles();
+        assert_eq!(before[0], after[0], "unrelated parent split stays put");
+        let (a, b) = (before[1].unwrap(), before[2].unwrap());
+        assert_eq!(a.left, b.left);
+        assert_ne!(a.top, b.top);
+        let (a, b) = (after[1].unwrap(), after[2].unwrap());
+        assert_eq!(a.top, b.top);
+        assert_ne!(a.left, b.left);
+        assert_eq!(work.layout_flip, None);
+        assert_eq!(work.focused_container_idx(), 2);
     }
 }
 
@@ -1728,6 +2458,7 @@ mod drop_tests {
             scale: 1.0,
             thumbs: vec![],
             zoom_into: 0,
+            edited: None,
             zoom: 8.0,
             pan: (1965.0, 1850.0),
         };

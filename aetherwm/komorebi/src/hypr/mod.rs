@@ -594,7 +594,7 @@ pub fn dwindle_action(wm: &Arc<Mutex<WindowManager>>, dispatcher: &str, arg: &st
     match dispatcher {
         "togglesplit" => {
             // the split that made the focused window's place (the last window shares the one before)
-            let split = if focused + 1 >= len { len - 2 } else { focused };
+            let split = dwindle_chain_split(len, focused);
             if split < 32 {
                 options.flips ^= 1 << split;
             }
@@ -647,6 +647,56 @@ pub fn dwindle_action(wm: &Arc<Mutex<WindowManager>>, dispatcher: &str, arg: &st
     true
 }
 
+fn dwindle_chain_split(len: usize, focused: usize) -> usize {
+    if focused + 1 >= len { len - 2 } else { focused }
+}
+
+/// Model-only variant for the overview. No whole-workspace mirror fallback.
+pub(crate) fn toggle_overview_split(workspace: &mut crate::workspace::Workspace) -> bool {
+    use crate::core::Layout;
+    use komorebi_layouts::DWINDLE_MAX_SPLITS;
+    if !matches!(workspace.layout, Layout::Default(DefaultLayout::BSP))
+        || workspace.containers().len() < 2
+        || workspace.has_active_layout_options_rule()
+    {
+        return false;
+    }
+    let Some(mut layout_options) = workspace.effective_layout_options() else {
+        return false;
+    };
+    let Some(mut dwindle) = layout_options.dwindle else {
+        return false;
+    };
+    let ids: Vec<String> = workspace
+        .containers()
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    let focused = workspace.focused_container_idx();
+    let Some(id) = ids.get(focused) else {
+        return false;
+    };
+    match crate::dwindle_tree::toggle_exact(
+        &ids,
+        id,
+        workspace.layout_area(),
+        crate::dwindle_tree::Params::from(&dwindle),
+    ) {
+        Some(true) => true,
+        Some(false) => {
+            let split = dwindle_chain_split(ids.len(), focused);
+            if split >= DWINDLE_MAX_SPLITS {
+                return false;
+            }
+            dwindle.flips ^= 1 << split;
+            layout_options.dwindle = Some(dwindle);
+            workspace.layout_options = Some(layout_options);
+            true
+        }
+        None => false,
+    }
+}
+
 // ------------------------------------------------------------------ master layout
 
 fn master_layout(orientation: &str) -> DefaultLayout {
@@ -666,20 +716,46 @@ fn with_main_ratio(options: Option<crate::core::LayoutOptions>, mfact: f32) -> c
     options
 }
 
-/// `layoutmsg` on a master workspace: mfact exact N / mfact +-N, orientationleft/right/top/bottom/center/next/prev
-pub fn master_action(wm: &Arc<Mutex<WindowManager>>, arg: &str) -> bool {
-    let mut words = arg.split_whitespace();
-    let command = words.next().unwrap_or("");
-    let mut wm = wm.lock();
-    let Ok(workspace) = wm.focused_workspace_mut() else { return false };
-    let current = match workspace.layout {
+pub(crate) fn master_variant(layout: &crate::core::Layout) -> Option<DefaultLayout> {
+    match layout {
         crate::core::Layout::Default(
             l @ (DefaultLayout::VerticalStack
             | DefaultLayout::RightMainVerticalStack
             | DefaultLayout::HorizontalStack
             | DefaultLayout::UltrawideVerticalStack),
-        ) => l,
-        _ => return false,
+        ) => Some(*l),
+        _ => None,
+    }
+}
+
+pub(crate) fn master_orientation(current: DefaultLayout, side: &str) -> DefaultLayout {
+    match side {
+        "next" => match current {
+            DefaultLayout::VerticalStack => DefaultLayout::HorizontalStack,
+            DefaultLayout::HorizontalStack => DefaultLayout::RightMainVerticalStack,
+            DefaultLayout::RightMainVerticalStack => DefaultLayout::UltrawideVerticalStack,
+            _ => DefaultLayout::VerticalStack,
+        },
+        "prev" => match current {
+            DefaultLayout::VerticalStack => DefaultLayout::UltrawideVerticalStack,
+            DefaultLayout::UltrawideVerticalStack => DefaultLayout::RightMainVerticalStack,
+            DefaultLayout::RightMainVerticalStack => DefaultLayout::HorizontalStack,
+            _ => DefaultLayout::VerticalStack,
+        },
+        side => master_layout(side),
+    }
+}
+
+/// `layoutmsg` on a master workspace: mfact exact N / mfact +-N, orientationleft/right/top/bottom/center/next/prev
+pub fn master_action(wm: &Arc<Mutex<WindowManager>>, arg: &str) -> bool {
+    let mut words = arg.split_whitespace();
+    let command = words.next().unwrap_or("");
+    let mut wm = wm.lock();
+    let Ok(workspace) = wm.focused_workspace_mut() else {
+        return false;
+    };
+    let Some(current) = master_variant(&workspace.layout) else {
+        return false;
     };
     match command {
         "mfact" => {
@@ -694,21 +770,7 @@ pub fn master_action(wm: &Arc<Mutex<WindowManager>>, arg: &str) -> bool {
             workspace.layout_options = Some(with_main_ratio(workspace.layout_options, mfact));
         }
         c if c.starts_with("orientation") => {
-            let next = match &c["orientation".len()..] {
-                "next" => match current {
-                    DefaultLayout::VerticalStack => DefaultLayout::HorizontalStack,
-                    DefaultLayout::HorizontalStack => DefaultLayout::RightMainVerticalStack,
-                    DefaultLayout::RightMainVerticalStack => DefaultLayout::UltrawideVerticalStack,
-                    _ => DefaultLayout::VerticalStack,
-                },
-                "prev" => match current {
-                    DefaultLayout::VerticalStack => DefaultLayout::UltrawideVerticalStack,
-                    DefaultLayout::UltrawideVerticalStack => DefaultLayout::RightMainVerticalStack,
-                    DefaultLayout::RightMainVerticalStack => DefaultLayout::HorizontalStack,
-                    _ => DefaultLayout::VerticalStack,
-                },
-                side => master_layout(side),
-            };
+            let next = master_orientation(current, &c["orientation".len()..]);
             workspace.layout = crate::core::Layout::Default(next);
         }
         _ => return false,
