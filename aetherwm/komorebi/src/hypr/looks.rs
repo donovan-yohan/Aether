@@ -13,11 +13,17 @@ use crate::animation::workspace::WindowAnimationConfig;
 use crate::animation::workspace::WorkspaceAnimationKind;
 use crate::core::BorderStyle;
 use crate::core::SocketMessage;
+use crate::overview_motion::OverviewMotion;
 use crate::window_manager::WindowManager;
 use crate::windows_api::WindowsApi;
 
 /// a runtime "keyword animations:enabled" (game mode) until the next reload
 pub static ANIM_OVERRIDE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+static OVERVIEW_MOTION: Mutex<OverviewMotion> = Mutex::new(OverviewMotion::DEFAULT);
+
+pub(crate) fn overview_motion() -> OverviewMotion {
+    *OVERVIEW_MOTION.lock()
+}
 
 /// DWM corner preference from decoration:rounding (-1 = leave windows as they are)
 static CORNERS: AtomicI32 = AtomicI32::new(-1);
@@ -77,11 +83,26 @@ fn duration(speed: f32) -> u64 {
     (speed.max(0.1) * 100.0).round() as u64
 }
 
+fn resolve_overview_motion(conf: &HyprConf, override_enabled: Option<bool>) -> OverviewMotion {
+    let enabled = override_enabled.or_else(|| conf.get_bool("animations:enabled")).unwrap_or(true);
+    match leaf(conf, &["overview", "global"]) {
+        Some(a) => OverviewMotion::new(
+            enabled && a.enabled,
+            if a.speed.is_finite() { duration(a.speed) } else { 350 },
+            bezier(conf, &a.curve),
+        ),
+        None if enabled => OverviewMotion::DEFAULT,
+        None => OverviewMotion::new(false, 0, None),
+    }
+}
+
 pub fn apply(wm: &Arc<Mutex<WindowManager>>, conf: &HyprConf) {
     // ---- animations ----
     // not in the file = on (Hyprland's default) - so a reload undoes a runtime "animations:enabled 0" (game mode,
     // which a fullscreen screenshot overlay like ShareX's turns on for a moment) instead of leaving them off
-    let enabled = conf.get_bool("animations:enabled").or(*ANIM_OVERRIDE.lock().unwrap()).unwrap_or(true);
+    let override_enabled = *ANIM_OVERRIDE.lock().unwrap();
+    let enabled = conf.get_bool("animations:enabled").or(override_enabled).unwrap_or(true);
+    *OVERVIEW_MOTION.lock() = resolve_overview_motion(conf, override_enabled);
     let _ = crate::process_command::run_command(wm, SocketMessage::Animation(enabled, None));
     if !conf.animations.is_empty() {
         let mut workspaces = crate::animation::workspace::config();

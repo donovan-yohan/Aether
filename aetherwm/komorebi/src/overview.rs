@@ -11,7 +11,9 @@
 use crate::DATA_DIR;
 use crate::core::Rect;
 use crate::core::SocketMessage;
+use crate::hypr::looks::overview_motion;
 use crate::modifier_drag_route::unique_monitor_index;
+use crate::overview_motion::bounded_pose;
 use crate::window_manager::WindowManager;
 use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api::WindowsApi;
@@ -79,6 +81,7 @@ use windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST;
 use windows::Win32::UI::WindowsAndMessaging::MSG;
 use windows::Win32::UI::WindowsAndMessaging::PM_REMOVE;
 use windows::Win32::UI::WindowsAndMessaging::PeekMessageW;
+use windows::Win32::UI::WindowsAndMessaging::SPI_GETCLIENTAREAANIMATION;
 use windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW;
 use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
@@ -95,9 +98,9 @@ use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
 use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
 use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
 use windows::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE, WM_CAPTURECHANGED};
+use windows::core::BOOL;
 use windows::core::w;
 
-const ZOOM: Duration = Duration::from_millis(320);
 const GAP: i32 = 28;
 /// Thumb::workspace of the full-screen wallpaper behind the cards
 const BACKDROP: usize = usize::MAX;
@@ -733,10 +736,6 @@ fn update_with_opacity(id: isize, destination: RECT, source: RECT, opacity: u8) 
     let _ = unsafe { DwmUpdateThumbnailProperties(id, &properties) };
 }
 
-fn ease_out_cubic(x: f64) -> f64 {
-    1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
-}
-
 struct Thumb {
     id: isize,
     /// rect inside its workspace tile, relative to the work area, at full size
@@ -1063,11 +1062,13 @@ impl Screen {
         self.place(1.0);
     }
 
-    /// e = 0: the tile `zoom_into` fills the work area (what was on screen); e = 1: all tiles
-    fn place(&self, e: f64) {
+    /// At 0 the selected tile fills the work area; at 1 the overview is settled.
+    fn place(&self, progress: f64) {
         let Some(home) = self.tiles.get(self.zoom_into).copied() else {
             return;
         };
+        let (e, spatial_scale) = bounded_pose(progress);
+        let (cx, cy) = self.centre();
         let wa = self.view.work_area;
         let origin_x = (wa.left - self.view.size.left) as f64;
         let origin_y = (wa.top - self.view.size.top) as f64;
@@ -1084,10 +1085,10 @@ impl Screen {
             let (l, t) = self.camera(l, t, e);
             let (r, b) = self.camera(r, b, e);
             RECT {
-                left: l.round() as i32,
-                top: t.round() as i32,
-                right: r.round() as i32,
-                bottom: b.round() as i32,
+                left: (cx + (l - cx) * spatial_scale).round() as i32,
+                top: (cy + (t - cy) * spatial_scale).round() as i32,
+                right: (cx + (r - cx) * spatial_scale).round() as i32,
+                bottom: (cy + (b - cy) * spatial_scale).round() as i32,
             }
         };
 
@@ -1182,11 +1183,31 @@ impl Screen {
     }
 }
 
+fn system_animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    WindowsApi::system_parameters_info_w(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        std::ptr::from_mut(&mut enabled).cast(),
+        Default::default(),
+    )
+    .is_err()
+        || enabled.as_bool()
+}
+
 fn animate(screens: &[Screen], zoom_out: bool) {
+    let motion = overview_motion();
+    if motion.duration.is_zero() || !system_animations_enabled() {
+        for screen in screens {
+            screen.place(if zoom_out { 1.0 } else { 0.0 });
+        }
+        pump();
+        return;
+    }
     let start = Instant::now();
     loop {
-        let p = start.elapsed().as_secs_f64() / ZOOM.as_secs_f64();
-        let e = ease_out_cubic(p);
+        let p = start.elapsed().as_secs_f64() / motion.duration.as_secs_f64();
+        let e = motion.progress(p);
         let e = if zoom_out { e } else { 1.0 - e };
         for screen in screens {
             screen.place(e);
