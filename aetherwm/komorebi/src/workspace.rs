@@ -58,6 +58,12 @@ use uds_windows::UnixStream;
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Workspace {
     pub name: Option<String>,
+    /// Explicitly ensured/created through the manual workspace commands.
+    #[serde(skip)]
+    pub(crate) numbered_persistent: bool,
+    /// Overview incarnation in numbered mode, separate from desktop-reveal custody.
+    #[serde(skip)]
+    pub(crate) numbered_overview_identity: WorkspaceRouteIdentity,
 
     /// Live modifier-drop incarnation. Moved workspaces keep it; cloned/restored ones do not.
     #[serde(skip)]
@@ -131,8 +137,10 @@ impl_ring_elements!(Workspace, Window, "floating_window");
 
 impl Default for Workspace {
     fn default() -> Self {
-        Self {
+        let mut workspace = Self {
             name: None,
+            numbered_persistent: false,
+            numbered_overview_identity: Default::default(),
             drag_route_identity: WorkspaceRouteIdentity::default(),
             launch_identity: WorkspaceRouteIdentity::default(),
             containers: Ring::default(),
@@ -165,7 +173,9 @@ impl Default for Workspace {
             wallpaper: None,
             preselected_container_idx: None,
             promotion_swap_container_idx: None,
-        }
+        };
+        crate::hypr::apply_numbered_workspace_defaults(&mut workspace);
+        workspace
     }
 }
 
@@ -1071,6 +1081,17 @@ impl Workspace {
             && self.maximized_window.is_none()
             && self.monocle_container.is_none()
             && self.floating_windows().is_empty()
+    }
+
+    pub(crate) fn retire_numbered_workspace(&mut self) {
+        // Keep the dense storage and its configured layout. Only session state
+        // is reclaimed: stale overview input must not follow a reused number.
+        self.cancel_preselect();
+        self.drag_route_identity = Default::default();
+        self.latest_layout.clear();
+        self.resize_dimensions.clear();
+        self.monocle_container_restore_idx = None;
+        self.maximized_window_restore_idx = None;
     }
 
     pub fn contains_window(&self, hwnd: isize) -> bool {

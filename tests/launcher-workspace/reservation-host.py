@@ -12,7 +12,10 @@ import tempfile
 args = argparse.ArgumentParser(description=__doc__)
 args.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[2])
 args.add_argument('--retirement', action='store_true', help='run the event-consumer and reversible quit rendezvous')
+args.add_argument('--numbered', action='store_true', help='run the fixed-number capacity and previous-route cases')
 options = args.parse_args()
+if options.numbered and options.retirement:
+    args.error('--numbered and --retirement exercise separate scenarios')
 root = options.source.resolve() / 'aetherwm/komorebi/src'
 
 
@@ -50,9 +53,8 @@ if options.retirement:
                 retirements: crossbeam_channel::Receiver<Retirement>, _: crossbeam_channel::Receiver<()>) {
 ''' + cut('process_event.rs', '        loop {\n            // Apply already-queued', '    });\n}') + '\n}'
         listener = listener.replace('dispatch_event(&wm, event)', 'dispatch_event(wm, event)')
-    launcher = (root / 'hypr/launch_workspace.rs').read_text()
     reopen = cut('window_manager.rs', '            quit::resume_after_failed_restore();', '            return false;')
-    wake = cut('hypr/launch_workspace.rs', 'fn retirement_wake_channel(', 'fn filetime(') if 'fn retirement_wake_channel(' in launcher else '''fn retirement_wake_receiver() -> crossbeam_channel::Receiver<()> { crossbeam_channel::never() }
+    wake = cut(launcher, 'fn retirement_wake_channel(', 'fn filetime(') if 'fn retirement_wake_channel(' in launcher_text else '''fn retirement_wake_receiver() -> crossbeam_channel::Receiver<()> { crossbeam_channel::never() }
 pub(crate) fn wake_retirements() {}'''
     retirement = Path(__file__).with_name('retirement-fixture.rs').read_text()
     for marker, value in [('ACTUAL_LISTENER', listener), ('REOPEN_AFTER_REFUSAL', reopen), ('RESUME_WAKE', wake)]:
@@ -62,6 +64,31 @@ pub(crate) fn wake_retirements() {}'''
 for marker, code in sections.items():
     assert fixture.count(marker) == 1, marker
     fixture = fixture.replace(marker, code)
+
+if options.numbered:
+    numbered = Path(__file__).with_name('numbered-reservation.rs').read_text()
+    # Keep the original off-mode fixture and cases unchanged. Rebind just the
+    # selected mode and expose the real Monitor admission predicate if present.
+    fixture = fixture.replace('pub fn numbered_workspaces() -> bool { false }',
+                              'pub fn numbered_workspaces() -> bool { true }')
+    fixture = fixture.replace('unreachable!("numbered workspaces disabled in this fixture")', '()')
+    fixture += '\n' + numbered
+
+if 'numbered_temporary_workspace_available(' in launcher_text:
+    body = cut('monitor.rs', '    pub(crate) fn retains_numbered_workspace(', '    pub(crate) fn settle_numbered_workspaces(')
+    body = body.replace('crate::hypr::ipc::', 'crate::').replace('crate::hypr::rules::', 'crate::rules::')
+    body = body.replace('crate::hypr::launch_workspace::owns_numbered_workspace', 'owns_numbered_workspace')
+    body = body.replace('crate::hypr::special::overlays_monitor(monitor_index, self.id)', 'CANVAS.get().is_some_and(|(index, _)| index == monitor_index)')
+    body = body.replace('crate::animation::workspace::is_switching_workspace(self.id)', 'false')
+    fixture += '\nimpl Monitor {\n' + body + '\n}\n'
+    fixture += cut(launcher, 'pub(crate) fn owns_numbered_workspace(', 'fn pid_of(')
+    fixture = fixture.replace('super::numbered_workspaces()', 'crate::hypr::numbered_workspaces()')
+    fixture = fixture.replace('struct Reveal;', 'struct Reveal; impl Reveal { fn is_active(&self) -> bool { false } }')
+    fixture = fixture.replace('struct Workspace {', 'struct Workspace { numbered_persistent: bool,')
+    fixture += '\nstruct MatchingRule { monitor_index: usize, workspace_index: usize }\n'
+    fixture += 'static WORKSPACE_MATCHING_RULES: std::sync::LazyLock<MatchingRules> = std::sync::LazyLock::new(|| MatchingRules(Mutex::new(Vec::new())));\n'
+    fixture += 'struct MatchingRules(Mutex<Vec<MatchingRule>>);\n'
+    fixture += 'impl MatchingRules { fn lock(&self) -> std::sync::MutexGuard<\'_ , Vec<MatchingRule>> { self.0.lock().unwrap() } }\n'
 
 with tempfile.TemporaryDirectory(prefix='launcher-reservation-') as tmp:
     source = Path(tmp) / 'fixture.rs'
@@ -81,4 +108,5 @@ with tempfile.TemporaryDirectory(prefix='launcher-reservation-') as tmp:
     compiler = os.environ.get('RUSTC') or shutil.which('rustc')
     rustc = [compiler] if compiler else ['rustup', 'run', 'stable', 'rustc']
     subprocess.run([*rustc, '--edition=2024', '--test', str(source), '-o', str(binary)], check=True, timeout=30)
-    subprocess.run([str(binary), '--nocapture', '--test-threads=1', 'schedule::'], check=True, timeout=20)
+    subprocess.run([str(binary), '--nocapture', '--test-threads=1',
+                    'numbered_schedule::' if options.numbered else 'schedule::'], check=True, timeout=20)

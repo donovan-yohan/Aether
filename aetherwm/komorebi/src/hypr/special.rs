@@ -244,11 +244,15 @@ struct Canvas {
     back: Option<usize>,
     /// (monitor, workspace) the canvas is shown on
     at: Option<(usize, usize)>,
+    visit: u64,
     event: isize,
     desk: Option<std::process::Child>,
 }
 
 static CANVAS_WM: std::sync::OnceLock<Arc<Mutex<WindowManager>>> = std::sync::OnceLock::new();
+// Serialize the two dispatch paths through publication and slide preparation.
+// WM observers can still read CANVAS during a workspace command.
+static CANVAS_TRANSITION: Mutex<()> = Mutex::new(());
 
 // A reveal never hides, moves or switches out a canvas or a shown scratchpad.
 pub(crate) fn overlays_monitor(index: usize, hmonitor: isize) -> bool {
@@ -264,18 +268,24 @@ pub(crate) fn overlays_monitor(index: usize, hmonitor: isize) -> bool {
 
 /// the shown workspace changed (any way: keys, the bar, komorebic): leaving the canvas workspace hides the canvas
 pub fn canvas_workspace_shown(monitor: usize, workspace: usize) {
-    let leave = {
+    // This observer runs with WM held. Capture the visit, but never wait for
+    // CANVAS_TRANSITION here: the transition owner may be waiting for WM.
+    let visit = {
         let canvas = CANVAS.lock();
-        canvas.shown && canvas.at.is_some_and(|(m, w)| m == monitor && w != workspace)
+        (canvas.shown && canvas.at.is_some_and(|(m, w)| m == monitor && w != workspace))
+            .then_some(canvas.visit)
     };
-    if leave && let Some(wm) = CANVAS_WM.get() {
+    if let Some(visit) = visit && let Some(wm) = CANVAS_WM.get() {
         let wm = wm.clone();
-        std::thread::spawn(move || canvas_leave(&wm, false));
+        std::thread::spawn(move || {
+            let _transition = CANVAS_TRANSITION.lock();
+            canvas_leave_inner(&wm, false, Some(visit));
+        });
     }
 }
 
 static CANVAS: LazyLock<Mutex<Canvas>> =
-    LazyLock::new(|| Mutex::new(Canvas { hwnds: vec![], shown: false, back: None, at: None, event: 0, desk: None }));
+    LazyLock::new(|| Mutex::new(Canvas { hwnds: vec![], shown: false, back: None, at: None, visit: 0, event: 0, desk: None }));
 
 fn mark(hwnd: isize, on: bool) {
     use windows::Win32::Foundation::HANDLE;
@@ -494,37 +504,57 @@ pub fn canvas_push(wm: &Arc<Mutex<WindowManager>>) {
 
 /// `canvas`: go to the canvas, or back to the workspace you came from
 pub fn canvas_toggle(wm: &Arc<Mutex<WindowManager>>) {
+    let _transition = CANVAS_TRANSITION.lock();
     let shown = CANVAS.lock().shown;
     if shown {
-        canvas_leave(wm, true);
+        canvas_leave_inner(wm, true, None);
         return;
     }
-    let _ = CANVAS_WM.set(wm.clone());
-    // an empty workspace on the focused monitor (a new one after the last when none is empty)
-    let (monitor_idx, current, empty) = {
-        let wm = wm.lock();
-        let monitor_idx = wm.focused_monitor_idx();
-        let Some(monitor) = wm.focused_monitor() else { return };
-        let current = monitor.focused_workspace_idx();
-        let workspaces = monitor.workspaces();
-        let empty = workspaces
+    let mut manager = wm.lock();
+    if manager.is_paused { return; }
+    let monitor_idx = manager.focused_monitor_idx();
+    let Some(monitor) = manager.focused_monitor() else { return };
+    let current = monitor.focused_workspace_idx();
+    let workspaces = monitor.workspaces();
+    let empty = if super::numbered_workspaces() {
+        let Some(slot) = (0..=workspaces.len().min(super::ipc::IDS_PER_MONITOR))
+            .find(|&slot| monitor.numbered_temporary_workspace_available(monitor_idx, slot))
+        else {
+            tracing::warn!("hypr: canvas not shown: no available numbered workspace on monitor {monitor_idx}");
+            return;
+        };
+        slot
+    } else {
+        workspaces
             .iter()
             .enumerate()
             .find(|(i, w)| *i != current && w.containers().is_empty() && w.floating_windows().is_empty() && w.monocle_container.is_none())
             .map(|(i, _)| i)
-            .unwrap_or(workspaces.len());
-        (monitor_idx, current, empty)
+            .unwrap_or(workspaces.len())
     };
-    let _ = crate::process_command::run_command(wm, crate::core::SocketMessage::FocusWorkspaceNumber(empty));
+    let command = crate::core::SocketMessage::FocusMonitorWorkspaceNumber(monitor_idx, empty);
+    if let Err(error) = manager.process_command(command, std::io::sink()) {
+        tracing::warn!(%error, "hypr: canvas not shown: workspace selection failed");
+        return;
+    }
+    if manager.focused_monitor_idx() != monitor_idx
+        || manager.focused_monitor().map(|monitor| monitor.focused_workspace_idx()) != Some(empty)
+    {
+        tracing::warn!("hypr: canvas not shown: workspace selection was not applied");
+        return;
+    }
+    let _ = CANVAS_WM.set(wm.clone());
     let mut canvas = CANVAS.lock();
     canvas.hwnds.retain(|h| WindowsApi::is_window(*h));
     canvas.back = Some(current);
     canvas.at = Some((monitor_idx, empty));
+    canvas.visit = canvas.visit.wrapping_add(1);
     canvas.shown = true;
     ensure_desk(&mut canvas);
     signal(&mut canvas, true);
     let hwnds = canvas.hwnds.clone();
     drop(canvas);
+    drop(manager);
     slide(wm, hwnds.clone(), true, empty > current);
     canvas_announce(wm);
     tracing::info!("hypr: canvas shown ({} windows, came from workspace index {current})", hwnds.len());
@@ -532,9 +562,14 @@ pub fn canvas_toggle(wm: &Arc<Mutex<WindowManager>>) {
 
 /// hides the canvas; `go_back` = return to the workspace the canvas was entered from
 pub fn canvas_leave(wm: &Arc<Mutex<WindowManager>>, go_back: bool) {
+    let _transition = CANVAS_TRANSITION.lock();
+    canvas_leave_inner(wm, go_back, None);
+}
+
+fn canvas_leave_inner(wm: &Arc<Mutex<WindowManager>>, go_back: bool, visit: Option<u64>) {
     let (back, hwnds) = {
         let mut canvas = CANVAS.lock();
-        if !canvas.shown {
+        if !canvas.shown || visit.is_some_and(|visit| visit != canvas.visit) {
             return;
         }
         canvas.shown = false;

@@ -20,13 +20,11 @@ pub fn lua_path() -> PathBuf {
 }
 
 /// the config in use: hyprland.lua when it exists (through hyprlua.exe), else hyprland.conf
-pub fn load_config() -> conf::HyprConf {
+fn load_config() -> conf::HyprConf {
     // Aether: niri mode reads ~/.config/niri/config.kdl, translated into the same config
     if crate::niri::mode() {
         return crate::niri::load_as_hypr();
     }
-    // Hyprland's scrolling layout: a lone column fills the screen (fullscreen_on_one_column, on by default)
-    crate::niri::set_config(crate::niri::NiriConfig::default());
     let lua = lua_path();
     let mut conf = if std::env::var_os("HYPRLAND_CONFIG").is_none() && !crate::niri::infinitedesk() && lua.is_file() {
         lua::load(&lua)
@@ -82,6 +80,7 @@ use crate::core::DefaultLayout;
 use crate::core::SocketMessage;
 use crate::core::WindowKind;
 use crate::window_manager::WindowManager;
+use crate::workspace::Workspace;
 
 /// `rgba(33ccffee)`, `rgb(33ccff)`, `0xee33ccff` -> (r, g, b); the first colour of a gradient
 pub fn parse_colour(value: &str) -> Option<(u32, u32, u32)> {
@@ -98,35 +97,8 @@ pub fn parse_colour(value: &str) -> Option<(u32, u32, u32)> {
     Some(((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff))
 }
 
-/// Hyprland's layouts on komorebi's (until the real dwindle / master of milestone 2)
-pub fn layout_for(name: &str) -> Option<DefaultLayout> {
-    match name.trim() {
-        "dwindle" => Some(DefaultLayout::BSP),
-        "master" => None, // apply_master (orientation + mfact)
-        "scrolling" => Some(DefaultLayout::Scrolling),
-        _ => None, // "canvas" and others: leave the workspace as it is
-    }
-}
-
-/// The config as komorebi operations (gaps, borders, layout on every workspace).
-pub fn apply_messages(conf: &conf::HyprConf, workspaces: &[(usize, usize)]) -> Vec<SocketMessage> {
+fn border_messages(conf: &conf::HyprConf) -> Vec<SocketMessage> {
     let mut out = Vec::new();
-    let gaps_in = conf.get_i64("general:gaps_in").map(|v| v as i32);
-    // gaps_out may be "12" or "12 12 12 12" (css order): the first value for now
-    let gaps_out = conf.get("general:gaps_out").and_then(|v| v.split_whitespace().next()?.parse::<i32>().ok());
-    let layout = conf.get("general:layout").and_then(layout_for);
-    for &(monitor, workspace) in workspaces {
-        if let Some(gap) = gaps_in {
-            // Hyprland's gaps_in is per side between windows; komorebi's container padding is the same idea
-            out.push(SocketMessage::ContainerPadding(monitor, workspace, gap));
-        }
-        if let Some(gap) = gaps_out {
-            out.push(SocketMessage::WorkspacePadding(monitor, workspace, gap));
-        }
-        if let Some(layout) = layout {
-            out.push(SocketMessage::WorkspaceLayout(monitor, workspace, layout));
-        }
-    }
     if let Some(width) = conf.get_i64("general:border_size") {
         out.push(SocketMessage::Border(width > 0));
         out.push(SocketMessage::BorderWidth(width as i32));
@@ -144,45 +116,326 @@ pub fn apply_messages(conf: &conf::HyprConf, workspaces: &[(usize, usize)]) -> V
 }
 
 static ALT_TOO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NUMBERED_WORKSPACES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// re-reads hyprland.conf and applies it again (hyprctl reload): binds, gaps, borders, layout - no exec-once
-pub fn reload(wm: &Arc<Mutex<WindowManager>>) {
-    *looks::ANIM_OVERRIDE.lock().unwrap() = None; // the file decides again
-    let conf = load_config();
-    load(wm, &conf);
-    tracing::info!("hypr: reloaded ({} binds)", conf.binds.len());
+fn workspace_gaps(conf: &conf::HyprConf) -> (Option<i32>, Option<i32>) {
+    let gaps_in = conf.get_i64("general:gaps_in").map(|v| v as i32);
+    // gaps_out may be "12" or "12 12 12 12" (css order): use the first value.
+    let gaps_out = conf.get("general:gaps_out").and_then(|v| v.split_whitespace().next()?.parse::<i32>().ok());
+    (gaps_in, gaps_out)
 }
 
-fn load(wm: &Arc<Mutex<WindowManager>>, conf: &conf::HyprConf) {
+#[derive(Clone, Copy)]
+enum WorkspaceLayoutDefaults {
+    Unchanged,
+    Scrolling,
+    Dwindle { set_bsp: bool, multiplier: Option<f32>, ratio: Option<f32> },
+    Master { layout: DefaultLayout, mfact: f32 },
+}
+
+impl WorkspaceLayoutDefaults {
+    fn from_config(conf: &conf::HyprConf) -> Self {
+        match conf.get("general:layout").map(str::trim) {
+            Some("master") => Self::Master {
+                layout: master_layout(conf.get("master:orientation").unwrap_or("left")),
+                mfact: conf.get_f64("master:mfact").unwrap_or(0.55) as f32,
+            },
+            Some("scrolling") => Self::Scrolling,
+            layout @ (Some("dwindle" | "canvas" | "") | None) => Self::Dwindle {
+                set_bsp: layout == Some("dwindle"),
+                multiplier: conf.get_f64("dwindle:split_width_multiplier").map(|v| v as f32),
+                // Hyprland 1.0 is even; ours is the first window's share.
+                ratio: conf.get_f64("dwindle:default_split_ratio").map(|v| (v as f32 / 2.0).clamp(0.05, 0.95)),
+            },
+            _ => Self::Unchanged,
+        }
+    }
+
+    // An option keyword applies options for the accepted layout. It isn't a
+    // general:layout command and must not reselect scrolling or BSP.
+    fn options_only(self) -> Self {
+        match self {
+            Self::Scrolling => Self::Unchanged,
+            Self::Dwindle { multiplier, ratio, .. } => Self::Dwindle { set_bsp: false, multiplier, ratio },
+            other => other,
+        }
+    }
+
+    fn apply(self, workspace: &mut Workspace) {
+        match self {
+            Self::Dwindle { set_bsp, multiplier, ratio } => {
+                if set_bsp {
+                    workspace.layout = crate::core::Layout::Default(DefaultLayout::BSP);
+                }
+                let mut options = workspace.layout_options.unwrap_or_else(empty_layout_options);
+                let mut dwindle = options.dwindle.unwrap_or_default();
+                dwindle.split_width_multiplier = multiplier;
+                dwindle.default_ratio = ratio;
+                options.dwindle = Some(dwindle);
+                workspace.layout_options = Some(options);
+            }
+            Self::Master { layout, mfact } => {
+                workspace.layout = crate::core::Layout::Default(layout);
+                workspace.layout_options = Some(with_main_ratio(workspace.layout_options, mfact));
+            }
+            Self::Scrolling => workspace.layout = crate::core::Layout::Default(DefaultLayout::Scrolling),
+            Self::Unchanged => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NumberedWorkspaceDefaults {
+    gaps_in: Option<i32>,
+    gaps_out: Option<i32>,
+    layout: WorkspaceLayoutDefaults,
+}
+
+static NUMBERED_DEFAULTS: Mutex<NumberedWorkspaceDefaults> = Mutex::new(NumberedWorkspaceDefaults {
+    gaps_in: None, gaps_out: None, layout: WorkspaceLayoutDefaults::Unchanged,
+});
+
+impl NumberedWorkspaceDefaults {
+    fn from_config(conf: &conf::HyprConf) -> Self {
+        let (gaps_in, gaps_out) = workspace_gaps(conf);
+        Self { gaps_in, gaps_out, layout: WorkspaceLayoutDefaults::from_config(conf) }
+    }
+
+    fn apply(self, workspace: &mut Workspace) {
+        workspace.container_padding = self.gaps_in.or(workspace.container_padding);
+        workspace.workspace_padding = self.gaps_out.or(workspace.workspace_padding);
+        self.layout.apply(workspace);
+    }
+}
+
+pub(crate) fn apply_numbered_workspace_defaults(workspace: &mut Workspace) {
+    if !numbered_workspaces() { return; }
+    NUMBERED_DEFAULTS.lock().apply(workspace);
+}
+// Preserve the last applied explicit bindings separately from generated defaults
+// and resolved SUPER aliases. A refused reload must not change this view.
+static CONFIGURED_BINDS: Mutex<Vec<conf::Bind>> = Mutex::new(Vec::new());
+
+fn append_binds(extra: &[conf::Bind]) {
+    let mut configured = CONFIGURED_BINDS.lock();
+    if numbered_workspaces() {
+        configured.extend_from_slice(extra);
+        let all = if ALT_TOO.load(std::sync::atomic::Ordering::Relaxed) {
+            binds::alt_variants(&configured, true)
+        } else {
+            configured.clone()
+        };
+        binds::set_binds(&all, true);
+    } else {
+        let mut all = binds::current_binds();
+        all.extend_from_slice(extra);
+        binds::set_binds(&all, false);
+    }
+}
+
+pub(crate) fn numbered_workspaces() -> bool {
+    NUMBERED_WORKSPACES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn check_numbered_workspace_slot(slot: usize) -> color_eyre::Result<()> {
+    if numbered_workspaces() && slot >= ipc::IDS_PER_MONITOR {
+        color_eyre::eyre::bail!("workspace number must be between 1 and {} on a monitor", ipc::IDS_PER_MONITOR);
+    }
+    Ok(())
+}
+
+/// re-reads hyprland.conf and applies it again (hyprctl reload): binds, gaps, borders, layout - no exec-once
+pub fn reload(wm: &Arc<Mutex<WindowManager>>) -> color_eyre::Result<()> {
+    load(wm, load_config)
+}
+
+// Config writer lock order: config → WM → defaults/binds/rules. Allocation
+// only reads the defaults, never this gate. Best-effort helpers that acquire
+// WM themselves run after releasing WM, but before the next config writer.
+static ACCEPTED_CONFIG: Mutex<Option<conf::HyprConf>> = Mutex::new(None);
+
+fn check_config_admission(wm: &WindowManager) -> color_eyre::Result<()> {
+    if wm.is_paused {
+        color_eyre::eyre::bail!("Hypr config refused: window manager is paused");
+    }
+    Ok(())
+}
+
+fn apply_workspace_settings(wm: &mut WindowManager, settings: NumberedWorkspaceDefaults) {
+    for monitor in wm.monitors_mut() {
+        for workspace in monitor.workspaces_mut() {
+            settings.apply(workspace);
+        }
+    }
+}
+
+fn retile_configured_workspaces(wm: &mut WindowManager, settings: NumberedWorkspaceDefaults) {
+    let reset_resize = matches!(settings.layout,
+        WorkspaceLayoutDefaults::Master { .. } | WorkspaceLayoutDefaults::Dwindle { .. });
+    if (!matches!(settings.layout, WorkspaceLayoutDefaults::Unchanged) || settings.gaps_in.is_some() || settings.gaps_out.is_some())
+        && let Err(error) = wm.retile_all(!reset_resize)
+    {
+        tracing::warn!(%error, "hypr: workspace config applied, but retiling failed");
+    }
+}
+
+fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -> color_eyre::Result<()> {
+    let mut accepted = ACCEPTED_CONFIG.lock();
+    let mut manager = wm.lock();
+    check_config_admission(&manager)?;
+    let conf = if crate::niri::mode() {
+        // The legacy niri loader also publishes column settings. Keep admission
+        // locked for that path; ordinary Hypr/Lua parsing has no WM side effects.
+        read()
+    } else {
+        drop(manager);
+        let conf = read();
+        manager = wm.lock();
+        check_config_admission(&manager)?;
+        conf
+    };
     let alt_too = ALT_TOO.load(std::sync::atomic::Ordering::SeqCst);
-    let all = if alt_too { binds::with_alt_variants(&conf.binds) } else { conf.binds.clone() };
-    let unknown = binds::set_binds(&all);
+    let numbered = conf.dynamic_numbered_workspaces() && !crate::niri::mode();
+    let all = if alt_too { binds::alt_variants(&conf.binds, numbered) } else { conf.binds.clone() };
+    let workspace_rules = rules::parse_workspace_rules(&conf);
+    if numbered {
+        if let Some((monitor, _)) = manager.monitors().iter().enumerate().find(|(_, monitor)| !monitor.fits_numbered_workspaces()) {
+            color_eyre::eyre::bail!("numbered mode refused: monitor {} exceeds {} slots", monitor + 1, ipc::IDS_PER_MONITOR);
+        }
+        if !crate::monitor_reconciliator::cached_monitors_fit_numbered_workspaces() {
+            color_eyre::eyre::bail!("numbered mode refused: cached display exceeds {} slots", ipc::IDS_PER_MONITOR);
+        }
+        if crate::WORKSPACE_MATCHING_RULES.lock().iter().any(|rule| rule.workspace_index >= ipc::IDS_PER_MONITOR) {
+            color_eyre::eyre::bail!("numbered mode refused: workspace rule exceeds {} slots", ipc::IDS_PER_MONITOR);
+        }
+    }
+    if !crate::niri::mode() {
+        // Hyprland scrolling: a lone column fills the screen by default.
+        crate::niri::set_config(crate::niri::NiriConfig::default());
+    }
+    *looks::ANIM_OVERRIDE.lock().unwrap() = None;
+    let settings = NumberedWorkspaceDefaults::from_config(&conf);
+    if numbered {
+        *NUMBERED_DEFAULTS.lock() = settings;
+        for rule in &workspace_rules {
+            if let Some((m, w)) = ipc::workspace_of(rule.id)
+                && let Some(monitor) = manager.monitors_mut().get_mut(m)
+            {
+                monitor.ensure_workspace_count(w + 1);
+            }
+        }
+    }
+    apply_workspace_settings(&mut manager, settings);
+    apply_layout_globals(&conf);
+    let count = rules::set_rules(&conf.window_rules, workspace_rules);
+    let (changed, unknown) = {
+        let mut configured = CONFIGURED_BINDS.lock();
+        let changed = NUMBERED_WORKSPACES.swap(numbered, std::sync::atomic::Ordering::Relaxed) != numbered;
+        *configured = conf.binds.clone();
+        (changed, binds::set_binds(&all, numbered))
+    };
+    if changed {
+        for monitor in manager.monitors_mut() {
+            for workspace in monitor.workspaces_mut() {
+                workspace.numbered_overview_identity = Default::default();
+            }
+        }
+    }
+    if numbered {
+        manager.tidy_dynamic_workspaces();
+    }
+    if changed || numbered {
+        ipc::on_state(&crate::state::State::from(&*manager));
+    }
+    retile_configured_workspaces(&mut manager, settings);
+    *accepted = Some(conf.clone());
+    drop(manager);
     if !unknown.is_empty() {
         tracing::warn!("hypr: keys not understood: {unknown:?}");
     }
-    let workspaces: Vec<(usize, usize)> = {
-        let wm = wm.lock();
-        wm.monitors()
-            .iter()
-            .enumerate()
-            .flat_map(|(m, monitor)| (0..monitor.workspaces().len()).map(move |w| (m, w)))
-            .collect()
-    };
-    for message in apply_messages(conf, &workspaces) {
+    for message in border_messages(&conf) {
         if let Err(error) = crate::process_command::run_command(wm, message) {
             tracing::warn!("hypr: applying the config: {error}");
         }
     }
-    apply_dwindle(wm, conf);
-    apply_master(wm, conf);
-    let count = rules::set_rules(&conf.window_rules, rules::parse_workspace_rules(conf));
+    ensure_configured_desktop(&conf);
     if count > 0 {
         tracing::info!("hypr: {count} window rules");
     }
     for message in rules::workspace_rule_messages() {
         let _ = crate::process_command::run_command(wm, message);
     }
-    looks::apply(wm, conf);
+    looks::apply(wm, &conf);
+    tracing::info!("hypr: applied config ({} binds)", conf.binds.len());
+    Ok(())
+}
+
+fn accepted_option(key: &str) -> Option<String> {
+    ACCEPTED_CONFIG.lock().as_ref()?.get(key).map(str::to_owned)
+}
+
+fn apply_keyword(wm: &Arc<Mutex<WindowManager>>, key: &str, value: &str) -> color_eyre::Result<()> {
+    let mut accepted = ACCEPTED_CONFIG.lock();
+    let mut manager = wm.lock();
+    check_config_admission(&manager)?;
+    let conf = conf::HyprConf::parse_str(&format!("{key} = {value}"), &config_path());
+    if !conf.window_rules.is_empty() {
+        rules::add_rules(&conf.window_rules);
+        return Ok(());
+    }
+    if !conf.binds.is_empty() {
+        append_binds(&conf.binds);
+        return Ok(());
+    }
+
+    let layout_keyword = key == "general:layout" || key.starts_with("master:") || key.starts_with("dwindle:");
+    let (gaps_in, gaps_out) = workspace_gaps(&conf);
+    if layout_keyword || gaps_in.is_some() || gaps_out.is_some() {
+        let full = accepted.get_or_insert_with(conf::HyprConf::default);
+        full.options.extend(conf.options.clone());
+        let effective = NumberedWorkspaceDefaults::from_config(full);
+        if numbered_workspaces() {
+            *NUMBERED_DEFAULTS.lock() = effective;
+        }
+        // Apply the accepted value without rewriting unrelated per-workspace settings.
+        let layout = match key {
+            "general:layout" => effective.layout,
+            _ if layout_keyword => effective.layout.options_only(),
+            _ => WorkspaceLayoutDefaults::Unchanged,
+        };
+        let settings = NumberedWorkspaceDefaults { gaps_in, gaps_out, layout };
+        apply_workspace_settings(&mut manager, settings);
+        if layout_keyword {
+            apply_layout_globals(full);
+        }
+        retile_configured_workspaces(&mut manager, settings);
+    }
+    if key == "animations:enabled" {
+        *looks::ANIM_OVERRIDE.lock().unwrap() = conf.get_bool(key);
+    }
+    drop(manager);
+
+    let messages = border_messages(&conf);
+    let update_looks = key.starts_with("animation") || key.starts_with("bezier") || key.starts_with("decoration:")
+        || key.starts_with("general:col") || key.starts_with("aether:");
+    if messages.is_empty() && !layout_keyword && gaps_in.is_none() && gaps_out.is_none() && !update_looks {
+        tracing::info!("hypr ipc: keyword {key} is not applied at runtime yet");
+    }
+    for message in messages {
+        let _ = crate::process_command::run_command(wm, message);
+    }
+    // Preserve the historical layout-side effects, but don't reinstall file rules.
+    if layout_keyword && let Some(full) = accepted.as_ref() {
+        ensure_configured_desktop(full);
+    }
+    if update_looks {
+        let mut full = accepted.as_ref().cloned().unwrap_or_default();
+        full.options.extend(conf.options.clone());
+        full.beziers.extend(conf.beziers.iter().cloned());
+        full.animations.extend(conf.animations.iter().cloned());
+        looks::apply(wm, &full);
+    }
+    Ok(())
 }
 
 /// `komorebi --hyprland`: reads hyprland.conf, applies it, starts the keybinds, runs `exec-once`.
@@ -201,7 +454,16 @@ pub fn start(wm: Arc<Mutex<WindowManager>>, alt_too: bool) {
         let extra = binds::with_alt_variants(&conf.binds).len() - conf.binds.len();
         tracing::info!("hypr: ALT works like SUPER ({extra} binds with both)");
     }
-    load(&wm, &conf);
+    if let Err(error) = load(&wm, || conf.clone()) {
+        // Startup has no previously applied Hypr config. Keep the legacy
+        // routes and still install the user's explicit legacy configuration.
+        tracing::warn!(%error, "hypr: keeping legacy workspace mode at startup");
+        let mut legacy = conf.clone();
+        legacy.options.remove("general:dynamic_numbered_workspaces");
+        if let Err(error) = load(&wm, || legacy) {
+            tracing::warn!(%error, "hypr: failed to load startup configuration");
+        }
+    }
 
 
     for command in &conf.exec_once {
@@ -231,15 +493,12 @@ mod tests {
     }
 
     #[test]
-    fn the_users_config_applies() {
+    fn border_config_messages() {
         let c = conf::HyprConf::parse_str("general {\n gaps_in = 5\n gaps_out = 12\n border_size = 2\n layout = dwindle\n col.active_border = rgba(33ccffee) rgba(00ff99ee) 45deg\n}\n", std::path::Path::new("."));
-        let messages = apply_messages(&c, &[(0, 0), (0, 1)]);
+        let messages = border_messages(&c);
         let text = serde_json::to_string(&messages).unwrap();
-        assert!(text.contains("ContainerPadding"), "{text}");
-        assert!(text.contains("WorkspacePadding"));
-        assert!(text.contains("BSP"));
         assert!(text.contains("BorderWidth"));
-        assert_eq!(messages.len(), 3 * 2 + 3);
+        assert_eq!(messages.len(), 3);
     }
 }
 
@@ -287,33 +546,15 @@ fn empty_layout_options() -> crate::core::LayoutOptions {
     crate::core::LayoutOptions { scrolling: None, grid: None, column_ratios: None, row_ratios: None, dwindle: None }
 }
 
-/// turns Hyprland's dwindle on for every workspace (keeps flips / ratios already made)
-fn apply_dwindle(wm: &Arc<Mutex<WindowManager>>, conf: &conf::HyprConf) {
+fn apply_layout_globals(conf: &conf::HyprConf) {
     let split = conf.get_f64("dwindle:force_split").unwrap_or(0.0).clamp(0.0, 2.0) as u8;
     crate::animation::FORCE_SPLIT.store(split, std::sync::atomic::Ordering::Relaxed);
     let live = conf.get_bool("aether:toggle_live_resize").unwrap_or(true);
     crate::animation::TOGGLE_LIVE_RESIZE.store(live, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn ensure_configured_desktop(conf: &conf::HyprConf) {
     if conf.get_bool("aether:desktop_window").unwrap_or(true) { crate::progman::ensure(); }
-    let layout = conf.get("general:layout").unwrap_or("dwindle").trim().to_string();
-    // dwindle is Hyprland's default; canvas is not part of the window manager yet: dwindle meanwhile
-    if !matches!(layout.as_str(), "dwindle" | "canvas" | "") {
-        return;
-    }
-    let multiplier = conf.get_f64("dwindle:split_width_multiplier").map(|v| v as f32);
-    // Hyprland's default_split_ratio is 0.1-1.9 with 1.0 = even; ours is the share given to the first window
-    let default_ratio = conf.get_f64("dwindle:default_split_ratio").map(|v| (v as f32 / 2.0).clamp(0.05, 0.95));
-    let mut wm = wm.lock();
-    for monitor in wm.monitors_mut() {
-        for workspace in monitor.workspaces_mut() {
-            let mut options = workspace.layout_options.unwrap_or_else(empty_layout_options);
-            let mut dwindle = options.dwindle.unwrap_or_default();
-            dwindle.split_width_multiplier = multiplier;
-            dwindle.default_ratio = default_ratio;
-            options.dwindle = Some(dwindle);
-            workspace.layout_options = Some(options);
-        }
-    }
-    let _ = wm.retile_all(false);
 }
 
 /// `togglesplit` / `resizeactive` on a dwindle workspace, done on the split itself. False when the focused workspace
@@ -425,23 +666,6 @@ fn with_main_ratio(options: Option<crate::core::LayoutOptions>, mfact: f32) -> c
     options
 }
 
-/// `layout = master`: komorebi's stack layouts by master:orientation, master:mfact as the main area's share
-fn apply_master(wm: &Arc<Mutex<WindowManager>>, conf: &conf::HyprConf) {
-    if conf.get("general:layout").map(str::trim) != Some("master") {
-        return;
-    }
-    let layout = master_layout(conf.get("master:orientation").unwrap_or("left"));
-    let mfact = conf.get_f64("master:mfact").unwrap_or(0.55) as f32;
-    let mut wm = wm.lock();
-    for monitor in wm.monitors_mut() {
-        for workspace in monitor.workspaces_mut() {
-            workspace.layout = crate::core::Layout::Default(layout);
-            workspace.layout_options = Some(with_main_ratio(workspace.layout_options, mfact));
-        }
-    }
-    let _ = wm.retile_all(false);
-}
-
 /// `layoutmsg` on a master workspace: mfact exact N / mfact +-N, orientationleft/right/top/bottom/center/next/prev
 pub fn master_action(wm: &Arc<Mutex<WindowManager>>, arg: &str) -> bool {
     let mut words = arg.split_whitespace();
@@ -527,19 +751,6 @@ fn fullscreen_message(hwnd: isize, size: crate::core::Rect, in_monocle: bool) ->
     }
     FULLSCREEN.lock().insert(hwnd, size);
     Some(if in_monocle { SocketMessage::Retile } else { SocketMessage::ToggleMonocle })
-}
-
-/// dwindle / master options for a (partial) config: hyprland.conf on load, or a `keyword general:layout ...`
-pub fn apply_layouts(wm: &Arc<Mutex<WindowManager>>, conf: &conf::HyprConf) {
-    apply_dwindle(wm, conf);
-    apply_master(wm, conf);
-    let count = rules::set_rules(&conf.window_rules, rules::parse_workspace_rules(conf));
-    if count > 0 {
-        tracing::info!("hypr: {count} window rules");
-    }
-    for message in rules::workspace_rule_messages() {
-        let _ = crate::process_command::run_command(wm, message);
-    }
 }
 
 /// Aether: windows the WM never tiles. A game in borderless fullscreen (no caption, covering its whole monitor) is

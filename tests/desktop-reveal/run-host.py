@@ -25,6 +25,14 @@ literal = lambda path: json.dumps(str(path), ensure_ascii=False)
 # The mapped command is tested through the actual translate() body. External
 # serde is needed only by Action's test/dedup equality, not by translation.
 dispatch = (root / "hypr/dispatch.rs").read_text(encoding="utf-8")
+hypr = (root / "hypr/mod.rs").read_text(encoding="utf-8")
+ipc = (root / "hypr/ipc.rs").read_text(encoding="utf-8")
+slot_check = ""
+if "super::check_numbered_workspace_slot" in dispatch:
+    slot_check = hypr[hypr.index("pub(crate) fn check_numbered_workspace_slot"):
+                      hypr.index("\n}\n", hypr.index("pub(crate) fn check_numbered_workspace_slot")) + 2]
+    slot_check = slot_check.replace("color_eyre::Result", "Result").replace("color_eyre::eyre::bail!", "bail!")
+ipc_capacity = next(line for line in ipc.splitlines() if line.startswith("pub const IDS_PER_MONITOR:"))
 start = dispatch.index("// SocketMessage has no PartialEq")
 stop = dispatch.index("fn direction(", start)
 dispatch = dispatch[dispatch.index("use crate::core::Axis;"):start] + dispatch[stop:dispatch.index("#[cfg(test)]")]
@@ -48,8 +56,18 @@ mod core {
         ToggleOverview, ChangeLayout(DefaultLayout), Stop, Retile, Minimize, ToggleDesktop,
     }
 }
+mod hypr {
+    fn numbered_workspaces() -> bool { false }
+    mod ipc { ''' + ipc_capacity + ''' }
+    macro_rules! bail { ($($t:tt)*) => { return Err(()) }; }
+    type Result<T> = std::result::Result<T, ()>;
+''' + slot_check + '''
+    pub(super) mod dispatch {
 ''' + dispatch + '''
+    }
+}
 fn main() {
+    use hypr::dispatch::{translate, Action};
     assert!(matches!(translate("toggledesktop", ""), Action::Wm(commands)
         if matches!(commands.as_slice(), [core::SocketMessage::ToggleDesktop])), "toggledesktop did not dispatch one WM command");
     assert!(matches!(translate("toggledesktop", "unexpected"), Action::Unsupported(_)));
@@ -73,6 +91,7 @@ wm_policy = wm[wm.index("    pub(crate) fn clear_desktop_reveal"):wm.index("    
 monitor = (root / "monitor.rs").read_text(encoding="utf-8")
 monitor_focus = monitor[monitor.index("    pub fn focus_workspace("):monitor.index("\n}\n\n#[cfg(test)]", monitor.index("    pub fn update_focused_workspace("))]
 fixture = Path(__file__).with_name("wm-fixture.rs").read_text(encoding="utf-8")
+fixture = fixture.replace("/* WORKSPACE_SLOT_CHECK */", slot_check.replace("-> Result<()>", "-> super::eyre::Result<()>").replace("bail!", "slot_bail!"))
 fixture = fixture.replace("/* WM_POLICY */", wm_policy.replace("    #[tracing::instrument(skip(self))]\n", ""))
 fixture = fixture.replace("/* MONITOR_FOCUS */", monitor_focus)
 commands = (root / "process_command.rs").read_text(encoding="utf-8")

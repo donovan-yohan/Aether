@@ -21,6 +21,7 @@ pub mod dwindle_tree;
 pub mod park;
 mod placement_lane;
 pub mod overview;
+mod overview_motion;
 pub mod progman;
 pub mod process_command;
 pub mod process_event;

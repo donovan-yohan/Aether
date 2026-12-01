@@ -1404,6 +1404,7 @@ impl StaticConfig {
     pub fn postload(path: &PathBuf, wm: &Arc<Mutex<WindowManager>>) -> eyre::Result<()> {
         let mut value = Self::read(path)?;
         let mut wm = wm.lock();
+        value.check_numbered_workspace_capacity()?;
 
         let configs_with_preference: Vec<_> =
             DISPLAY_INDEX_PREFERENCES.read().keys().copied().collect();
@@ -1578,8 +1579,20 @@ impl StaticConfig {
         Ok(())
     }
 
+    pub(crate) fn check_numbered_workspace_capacity(&self) -> eyre::Result<()> {
+        if let Some(monitors) = &self.monitors {
+            for monitor in monitors {
+                if let Some(last) = monitor.workspaces.len().checked_sub(1) {
+                    crate::hypr::check_numbered_workspace_slot(last)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn reload(path: &PathBuf, wm: &mut WindowManager) -> eyre::Result<()> {
         let mut value = Self::read(path)?;
+        value.check_numbered_workspace_capacity()?;
 
         value.apply_globals()?;
 

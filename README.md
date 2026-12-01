@@ -67,6 +67,32 @@ aetherwm reload                # after editing hyprland.conf
 aetherwm stop
 ```
 
+### On-demand numbered workspaces
+
+Opt in with `general:dynamic_numbered_workspaces = true` in `hyprland.conf`, then run `aetherwm reload`.
+Unbound **Alt+1–9** and **Alt+0** select workspaces 1–10 on the selected monitor (0 selects 10).
+Explicit bindings and `--hyprland-alt` aliases take precedence. The generated bindings are for the
+top-row digits in the default submap, not the numeric keypad or other submaps.
+
+Opt-in is refused if a connected or cached display, or a workspace matching rule, already uses
+routes beyond ten slots per monitor. Reload then leaves the running configuration and legacy routes
+unchanged. Startup logs the refusal and uses the explicit legacy configuration. Resolve the legacy
+routes before enabling; no windows are moved or renumbered by the opt-in check.
+
+If the window manager is paused, reload and runtime config keywords are refused. Unpause and retry.
+`aetherwm reload` and `hyprctl reload` report the server's `ok` or `error: …` reply; the current CLI
+exit status alone does not distinguish a server refusal from an accepted reload. Runtime layout and
+gap keywords build on the last accepted configuration; reload is what picks up file edits.
+
+An inactive workspace disappears from Hypr IPC and the native overview when its last window leaves.
+Named, configured and explicitly ensured workspaces stay available. Numbers do not shift when another
+workspace disappears; monitor 2 still uses IPC IDs 11–20. This is separate from niri's trailing empty workspace.
+Legacy Komorebi state and cycling still use dense numeric slots; their empty positions are not overview
+cards or Hypr IPC workspaces. The temporary app launcher can reuse an unclaimed empty slot without
+shifting numbers or reusing the previous workspace. Canvas stays hidden if it cannot select an
+available numbered workspace. Moving an entire workspace between monitors is unavailable because the
+legacy move would shift its neighbors; moving individual windows still works.
+
 ## In this repo
 
 | Folder | What it is |

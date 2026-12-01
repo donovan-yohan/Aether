@@ -57,6 +57,24 @@ The interaction follows [end-4's July 2025 Quickshell overview](https://github.c
 preview while dragging, then send the exact grabbed window on release. Aether uses its existing
 Windows DWM overview and does not require a Quickshell change or additional capture loop.
 
+### Configure overview motion
+
+The native overview has its own animation in `hyprland.conf`. For example:
+
+```ini
+animations {
+    bezier = overviewSpring, 0.42, 1.67, 0.21, 0.90
+    animation = overview, 1, 3.5, overviewSpring
+}
+```
+
+Reload to apply it. The fields are enable (`0` or `1`), speed in deciseconds (`3.5` is 350 ms),
+and a named Bézier curve. Enabled durations are limited to 10–1000 ms. The overview uses `global`
+when no `overview` entry is set, or Caelestia's 350 ms fast spatial curve when neither is set.
+`animations:enabled = false` and the Windows **Animation effects** setting also disable the zoom.
+These settings apply to opening and normal closing. Dragged thumbnails track the pointer directly,
+and accepted drops still dismiss immediately so a stale preview cannot be mistaken for the move.
+
 ### Reveal the desktop on all monitors
 
 `toggledesktop` is opt-in and requires `--hyprland` without `--niri`. Classic and Niri modes reject

@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 
 pub use engine::AnimationEngine;
 pub mod animation_manager;
+pub(crate) mod curve;
 pub mod engine;
 pub mod lerp;
 pub mod prefix;

@@ -625,6 +625,16 @@ pub(crate) fn reserves_for_launcher(workspace: &Workspace) -> bool {
     })
 }
 
+/// Unlike drop admission, reclaiming session state must also leave the live
+/// launcher return route intact until its owner has settled.
+pub(crate) fn owns_numbered_workspace(workspace: &Workspace) -> bool {
+    workspace.launch_identity.get().is_some_and(|id| {
+        ACTIVE.lock().iter().any(|session| {
+            session.lease.temporary.workspace == id.get() || session.lease.origin.workspace == id.get()
+        })
+    })
+}
+
 fn pid_of(hwnd: HWND) -> u32 {
     let mut pid = 0;
     unsafe {
@@ -710,17 +720,29 @@ fn visible_window_owners(workspace: &Workspace) -> Vec<(isize, (u32, u32))> {
 fn reserve(wm: &mut WindowManager, index: usize, id: isize, device: &str) -> Option<Lease> {
     let monitor = wm.monitors().get(index)?;
     let origin = location(monitor, monitor.focused_workspace_idx())?;
-    let temp_index = monitor.new_workspace_idx();
-    if temp_index >= IDS_PER_MONITOR
-        || monitor.workspace_names.contains_key(&temp_index)
-        || super::rules::has_workspace_rule(workspace_id(index, temp_index))
-        || ACTIVE
-            .lock()
-            .iter()
-            .any(|s| s.lease.temporary.monitor == id)
+    if ACTIVE
+        .lock()
+        .iter()
+        .any(|s| s.lease.temporary.monitor == id)
     {
         return None;
     }
+    let append = monitor.new_workspace_idx();
+    let numbered = super::numbered_workspaces();
+    let temp_index = if numbered {
+        // Keep ordinary append priority, but dense keyboard allocation can
+        // fill the vector without occupying every numbered route.
+        std::iter::once(append).chain(0..append.min(IDS_PER_MONITOR))
+            .find(|&slot| monitor.numbered_temporary_workspace_available(index, slot))?
+    } else {
+        if append >= IDS_PER_MONITOR
+            || monitor.workspace_names.contains_key(&append)
+            || super::rules::has_workspace_rule(workspace_id(index, append))
+        {
+            return None;
+        }
+        append
+    };
 
     let last_selected = monitor.last_focused_workspace;
     let windows = visible_window_owners(monitor.focused_workspace()?);
@@ -750,7 +772,7 @@ fn reserve(wm: &mut WindowManager, index: usize, id: isize, device: &str) -> Opt
         windows,
     };
 
-    // Stamp a fresh workspace and append through the normal monitor path.
+    // Stamp a new lease identity, even when borrowing a reusable dense slot.
     let mut workspace = Workspace::default();
     let identity = workspace.launch_identity.capture()?;
     if previous_index == index {
@@ -761,7 +783,11 @@ fn reserve(wm: &mut WindowManager, index: usize, id: isize, device: &str) -> Opt
     }
     wm.focus_existing_monitor(index);
     let monitor = &mut wm.monitors_mut()[index];
-    monitor.append_dynamic_workspace(workspace);
+    if temp_index == append {
+        monitor.append_dynamic_workspace(workspace);
+    } else {
+        monitor.workspaces_mut()[temp_index].launch_identity = workspace.launch_identity;
+    }
     monitor.focus_existing_workspace(temp_index);
     let temporary = Location {
         monitor: id,
@@ -977,6 +1003,11 @@ fn cleanup(wm: &mut WindowManager, lease: Lease, device: &str) {
     if crate::quit::requested() {
         return;
     }
+    // Numbered admission reuses holes under the WM lock. Leave the storage,
+    // previous route and any per-slot configuration in place.
+    if super::numbered_workspaces() {
+        return;
+    }
     let Some(index) = monitor_index(wm, lease.temporary.monitor, device) else {
         return;
     };
@@ -1033,7 +1064,7 @@ fn finish(
     device: Arc<str>,
     owned: Option<(u32, Arc<OwnedHandle>)>,
 ) {
-    let retry_cleanup = owned.is_some();
+    let retry_cleanup = owned.is_some() && !super::numbered_workspaces();
     let _ = retirement_sender().send(Retirement {
         lease,
         device: device.clone(),

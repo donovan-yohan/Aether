@@ -119,6 +119,10 @@ pub struct Animation {
 }
 
 impl HyprConf {
+    pub(crate) fn dynamic_numbered_workspaces(&self) -> bool {
+        self.get_bool("general:dynamic_numbered_workspaces") == Some(true)
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.options.get(key).map(String::as_str)
     }
