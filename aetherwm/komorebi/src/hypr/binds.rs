@@ -10,7 +10,7 @@
 //! - A consumed combo with SUPER or ALT injects an unassigned key (0xE8) so the Start menu / menu bar does not
 //!   open on release - and Aether's shell, which opens its launcher on a lone SUPER tap, sees a key press too.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -648,21 +648,18 @@ fn queue(bind: &Bind) {
     }
 }
 
-fn route_overview_layout(bind: &Bind, dispatch: bool) -> bool {
-    RELEASE_WM.get().is_some_and(|wm| {
-        crate::overview::LayoutEdit::from_binding(&bind.dispatcher, &bind.arg)
-            .is_some_and(|edit| crate::overview::queue_layout_edit(wm, edit, dispatch))
-    })
+fn route_overview_layout(bind: &Bind, dispatch: bool, owner: Option<u64>) -> Option<u64> {
+    let wm = RELEASE_WM.get()?;
+    let edit = crate::overview::LayoutEdit::from_binding(&bind.dispatcher, &bind.arg)?;
+    crate::overview::queue_layout_edit(wm, edit, dispatch, owner)
 }
 
-fn queue_key(bind: &Bind, dispatch: bool) -> bool {
-    if route_overview_layout(bind, dispatch) {
-        return true;
-    }
-    if dispatch {
+fn queue_key(bind: &Bind, dispatch: bool, owner: Option<u64>) -> Option<u64> {
+    let routed = route_overview_layout(bind, dispatch, owner);
+    if routed.is_none() && owner.is_none() && dispatch {
         queue(bind);
     }
-    false
+    routed
 }
 
 fn inject_mask() {
@@ -716,6 +713,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
     let up = info.flags.0 & LLKHF_UP.0 != 0;
     let vk = info.vkCode;
+    // A press consumed by the overview owns its repeat and release even after
+    // that overview closes. Synthetic input cannot release a physical key's claim.
+    static OVERVIEW_HELD: Mutex<Option<HashMap<(u32, bool), u64>>> = Mutex::new(None);
+    let key = (vk, injected);
+    let owner = OVERVIEW_HELD.lock().as_mut().and_then(|held| {
+        if up { held.remove(&key) } else { held.get(&key).copied() }
+    });
+    let remember = |session| {
+        OVERVIEW_HELD.lock().get_or_insert_with(HashMap::new).insert(key, session);
+    };
 
     let bit = modifier_bit(vk);
     if bit != 0 {
@@ -727,14 +734,20 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if lone {
                 let binds = matching(Trigger::Key(vk), mods, true);
                 for bind in &binds {
-                    queue_key(bind, true);
+                    queue_key(bind, true, owner);
                 }
             }
         } else {
             if MODS.load(Ordering::SeqCst) & bit == 0 {
                 OTHER_KEY.store(false, Ordering::SeqCst);
             }
-            MODS.fetch_or(bit, Ordering::SeqCst);
+            let mods = MODS.fetch_or(bit, Ordering::SeqCst) | bit;
+            if owner.is_none()
+                && let Some(session) = matching(Trigger::Key(vk), mods, true)
+                    .iter().find_map(|bind| route_overview_layout(bind, false, None))
+            {
+                remember(session);
+            }
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
@@ -760,14 +773,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         held.remove(&vk);
         drop(held_guard);
         let binds = matching(Trigger::Key(vk), mods, true);
-        if !binds.is_empty() {
-            let mut overview_owned = false;
-            for bind in &binds {
-                overview_owned |= queue_key(bind, true);
-            }
-            if overview_owned || binds.iter().any(|b| !b.flags.non_consuming) {
-                return LRESULT(1);
-            }
+        let mut overview_owned = owner.is_some();
+        for bind in &binds {
+            overview_owned |= queue_key(bind, true, owner).is_some();
+        }
+        if overview_owned || binds.iter().any(|b| !b.flags.non_consuming) {
+            return LRESULT(1);
         }
         // the key's press was consumed by a bind: eat its release as well
         if TABLE.read().iter().any(|c| c.trigger == Trigger::Key(vk) && !c.bind.flags.non_consuming && !c.bind.flags.release && c.mods == mods) {
@@ -781,7 +792,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     drop(held_guard);
 
     let binds = matching(Trigger::Key(vk), mods, false);
-    if physical_press && crate::desktop_reveal::observes_app_input()
+    if owner.is_none() && physical_press && crate::desktop_reveal::observes_app_input()
         && !binds.iter().any(|bind| bind.dispatcher.eq_ignore_ascii_case("toggledesktop"))
         && (desktop_switch_key(vk, mods)
             || (binds.iter().all(|bind| bind.flags.non_consuming)
@@ -792,17 +803,20 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     {
         crate::desktop_reveal::note_app_input();
     }
-    let mut overview_owned = false;
+    let mut overview_owned = owner;
     for bind in &binds {
-        overview_owned |= queue_key(bind, !repeat || bind.flags.repeat);
+        let routed = queue_key(bind, !repeat || bind.flags.repeat, owner);
+        overview_owned = overview_owned.or(routed);
     }
     // A release binding must reach key-up, not first open the highlighted card on key-down.
-    if !overview_owned && binds.iter().all(|b| b.flags.non_consuming) {
+    if overview_owned.is_none() && binds.iter().all(|b| b.flags.non_consuming) {
         overview_owned = matching(Trigger::Key(vk), mods, true)
             .iter()
-            .any(|bind| route_overview_layout(bind, false));
+            .find_map(|bind| route_overview_layout(bind, false, None));
     }
-    if !overview_owned && binds.iter().all(|b| b.flags.non_consuming) {
+    if let Some(session) = overview_owned {
+        remember(session);
+    } else if binds.iter().all(|b| b.flags.non_consuming) {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
     if !repeat && mods & (SUPER | ALT) != 0 {

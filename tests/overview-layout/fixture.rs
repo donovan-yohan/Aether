@@ -3,11 +3,11 @@
 // layout mutations, work-area math, and hidden projection come from production.
 use color_eyre::eyre::{self, OptionExt};
 use core::{Axis, DefaultLayout, Layout, LayoutOptions, Rect, SocketMessage};
-use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 
 #[path = /* ROUTE_PATH */] mod modifier_drag_route;
 use modifier_drag_route::{WorkspaceRouteIdentity, unique_monitor_index};
@@ -152,6 +152,12 @@ impl WindowsApi {
     fn cursor_pos() -> eyre::Result<POINT> { (*CURSOR.lock()).ok_or_eyre("cursor unavailable") }
     fn foreground_window() -> eyre::Result<isize> { Ok(*FOREGROUND.lock()) }
     fn window_thread_process_id(_: isize) -> (u32, u32) { (11, 22) }
+    fn is_window_visible(_: isize) -> bool { false }
+}
+impl WindowManager { fn desktop_foreground_app(_: isize) -> bool { false } }
+mod desktop_reveal {
+    pub fn observes_app_input() -> bool { false }
+    pub fn note_app_input() { unreachable!() }
 }
 fn frame(_: isize) -> Option<Rect> { None }
 fn parked_rect(_: isize) -> Option<Rect> { None }
@@ -160,10 +166,39 @@ static INPUT: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 static CAPTURED: Mutex<Option<()>> = Mutex::new(None);
 static RELEASE_WM: OnceLock<Arc<Mutex<WindowManager>>> = OnceLock::new();
 static DESKTOP_QUEUE: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-struct Bind { dispatcher: String, arg: String }
+#[derive(Clone, Default)]
+struct Bind { dispatcher: String, arg: String, submap: Option<String>, flags: Flags }
+#[derive(Clone, Default)]
+struct Flags { release: bool, non_consuming: bool, repeat: bool, ignore_mods: bool }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trigger { Key(u32), Mouse }
+struct Compiled { trigger: Trigger, mods: u8, bind: Bind }
+static TABLE: RwLock<Vec<Compiled>> = RwLock::new(Vec::new());
+static SUBMAP: RwLock<Option<String>> = RwLock::new(None);
+static HELD: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+static MODS: AtomicU8 = AtomicU8::new(0);
+static OTHER_KEY: AtomicBool = AtomicBool::new(false);
+const SUPER: u8 = 1;
+const ALT: u8 = 2;
+const CTRL: u8 = 4;
+const SHIFT: u8 = 8;
+const HC_ACTION: u32 = 0;
+const MARKER: usize = 99;
+const LLKHF_INJECTED: HookFlags = HookFlags(16);
+const LLKHF_UP: HookFlags = HookFlags(128);
+struct HookFlags(u32);
+#[allow(non_snake_case)]
+struct KBDLLHOOKSTRUCT { flags: HookFlags, dwExtraInfo: usize, vkCode: u32 }
+#[repr(transparent)] struct WPARAM(usize);
+#[repr(transparent)] struct LPARAM(isize);
+#[repr(transparent)] struct LRESULT(isize);
+#[allow(non_snake_case)]
+unsafe fn CallNextHookEx(_: Option<()>, _: i32, _: WPARAM, _: LPARAM) -> LRESULT { LRESULT(0) }
+fn inject_mask() {}
 fn queue(bind: &Bind) { DESKTOP_QUEUE.lock().push((bind.dispatcher.clone(), bind.arg.clone())); }
 /* OVERVIEW */
 /* KEY_ADMISSION */
+/* KEY_HOOK */
 
 mod overview_edit {
     use super::*;
@@ -203,19 +238,20 @@ mod overview_edit {
             (301, EditScreen { bounds: views[0].size, selected: 0, cards: vec![card(0, Some(keyboard))] }),
             (302, EditScreen { bounds: views[1].size, selected: 0, cards: vec![card(0, None), card(120, Some(pointer))] }),
         ] };
-        let wm = Arc::new(Mutex::new(wm));
-        RELEASE_WM.set(Arc::clone(&wm)).unwrap();
-        let resolved = |dispatcher: &str, arg: &str| Bind { dispatcher: dispatcher.into(), arg: arg.into() };
+        let state = wm;
+        let wm = Arc::clone(RELEASE_WM.get_or_init(|| Arc::new(Mutex::new(WindowManager::default()))));
+        *wm.lock() = state;
+        let resolved = |dispatcher: &str, arg: &str| Bind { dispatcher: dispatcher.into(), arg: arg.into(), ..Default::default() };
         let rows = resolved("setlayout", "rows");
         *FOREGROUND.lock() = 301;
         *CURSOR.lock() = Some(POINT { x: 1019, y: 90 }); // last pixel on the non-focused monitor's card
-        assert!(queue_key(&rows, false)); // configured not to repeat; must not navigate instead
+        assert!(queue_key(&rows, false, None).is_some()); // no repeat must not navigate instead
         assert!(INPUT.lock().is_empty());
         let cursor = CURSOR.lock().take();
-        assert!(queue_key(&rows, true), "missing native cursor does not leak to desktop");
+        assert!(queue_key(&rows, true, None).is_some(), "missing native cursor does not leak to desktop");
         assert!(INPUT.lock().is_empty());
         *CURSOR.lock() = cursor;
-        assert!(queue_key(&rows, true));
+        assert!(queue_key(&rows, true, None).is_some());
         *CURSOR.lock() = Some(POINT { x: 1020, y: 90 }); // moving after admission cannot retarget
         let Input::Edit(owner, target, edit) = INPUT.lock().pop().expect("accepted input");
         assert!(Arc::ptr_eq(&wm, &owner));
@@ -251,19 +287,19 @@ mod overview_edit {
             assert!(wm.monitors().iter().all(|monitor| monitor.focused_workspace_idx() == 0));
             assert_eq!(wm.monitors()[0].workspaces()[0].layout, Layout::Default(DefaultLayout::Columns));
         }
-        assert!(queue_key(&resolved("layoutmsg", "swapwithmaster"), true));
-        assert!(queue_key(&resolved("layoutmsg", "mfact exact 0.7"), true));
-        assert!(queue_key(&resolved("resizeactive", "50 0"), true));
+        assert!(queue_key(&resolved("layoutmsg", "swapwithmaster"), true, None).is_some());
+        assert!(queue_key(&resolved("layoutmsg", "mfact exact 0.7"), true, None).is_some());
+        assert!(queue_key(&resolved("resizeactive", "50 0"), true, None).is_some());
         assert!(INPUT.lock().is_empty() && DESKTOP_QUEUE.lock().is_empty());
         *CURSOR.lock() = Some(POINT { x: 800, y: 90 });
-        assert!(queue_key(&rows, true), "blocked hovered card is still owned");
+        assert!(queue_key(&rows, true, None).is_some(), "blocked hovered card is still owned");
         assert!(INPUT.lock().is_empty() && DESKTOP_QUEUE.lock().is_empty());
         *CURSOR.lock() = Some(POINT { x: 920, y: 90 });
-        assert!(queue_key(&resolved("setlayout", "grid"), true));
+        assert!(queue_key(&resolved("setlayout", "grid"), true, None).is_some());
         let Input::Edit(_, stale, grid) = INPUT.lock().pop().unwrap();
         EDIT_SURFACE.lock().session += 1;
         assert!(commit_layout_edit(&mut wm.lock(), live, stale, grid)?.is_none());
-        assert!(queue_key(&resolved("setlayout", "grid"), true));
+        assert!(queue_key(&resolved("setlayout", "grid"), true, None).is_some());
         let Input::Edit(_, stale, grid) = INPUT.lock().pop().unwrap();
         let mut held = wm.lock();
         let hidden = &mut held.monitors_mut()[1].workspaces_mut()[2];
@@ -273,10 +309,84 @@ mod overview_edit {
         assert_eq!(held.monitors()[0].workspaces()[0].layout, Layout::Default(DefaultLayout::Columns));
         drop(held);
         *FOREGROUND.lock() = 700;
-        assert!(!queue_key(&rows, true));
+        assert!(queue_key(&rows, true, None).is_none());
         assert_eq!(*DESKTOP_QUEUE.lock(), [("setlayout".into(), "rows".into())]);
         assert!(INPUT.lock().is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn release_after_close_or_reopen_never_dispatches_an_old_overview_press() {
+        let _wm = RELEASE_WM.get_or_init(|| Arc::new(Mutex::new(WindowManager::default())));
+        const ENTER: u32 = 0x0d;
+        fn key(vk: u32, up: bool, injected: bool) -> isize {
+            let flags = if up { LLKHF_UP.0 } else { 0 } | if injected { LLKHF_INJECTED.0 } else { 0 };
+            let evt = KBDLLHOOKSTRUCT { flags: HookFlags(flags), dwExtraInfo: 0, vkCode: vk };
+            unsafe { keyboard_proc(HC_ACTION as i32, WPARAM(0), LPARAM(&raw const evt as isize)).0 }
+        }
+        let route = WorkspaceRoute { monitor: 17, identity: NonZeroU64::new(1).unwrap() };
+        let open = |session| {
+            *FOREGROUND.lock() = 301;
+            *EDIT_SURFACE.lock() = EditSurface { session, ready: true, screens: vec![(301,
+                EditScreen { bounds: BOUNDS, selected: 0, cards: vec![card(0, Some(route))] })] };
+        };
+        let close = || {
+            EDIT_SURFACE.lock().ready = false;
+            EDIT_SURFACE.lock().screens.clear();
+            *FOREGROUND.lock() = 900;
+        };
+        INPUT.lock().clear();
+        DESKTOP_QUEUE.lock().clear();
+        *CURSOR.lock() = Some(POINT { x: 10, y: 10 });
+        TABLE.write().push(Compiled { trigger: Trigger::Key(ENTER), mods: 0, bind: Bind {
+            dispatcher: "setlayout".into(), arg: "rows".into(),
+            flags: Flags { release: true, ..Default::default() }, ..Default::default()
+        } });
+        close();
+        assert_eq!(key(ENTER, false, false), 0);
+        assert_eq!(key(ENTER, true, false), 1);
+        assert_eq!(DESKTOP_QUEUE.lock().pop(), Some(("setlayout".into(), "rows".into())));
+        open(10);
+        assert_eq!(key(ENTER, false, false), 1);
+        assert!(INPUT.lock().is_empty());
+        assert_eq!(key(ENTER, true, false), 1);
+        assert!(matches!(INPUT.lock().pop(), Some(Input::Edit(_, target, LayoutEdit::Select(DefaultLayout::Rows))) if target.route == route && target.session == 10));
+        assert!(DESKTOP_QUEUE.lock().is_empty());
+        assert_eq!(key(ENTER, false, false), 1);
+        close();
+        assert_eq!(key(ENTER, true, false), 1);
+        assert!(DESKTOP_QUEUE.lock().is_empty(), "the retired overview press reached desktop dispatch");
+        open(11);
+        assert_eq!(key(ENTER, false, false), 1);
+        close();
+        open(12); // Deliberately reuse the overlay HWND as well as the workspace route.
+        assert_eq!(key(ENTER, true, false), 1);
+        assert!(INPUT.lock().is_empty() && DESKTOP_QUEUE.lock().is_empty());
+        assert_eq!(key(ENTER, false, false), 1);
+        assert_eq!(key(ENTER, true, false), 1);
+        assert!(matches!(INPUT.lock().pop(), Some(Input::Edit(_, target, _)) if target.session == 12));
+        // Repeated key-down must not apply on the successor even for a repeat bind.
+        TABLE.write()[0].bind.flags = Flags { repeat: true, ..Default::default() };
+        assert_eq!(key(ENTER, false, false), 1);
+        assert!(matches!(INPUT.lock().pop(), Some(Input::Edit(_, target, _)) if target.session == 12));
+        close();
+        open(13);
+        assert_eq!(key(ENTER, false, false), 1);
+        assert_eq!(key(ENTER, true, false), 1);
+        assert!(INPUT.lock().is_empty() && DESKTOP_QUEUE.lock().is_empty());
+
+        // A lone modifier release uses the same fence without swallowing the modifier event.
+        const LEFT_ALT: u32 = 0xa4;
+        TABLE.write()[0].trigger = Trigger::Key(LEFT_ALT);
+        TABLE.write()[0].bind.flags = Flags { release: true, ..Default::default() };
+        assert_eq!(key(LEFT_ALT, false, false), 0);
+        assert_eq!(key(LEFT_ALT, true, false), 0);
+        assert!(matches!(INPUT.lock().pop(), Some(Input::Edit(_, target, _)) if target.session == 13));
+        assert_eq!(key(LEFT_ALT, false, false), 0);
+        close();
+        assert_eq!(key(LEFT_ALT, true, false), 0);
+        assert!(INPUT.lock().is_empty() && DESKTOP_QUEUE.lock().is_empty());
+        TABLE.write().clear();
     }
 
     #[test]

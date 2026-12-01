@@ -319,20 +319,25 @@ pub(crate) fn queue_layout_edit(
     wm: &Arc<Mutex<WindowManager>>,
     edit: LayoutEdit,
     dispatch: bool,
-) -> bool {
-    let Ok(foreground) = WindowsApi::foreground_window() else {
-        return false;
-    };
+    expected_session: Option<u64>,
+) -> Option<u64> {
+    let foreground = WindowsApi::foreground_window().ok()?;
     let cursor = dispatch.then(|| WindowsApi::cursor_pos().ok()).flatten();
-    let target = EDIT_SURFACE.lock().target(foreground, cursor);
+    let (session, target) = {
+        let surface = EDIT_SURFACE.lock();
+        if expected_session.is_some_and(|expected| expected != surface.session) {
+            return None;
+        }
+        (surface.session, surface.target(foreground, cursor)?)
+    };
     if cursor.is_some()
         && edit != LayoutEdit::Unsupported
-        && let Some(Some(target)) = target
+        && let Some(target) = target
         && CAPTURED.lock().is_none()
     {
         INPUT.lock().push(Input::Edit(Arc::clone(wm), target, edit));
     }
-    target.is_some()
+    Some(session)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2075,7 +2080,7 @@ mod edit_tests {
         );
 
         let wm = Arc::new(Mutex::new(wm));
-        assert!(!queue_layout_edit(&wm, edit, true), "no overview owns this input");
+        assert!(queue_layout_edit(&wm, edit, true, None).is_none(), "no overview owns this input");
         crate::hypr::binds::run(&wm, "setlayout", "grid");
         let wm = wm.lock();
         assert_eq!(
