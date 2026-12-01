@@ -59,6 +59,9 @@ Singleton {
     property alias mixOsd: adapter.mixOsd
     property alias mixLock: adapter.mixLock
     property alias mixWallpaper: adapter.mixWallpaper
+    property alias syncWindowsDesktop: adapter.syncWindowsDesktop
+    property alias windowsDesktopStills: adapter.windowsDesktopStills
+
     // Wallpaper Engine draws into the same desktop layer as Aether's wallpaper (WorkerW). While it runs, Aether's
     // wallpaper steps aside so Wallpaper Engine shows ("wallpaperEngine": "auto"); "ignore" keeps Aether's on top.
     property alias wallpaperEngine: adapter.wallpaperEngine
@@ -499,6 +502,8 @@ Singleton {
             property string mixOsd: "caelestia"
             property string mixLock: "caelestia"
             property string mixWallpaper: "caelestia"
+            property bool syncWindowsDesktop: false
+            property var windowsDesktopStills: ({})
             property string distro: ""
             property string distroAccent: ""
             property string distroWallpaper: ""

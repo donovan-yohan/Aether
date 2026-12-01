@@ -724,6 +724,7 @@ void Displays::load(bool notify) {
 		auto tech = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER;
 		if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) {
 			entry.name = QString::fromWCharArray(target.monitorFriendlyDeviceName);
+			entry.monitorPath = QString::fromWCharArray(target.monitorDevicePath);
 			tech = target.outputTechnology;
 		}
 
@@ -870,6 +871,7 @@ void Displays::load(bool notify) {
 		    {QStringLiteral("name"), entry.name},
 		    {QStringLiteral("connector"), entry.connector},
 		    {QStringLiteral("gdiName"), entry.gdiName},
+		    {QStringLiteral("monitorPath"), entry.monitorPath},
 		    {QStringLiteral("number"), entry.number},
 		    {QStringLiteral("active"), entry.active},
 		    {QStringLiteral("primary"), entry.primary},

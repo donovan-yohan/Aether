@@ -50,6 +50,12 @@ PageScroll {
         piece: page.piece
     }
 
+    Loader {
+        width: parent.width
+        active: page.pieceId === "wallpaper" && Cae.Wallpapers.windowsSyncAvailable
+        sourceComponent: WindowsBackgroundsSection {}
+    }
+
     Item {
         width: parent.width
         height: optTitle.height

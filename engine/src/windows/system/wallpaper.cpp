@@ -4,15 +4,22 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
+#include <qbuffer.h>
 #include <qcolor.h>
 #include <qcoreapplication.h>
+#include <qcryptographichash.h>
 #include <qdir.h>
 #include <qfileinfo.h>
 #include <qhash.h>
+#include <qimage.h>
+#include <qimagereader.h>
 #include <qloggingcategory.h>
 #include <qmetaobject.h>
 #include <qpointer.h>
+#include <qsavefile.h>
+#include <qstandardpaths.h>
 #include <qstring.h>
 #include <qvariant.h>
 
@@ -132,6 +139,24 @@ bool readDword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD& out
 	return true;
 }
 
+enum class LockFlag {
+	Off,
+	On,
+	Missing,
+	Unreadable,
+};
+
+LockFlag readLockFlag(const wchar_t* subkey, const wchar_t* name) {
+	DWORD value = 0;
+	DWORD size = sizeof(value);
+	const auto status = RegGetValueW(
+	    HKEY_CURRENT_USER, subkey, name, RRF_RT_REG_DWORD, nullptr, &value, &size
+	);
+	if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return LockFlag::Missing;
+	if (status != ERROR_SUCCESS || size != sizeof(value) || value > 1) return LockFlag::Unreadable;
+	return value == 0 ? LockFlag::Off : LockFlag::On;
+}
+
 bool writeDword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD value) {
 	HKEY key = nullptr;
 	if (RegCreateKeyExW(root, subkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr)
@@ -223,10 +248,14 @@ void openUri(const wchar_t* uri) {
 
 struct LockScreenResult {
 	bool ok = false;
+	bool modeRejected = false;
 	QString errorMessage;
 };
 
 LockScreenResult setLockScreenImageWorker(const QString& path) {
+	if (Wallpaper::lockScreenMode() != QStringLiteral("picture")) {
+		return {false, true, QStringLiteral("Windows lock-screen Picture mode could not be confirmed.")};
+	}
 	auto apartment = true;
 	try {
 		winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -240,8 +269,13 @@ LockScreenResult setLockScreenImageWorker(const QString& path) {
 		using namespace winrt::Windows::System::UserProfile;
 
 		auto file = StorageFile::GetFileFromPathAsync(winrt::hstring(path.toStdWString())).get();
-		LockScreen::SetImageFileAsync(file).get();
-		result.ok = true;
+		// The mode can change while the image is cached or StorageFile is opened.
+		if (Wallpaper::lockScreenMode() != QStringLiteral("picture")) {
+			result = {false, true, QStringLiteral("Windows lock-screen Picture mode could not be confirmed.")};
+		} else if (!gShuttingDown.load()) {
+			LockScreen::SetImageFileAsync(file).get();
+			result.ok = true;
+		}
 	} catch (const winrt::hresult_error& e) {
 		result.errorMessage = QString::fromWCharArray(e.message().c_str());
 	} catch (...) {
@@ -250,6 +284,111 @@ LockScreenResult setLockScreenImageWorker(const QString& path) {
 
 	if (apartment) winrt::uninit_apartment();
 	return result;
+}
+
+// Windows must be able to reopen the picture without the shell, the original volume, or any live renderer.
+// Content-addressed names prevent Explorer from treating a newly rendered image as an unchanged path.
+QString cacheWindowsStill(const QString& path) {
+	const QFileInfo source(path);
+	if (!source.isAbsolute() || !source.isFile() || source.size() > 128 * 1024 * 1024) return {};
+	QImageReader reader(source.absoluteFilePath());
+	reader.setAutoTransform(true);
+	auto size = reader.size();
+	if (!size.isValid() || qint64(size.width()) * size.height() > 80'000'000) return {};
+	if (size.width() > 3840 || size.height() > 3840) {
+		size.scale(3840, 3840, Qt::KeepAspectRatio);
+		reader.setScaledSize(size);
+	}
+	const auto image = reader.read();
+	if (image.isNull()) return {};
+	QByteArray pixels;
+	QBuffer buffer(&pixels);
+	if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "JPEG", 95)) return {};
+	const auto local = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+	if (local.isEmpty()) return {};
+	const auto directory = local + QStringLiteral("/AetherShell/windows-backgrounds");
+	if (!QDir().mkpath(directory)) return {};
+	const auto name = QString::fromLatin1(QCryptographicHash::hash(pixels, QCryptographicHash::Sha256).toHex());
+	const auto target = directory + '/' + name + QStringLiteral(".jpg");
+	if (!QFileInfo::exists(target)) {
+		QSaveFile file(target);
+		if (!file.open(QIODevice::WriteOnly) || file.write(pixels) != pixels.size() || !file.commit()) return {};
+	}
+	return QDir::toNativeSeparators(target);
+}
+
+QString applyWindowsLockStill(const QString& path) {
+	const auto modeError = QStringLiteral("Confirm Picture mode in Windows lock-screen settings to use an Aether still.");
+	if (Wallpaper::lockScreenMode() != QStringLiteral("picture")) return modeError;
+	const auto still = cacheWindowsStill(path);
+	if (still.isEmpty()) return QStringLiteral("Choose a readable still image for the Windows lock screen.");
+	const auto result = setLockScreenImageWorker(still);
+	if (result.modeRejected) return modeError;
+	if (!result.ok) {
+		qCWarning(logWallpaper) << "Lock screen sync failed:" << result.errorMessage;
+		return QStringLiteral("Windows refused the lock screen picture.");
+	}
+	return {};
+}
+
+QString applyWindowsMonitorStills(const QString& fallback, const QVariantMap& displays) {
+	// Do not count AetherWM workspaces: they aren't native Windows virtual desktops.
+	if (windowsBuild() >= 22000) {
+		ComPtr<IServiceProvider> shell;
+		ComPtr<ShellVirtualDesktopManager> manager;
+		UINT count = 0;
+		if (FAILED(CoCreateInstance(CLSID_IMMERSIVE_SHELL, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&shell)))
+		    || !shell || FAILED(shell->QueryService(SID_VIRTUAL_DESKTOP_MANAGER_INTERNAL, IID_PPV_ARGS(&manager)))
+		    || !manager || FAILED(manager->GetCount(&count)) || count != 1)
+		{
+			return QStringLiteral("Per-display pictures require one Windows virtual desktop.");
+		}
+	}
+	ComPtr<IDesktopWallpaper> wallpaper;
+	UINT count = 0;
+	if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&wallpaper)))
+	    || !wallpaper || FAILED(wallpaper->GetMonitorDevicePathCount(&count)))
+	{
+		return QStringLiteral("Windows desktop backgrounds are unavailable.");
+	}
+	QHash<QString, QString> cached;
+	QHash<QString, QString> overrides;
+	for (auto i = displays.cbegin(); i != displays.cend(); ++i) {
+		if (!i.value().toString().isEmpty()) overrides.insert(i.key().toCaseFolded(), i.value().toString());
+	}
+	std::vector<std::pair<std::wstring, std::wstring>> assignments;
+	for (UINT i = 0; i < count; ++i) {
+		LPWSTR id = nullptr;
+		if (FAILED(wallpaper->GetMonitorDevicePathAt(i, &id)) || !id) {
+			return QStringLiteral("Windows could not identify all displays.");
+		}
+		RECT rect {};
+		const auto hr = wallpaper->GetMonitorRECT(id, &rect);
+		const auto monitor = QString::fromWCharArray(id);
+		CoTaskMemFree(id);
+		if (FAILED(hr)) return QStringLiteral("Windows could not read the display layout.");
+		if (hr != S_OK || IsRectEmpty(&rect)) continue;  // detached display
+		const auto source = overrides.value(monitor.toCaseFolded(), fallback);
+		if (!cached.contains(source)) cached.insert(source, cacheWindowsStill(source));
+		const auto still = cached.value(source);
+		if (still.isEmpty()) return QStringLiteral("Choose a readable still image for each display with a live wallpaper.");
+		assignments.emplace_back(monitor.toStdWString(), still.toStdWString());
+	}
+	if (assignments.empty()) return QStringLiteral("Windows found no attached displays for desktop backgrounds.");
+	bool allApplied = true;
+	for (const auto& [id, path]: assignments) {
+		const auto matches = [&] {
+			LPWSTR current = nullptr;
+			const auto hr = wallpaper->GetWallpaper(id.c_str(), &current);
+			const auto same = SUCCEEDED(hr) && current && _wcsicmp(current, path.c_str()) == 0;
+			CoTaskMemFree(current);
+			return same;
+		};
+		if (!matches() && (FAILED(wallpaper->SetWallpaper(id.c_str(), path.c_str())) || !matches())) {
+			allApplied = false;
+		}
+	}
+	return allApplied ? QString() : QStringLiteral("Windows refused one or more display pictures.");
 }
 
 } // namespace
@@ -570,7 +709,7 @@ void Wallpaper::refreshSystemDarkMode() {
 }
 
 void Wallpaper::setLockScreenImage(const QString& path) {
-	if (path.isEmpty() || this->mLockScreenAttemptRunning) return;
+	if (path.isEmpty() || this->mLockScreenAttemptRunning || this->mWindowsBackgroundsRunning) return;
 	this->mLockScreenAttemptRunning = true;
 
 	auto absolutePath = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
@@ -608,20 +747,49 @@ void Wallpaper::applyLockScreenResult(bool ok, const QString& errorMessage) {
 	emit this->lockScreenImageApplied(ok);
 }
 
+bool Wallpaper::syncWindowsBackgrounds(const QString& desktop, const QVariantMap& displays, const QString& lock) {
+	if (this->mWindowsBackgroundsRunning || this->mLockScreenAttemptRunning || (desktop.isEmpty() && lock.isEmpty())) {
+		return false;
+	}
+	this->mWindowsBackgroundsRunning = true;
+	auto self = QPointer<Wallpaper>(this);
+	std::thread([self, desktop, displays, lock] {
+		QString desktopError;
+		QString lockError;
+		if (!desktop.isEmpty()) {
+			const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			if (SUCCEEDED(hr)) {
+				desktopError = applyWindowsMonitorStills(desktop, displays);
+				CoUninitialize();
+			} else {
+				desktopError = QStringLiteral("Windows desktop backgrounds are unavailable.");
+			}
+		}
+		if (!lock.isEmpty() && !gShuttingDown.load()) {
+			lockError = applyWindowsLockStill(lock);
+		}
+		if (gShuttingDown.load()) return;
+		auto* app = QCoreApplication::instance();
+		if (!app) return;
+		QMetaObject::invokeMethod(app, [self, desktopError, lockError]() {
+			if (!self) return;
+			self->mWindowsBackgroundsRunning = false;
+			emit self->windowsBackgroundsApplied(desktopError, lockError);
+		}, Qt::QueuedConnection);
+	}).detach();
+	return true;
+}
+
 QString Wallpaper::lockScreenMode() {
-	DWORD value = 0;
-	if (readDword(HKEY_CURRENT_USER, kContentDeliveryKey, L"RotatingLockScreenEnabled", value)
-	    && value != 0)
-	{
-		return QStringLiteral("spotlight");
+	const auto spotlight = readLockFlag(kContentDeliveryKey, L"RotatingLockScreenEnabled");
+	const auto slideshow = readLockFlag(kLockScreenKey, L"SlideshowEnabled");
+	// Settings writes both flags as DWORD zero for Picture. Missing is not an explicit Off.
+	if (slideshow == LockFlag::Off) {
+		if (spotlight == LockFlag::Off) return QStringLiteral("picture");
+		if (spotlight == LockFlag::On) return QStringLiteral("spotlight");
 	}
-
-	value = 0;
-	if (readDword(HKEY_CURRENT_USER, kLockScreenKey, L"SlideshowEnabled", value) && value != 0) {
-		return QStringLiteral("slideshow");
-	}
-
-	return QStringLiteral("picture");
+	if (spotlight == LockFlag::Off && slideshow == LockFlag::On) return QStringLiteral("slideshow");
+	return QStringLiteral("unknown");
 }
 
 void Wallpaper::openLockScreenPersonalizationSettings() { openUri(L"ms-settings:lockscreen"); }
