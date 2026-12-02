@@ -16,7 +16,7 @@ from PySide6.QtTest import QTest
 
 parser = argparse.ArgumentParser()
 parser.add_argument('output', type=Path)
-parser.add_argument('case', choices=['decode', 'handoff'])
+parser.add_argument('case', choices=['decode', 'handoff', 'fade'])
 args = parser.parse_args()
 repo = Path(__file__).resolve().parents[2]
 out = args.output.resolve()
@@ -65,7 +65,7 @@ stub('qs.components.filedialog', {'FileDialog': q + '''Item {
 stub('qs.components.widgets', {'WallpaperImpl': q + '''Rectangle {
     readonly property string source: legacyIo.source
     readonly property bool ready: !source || legacyIo.ready
-    color: legacyIo.ready && source ? '#627498' : 'transparent'
+    color: legacyIo.ready && source ? legacyIo.paint : 'transparent'
 }'''})
 stub('qs.services', {'Colours': s + '''QtObject {
     property var palette: ({m3surfaceContainer: '#34384d', m3onSurfaceVariant: '#aaaaaa',
@@ -86,6 +86,12 @@ Rectangle {
     property int ownerWidth: 480
     property int ownerHeight: 500
 
+    function holdMidpoint() {
+        const animation = owner.resources.find(item => item.property === '_progress');
+        animation.pause();
+        owner._progress = 0.5;
+    }
+    function resumeFade() { owner.resources.find(item => item.property === '_progress').resume(); }
     function status() {
         const live = owner._base.plate?.children[0];
         return JSON.stringify({base: owner._base.choice.art.split('/').pop(),
@@ -120,10 +126,19 @@ for key, rgb, size in [('wide', '#942833', (4096, 1024)), ('tall', '#348d75', (8
     painter.fillRect(QRect(2 * side if across else 0, 0 if across else 2 * side, size[0], size[1]), QColor('#b22b71'))
     painter.end()
     assert image.save(str(module / (key + '.png')))
+if args.case == 'fade':
+    # One half is opaque white and the other transparent, so both backing and
+    # group opacity are observable against a white inherited wallpaper.
+    image = QImage(128, 128, QImage.Format.Format_ARGB32)
+    image.fill(QColor('transparent'))
+    painter = QPainter(image)
+    painter.fillRect(QRect(0, 0, 64, 128), QColor('white'))
+    painter.end()
+    assert image.save(str(module / 'alpha.png'))
 view = QQuickView()
 view.engine().addImportPath(str(imports))
 io_component = QQmlComponent(view.engine())
-io_component.setData(b'import QtQuick\nQtObject { property string source: "inherited-global"; property bool ready: true; property int writes: 0 }', QUrl())
+io_component.setData(b'import QtQuick\nQtObject { property string source: "inherited-global"; property bool ready: true; property color paint: "#627498"; property int writes: 0 }', QUrl())
 legacy_io = io_component.create()
 view.rootContext().setContextProperty('legacyIo', legacy_io)
 view.setSource(QUrl.fromLocalFile(str(qml)))
@@ -197,6 +212,22 @@ if args.case == 'decode':
     else:
         assert result['base'] == incumbent, result
     samples['thin'] = result['decoded'] if result['base'] == 'thin.png' else 'refused; incumbent retained'
+elif args.case == 'fade':
+    assert legacy_io.setProperty('paint', QColor('white'))
+    xy = ((100, 250), (380, 250))
+    assert frame('inherited-white', xy) == ['#ffffff', '#ffffff']
+    for name, endpoint in [('alpha', ['#ffffff', '#000000']), ('', ['#ffffff', '#ffffff'])]:
+        phase = 'incoming' if name else 'outgoing'
+        set_('desired', name)
+        wait(lambda r: r['fading'] and 0 < r['progress'] < 1, phase)
+        root.holdMidpoint()
+        colors = frame(phase + '-midpoint', xy)
+        assert state()['progress'] == 0.5
+        assert colors[0] == '#ffffff' and colors[1] in ('#7f7f7f', '#808080'), (phase, colors)
+        samples[phase] = colors
+        root.resumeFade()
+        settled(name)
+        assert frame(phase + '-endpoint', xy) == endpoint
 else:
     set_('desired', 'wide')
     settled('wide')

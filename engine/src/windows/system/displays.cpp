@@ -706,9 +706,37 @@ QString Displays::primaryName() {
 	return this->mPrimaryName;
 }
 
-void Displays::refresh() { this->load(true); }
+void Displays::refresh() {
+	this->cancelAppearanceRetry();
+	this->load(true);
+}
 
-void Displays::scheduleRefresh(int delay) { this->refreshTimer.start(delay); }
+void Displays::scheduleRefresh(int delay, int retry) {
+	this->mAppearanceRetry = retry;
+	this->refreshTimer.start(delay);
+}
+
+void Displays::cancelAppearanceRetry() {
+	// Leave ordinary display-change / settings refreshes armed.
+	if (this->mAppearanceRetry == 0) return;
+	this->refreshTimer.stop();
+	this->mAppearanceRetry = 0;
+}
+
+void Displays::publishAppearanceTargets(QVariantList targets, bool complete, bool notify) {
+	if (complete) {
+		this->cancelAppearanceRetry();
+	} else {
+		targets.clear(); // one unidentified source could be a clone
+		if (!this->refreshTimer.isActive() && this->mAppearanceRetry < 3) {
+			this->scheduleRefresh(250 << this->mAppearanceRetry, this->mAppearanceRetry + 1);
+		}
+	}
+	if (targets != this->mAppearanceTargets) {
+		this->mAppearanceTargets = std::move(targets);
+		if (notify) emit this->appearanceTargetsChanged();
+	}
+}
 
 const Displays::Entry* Displays::find(const QString& id) const {
 	const auto entry = std::ranges::find(this->mEntries, id, &Entry::id);
@@ -720,10 +748,7 @@ void Displays::load(bool notify) {
 	if (!queryTopology(QDC_ONLY_ACTIVE_PATHS, active)) {
 		qCWarning(logDisplays) << "QueryDisplayConfig failed:" << GetLastError();
 		this->mLoaded = true;
-		if (!this->mAppearanceTargets.isEmpty()) {
-			this->mAppearanceTargets.clear();
-			if (notify) emit this->appearanceTargetsChanged();
-		}
+		this->publishAppearanceTargets({}, false, notify);
 		return;
 	}
 
@@ -926,11 +951,7 @@ void Displays::load(bool notify) {
 	this->mDisplays = std::move(list);
 	this->mPrimaryName = primary;
 	this->mLoaded = true;
-	if (!validSources) appearanceTargets.clear(); // one unidentified source could be a clone
-	if (appearanceTargets != this->mAppearanceTargets) {
-		this->mAppearanceTargets = std::move(appearanceTargets);
-		if (notify) emit this->appearanceTargetsChanged();
-	}
+	this->publishAppearanceTargets(std::move(appearanceTargets), validSources, notify);
 
 	if (notify && changed) emit this->displaysChanged();
 }

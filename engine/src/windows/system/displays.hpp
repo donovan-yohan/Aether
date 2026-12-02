@@ -113,7 +113,9 @@ private:
 	using Job = std::function<QString()>;
 
 	void load(bool notify);
-	void scheduleRefresh(int delay);
+	void scheduleRefresh(int delay, int retry = 0);
+	void cancelAppearanceRetry();
+	void publishAppearanceTargets(QVariantList targets, bool complete, bool notify);
 	[[nodiscard]] const Entry* find(const QString& id) const;
 	bool runJob(Job job, bool confirm);
 	void onJobFinished(const QString& error, bool confirm, bool tookSnapshot);
@@ -134,6 +136,7 @@ private:
 	std::vector<Entry> mEntries;
 	QVariantList mDisplays;
 	DisplayTopology mPrevious;
+	int mAppearanceRetry = 0;
 	QTimer refreshTimer;
 	QTimer countdownTimer;
 };

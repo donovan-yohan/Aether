@@ -195,6 +195,8 @@ Item {
             clip: true
             z: base ? 1 : 2
             color: "black" // an alpha PNG still has an opaque wallpaper endpoint
+            // Apply a fractional fade to the backed image once, not to each child.
+            layer.enabled: opacity > 0 && opacity < 1
             visible: opacity > 0
             opacity: base ? (root._next && !root._next.plate ? 1 - root._progress : 1)
                           : incoming ? root._progress : 0

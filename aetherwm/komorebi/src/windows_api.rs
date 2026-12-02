@@ -365,7 +365,9 @@ impl WindowsApi {
             .collect::<Vec<_>>();
         wm.display_layout_inventory.clear();
 
-        crate::monitor_reconciliator::record_duplicate_serials(&all_displays);
+        if complete {
+            crate::monitor_reconciliator::record_duplicate_serials(&all_displays);
+        }
 
         let mut attached = Vec::with_capacity(all_displays.len());
         for mut display in all_displays {
@@ -414,11 +416,11 @@ impl WindowsApi {
         let mut vacancies = replaced_slots.iter().copied();
         let mut added = Vec::new();
         for m in attached {
-            if monitors
-                .elements()
-                .iter()
-                .any(|live| live.id == m.id || live.device_id == m.device_id)
-            {
+            if monitors.elements().iter().any(|live| {
+                live.id == m.id
+                    || (crate::hypr::display_layout::stable_id(&m.device_id)
+                        && live.device_id == m.device_id)
+            }) {
                 continue;
             }
             added.push(m.id);
