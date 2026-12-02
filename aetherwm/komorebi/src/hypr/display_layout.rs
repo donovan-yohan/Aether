@@ -99,6 +99,21 @@ impl Rules {
         self.entries.is_empty()
     }
 
+    // Only the reconciler can prove that an old handle has a live successor.
+    // Keep the workspace token: refresh still checks the current selection.
+    pub(crate) fn rebind_pending_placements(
+        &mut self,
+        mut survivor: impl FnMut(isize) -> Option<isize>,
+    ) {
+        self.pending_placements.retain_mut(|(handle, _)| {
+            let Some(next) = survivor(*handle) else {
+                return false;
+            };
+            *handle = next;
+            true
+        });
+    }
+
     pub(super) fn replace_config(&mut self, next: Self) {
         let previous = std::mem::replace(&mut self.entries, next.entries);
         for rule in &mut self.entries {

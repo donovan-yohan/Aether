@@ -884,6 +884,14 @@ where
                     .collect::<HashMap<_, _>>();
                 // Transfer debt only through the accepted physical survivor map. This
                 // also handles two native handles swapping or being reused.
+                let manager = &mut *wm;
+                let live = manager.monitors.elements();
+                manager
+                    .display_layout_rules
+                    .rebind_pending_placements(|old| {
+                        let slot = live.iter().position(|monitor| monitor.id == old)?;
+                        Some(attached_devices[matches[slot]?].id)
+                    });
                 let mut old_pending = std::mem::take(&mut monitor_cache.pending);
                 let mut changed_geometry = Vec::new();
                 for (monitor, matched) in wm.monitors_mut().iter_mut().zip(matches) {

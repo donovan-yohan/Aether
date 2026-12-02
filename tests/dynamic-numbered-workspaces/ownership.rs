@@ -1736,6 +1736,103 @@ fn ownership_review_filter_preserves_selected_stack_and_member_and_rejects_reuse
 }
 
 #[test]
+fn ownership_scoped_placement_retry_follows_verified_handle_renewal() {
+    for case in ["replacement monitor", "replacement workspace", "survivor"] {
+        *cache().lock() = Default::default();
+        let wm = physical_displays();
+        load_fixture(&wm, &parse(BASE_LAYOUTS)).unwrap();
+        {
+            let mut manager = wm.lock();
+            for (monitor, name) in manager.monitors_mut().iter_mut().zip(["owner", "peer"]) {
+                monitor.workspaces_mut()[0].name = Some(name.into());
+            }
+        }
+        DISPLAY_PLACEMENTS.lock().clear();
+        PLACE_ATTEMPTS.lock().clear();
+        *RELOAD_CONFIG_INPUT.lock() = Some(parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}")));
+        *FAIL_DISPLAY_PLACEMENT.lock() = Some("owner".into());
+        assert!(reload(&wm).is_err());
+        *FAIL_DISPLAY_PLACEMENT.lock() = None;
+        let peer = device(22, "PANEL-PATH-B", None);
+        let mut observed = device(33, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+        // Neither absence nor a duplicate handle is evidence for rebinding.
+        connect(&wm, vec![]);
+        connect(
+            &wm,
+            vec![
+                peer.clone(),
+                observed.clone(),
+                device(33, "OTHER-PORT", Some("foreign")),
+            ],
+        );
+        assert!(wm.lock().display_layout_inventory.is_empty());
+        assert_eq!(wm.lock().monitors()[0].id, 11);
+        assert!(DISPLAY_PLACEMENTS.lock().is_empty());
+        assert!(PLACE_ATTEMPTS.lock().is_empty());
+        if case == "replacement monitor" {
+            // A foreign serial reuses the previous handle and device path.
+            observed.hmonitor = 11;
+            observed.serial_number_id = Some("foreign".into());
+        } else if case == "replacement workspace" {
+            let mut manager = wm.lock();
+            let w = &mut manager.monitors_mut()[0].workspaces_mut()[0];
+            *w = w.clone(); // Same visible fields, fresh runtime incarnation.
+        }
+        let global = GLOBAL_RETILES.load(Ordering::SeqCst);
+        connect(&wm, vec![peer.clone(), observed.clone()]);
+        let expected = if case == "survivor" {
+            vec![("owner".to_owned(), Layout::Default(DefaultLayout::Rows))]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            *DISPLAY_PLACEMENTS.lock(),
+            expected,
+            "{case}: scoped placement on accepted observation"
+        );
+        let native = if case == "replacement monitor" {
+            vec![11]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            *PLACE_ATTEMPTS.lock(),
+            native,
+            "{case}: only a fresh monitor gets ordinary topology placement"
+        );
+        connect(&wm, vec![peer, observed.clone()]);
+        reload(&wm).unwrap();
+        assert_eq!(
+            *DISPLAY_PLACEMENTS.lock(),
+            expected,
+            "{case}: duplicate scoped placement"
+        );
+        assert_eq!(
+            *PLACE_ATTEMPTS.lock(),
+            native,
+            "{case}: duplicate topology placement"
+        );
+        assert_eq!(GLOBAL_RETILES.load(Ordering::SeqCst), global);
+        let manager = wm.lock();
+        let live = manager
+            .monitors()
+            .iter()
+            .find(|m| m.id == observed.hmonitor)
+            .unwrap();
+        let w = &live.workspaces()[0];
+        if case == "replacement monitor" {
+            assert_eq!(w.name, None);
+            assert_eq!(w.layout_retiles, 0);
+        } else {
+            assert_eq!(w.name.as_deref(), Some("owner"));
+            assert_eq!(w.layout_retiles, if case == "survivor" { 2 } else { 1 });
+        }
+        let peer = manager.monitors().iter().find(|m| m.id == 22).unwrap();
+        assert_eq!(peer.workspaces()[0].layout_retiles, 0);
+    }
+}
+
+#[test]
 fn ownership_review_placement_retry_uses_only_accepted_live_owner() {
     for case in ["renew", "replace", "select", "reveal"] {
         *cache().lock() = Default::default();
