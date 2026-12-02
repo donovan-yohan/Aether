@@ -92,6 +92,28 @@ pub struct Monitor {
     pub focused_workspace: usize,
     pub workspace_names: Vec<Option<String>>,
     numbered_slots: Option<Vec<usize>>,
+    appearance: Option<AppearanceSlot>,
+}
+
+// Opt-in appearance uses the normal workspace ring, not a public Hyprland ID or the canvas.
+#[derive(Debug, Clone, PartialEq)]
+struct AppearanceSlot {
+    device_id: String,
+    slot: usize,
+}
+
+impl AppearanceSlot {
+    fn from_monitor(monitor: &Value) -> Option<Self> {
+        let id = monitor["device_id"].as_str()?.trim();
+        let ring = &monitor["workspaces"];
+        let slot = usize::try_from(ring["focused"].as_u64()?).ok()?;
+        if id.is_empty() || id.eq_ignore_ascii_case("UNKNOWN")
+            || slot >= IDS_PER_MONITOR || !ring["elements"].as_array()?.get(slot)?.is_object()
+        {
+            return None;
+        }
+        Some(Self { device_id: id.into(), slot: slot + 1 })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -139,6 +161,7 @@ impl Model {
                 focused_workspace: focused_ws,
                 workspace_names: workspaces.iter().map(|ws| ws["name"].as_str().map(str::to_string)).collect(),
                 numbered_slots: None,
+                appearance: AppearanceSlot::from_monitor(monitor),
             });
             for (w_idx, ws) in workspaces.iter().enumerate() {
                 let push = |win: &Value, floating: bool, fullscreen: bool, model: &mut Model| {
@@ -343,6 +366,9 @@ impl Model {
                         "x": mon.x,
                         "y": mon.y,
                         "activeWorkspace": self.ws_ref(m, mon.focused_workspace),
+                        "aetherAppearance": mon.appearance.as_ref().map(|a| json!({
+                            "version": 1, "deviceId": a.device_id, "slot": a.slot
+                        })),
                         "specialWorkspace": { "id": 0, "name": "" },
                         "reserved": mon.reserved,
                         "scale": 1.0,
@@ -413,6 +439,16 @@ pub fn events_between(old: &Model, new: &Model) -> Vec<String> {
         if new.client(c.hwnd).is_none() {
             out.push(format!("closewindow>>{}", c.bare()));
         }
+    }
+    // The shell refreshes (rather than applying the event payload) when the output join changes.
+    if old.monitors.len() != new.monitors.len()
+        || old.monitors.iter().zip(&new.monitors).any(|(a, b)| {
+            a.name != b.name
+                || a.appearance.as_ref().map(|item| &item.device_id)
+                    != b.appearance.as_ref().map(|item| &item.device_id)
+        })
+    {
+        out.push("aetherappearanceoutputs>>".into());
     }
     // monitor / workspace focus
     let nm = new.focused_monitor;
@@ -863,6 +899,27 @@ mod tests {
         let clients = m.clients_json();
         assert_eq!(clients[1]["address"], "0xc8");
         assert_eq!(clients[1]["workspace"]["id"], 12);
+    }
+
+    #[test]
+    fn appearance_reports_a_named_unfocused_monitors_normal_slot_and_retires_bad_identity() {
+        let mut source = state();
+        let first = &mut source["monitors"]["elements"][0];
+        first["device_id"] = json!("DEL1234-5&123&0&UID7");
+        first["workspaces"]["focused"] = json!(1);
+        let old = Model::from_state(&source);
+        let wire = old.monitors_json();
+        assert_eq!(wire[0]["activeWorkspace"]["name"], "web");
+        assert_eq!(wire[0]["aetherAppearance"], json!({"version":1, "deviceId":"DEL1234-5&123&0&UID7", "slot":2}));
+        assert!(wire[1]["aetherAppearance"].is_null());
+        source["monitors"]["elements"][0]["workspaces"]["focused"] = json!(0);
+        let switched = Model::from_state(&source);
+        assert_eq!(switched.monitors_json()[0]["aetherAppearance"]["slot"], 1);
+        assert!(events_between(&old, &switched).iter().any(|e| e == "workspacev2>>1,1"));
+        source["monitors"]["elements"][0]["workspaces"]["focused"] = json!(10);
+        let gone = Model::from_state(&source);
+        assert!(gone.monitors_json()[0]["aetherAppearance"].is_null());
+        assert!(events_between(&switched, &gone).iter().any(|e| e == "aetherappearanceoutputs>>"));
     }
 
     #[test]

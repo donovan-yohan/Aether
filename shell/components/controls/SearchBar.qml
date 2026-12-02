@@ -6,6 +6,10 @@ import qs.services
 TextFieldBase {
     id: root
 
+    // Only the Caelestia launcher passes a workspace appearance; other searches stay unchanged.
+    property var workspaceAppearance: null
+    readonly property color workspaceBadge: workspaceAppearance?.accentFor(Colours.palette.m3onSurfaceVariant)
+        ?? Colours.palette.m3onSurfaceVariant
     readonly property alias bg: bg
     readonly property alias searchIcon: searchIcon
     readonly property alias clearIcon: clearIcon
@@ -58,6 +62,15 @@ TextFieldBase {
         }
     }
 
+    Rectangle {
+        anchors.centerIn: searchIcon
+        width: searchIcon.width + 8
+        height: width
+        radius: width / 2
+        visible: root.workspaceAppearance?.hasAccent ?? false
+        color: root.workspaceBadge
+    }
+
     MaterialIcon {
         id: searchIcon
 
@@ -66,7 +79,8 @@ TextFieldBase {
         anchors.leftMargin: Tokens.padding.large
 
         text: "search"
-        color: Colours.palette.m3onSurfaceVariant
+        color: root.workspaceAppearance?.hasAccent ? root.workspaceAppearance.inkFor(root.workspaceBadge)
+            : Colours.palette.m3onSurfaceVariant
         fontStyle: Tokens.font.icon.builders.medium.scale(0.9).build()
     }
 

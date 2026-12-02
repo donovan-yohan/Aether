@@ -112,6 +112,7 @@ enum WorkspaceLayer { #[default] Tiling }
 #[derive(Default)]
 struct Workspace {
     launch_identity: WorkspaceRouteIdentity, name: Option<String>, workspace_config: Option<()>,
+    scoped_layout: Option<&'static str>,
     tiles: Vec<Container>, monocle_container: Option<Container>, maximized_window: Option<Window>,
     floats: Vec<Window>, layer: WorkspaceLayer,
 }
@@ -154,8 +155,12 @@ impl Reveal { fn clear(&mut self) {} }
 struct Monitor {
     id: isize, workspaces: Ring<Workspace>, desktop_reveal: Reveal, wallpaper: Option<Wallpaper>, work_area_size: (),
     last_focused_workspace: Option<usize>, workspace_names: HashMap<usize, String>,
+    scoped_layout: Option<&'static str>,
 }
 impl Monitor {
+    // The numbered-workspace host executes the actual layout constructor.
+    // Here its marker witnesses which monitor provided the fresh room.
+    fn fresh_workspace(&self) -> Workspace { Workspace { scoped_layout: self.scoped_layout, ..Default::default() } }
     fn focused_workspace_idx(&self) -> usize { self.workspaces.focused_idx() }
     fn focused_workspace(&self) -> Option<&Workspace> { self.workspaces().get(self.focused_workspace_idx()) }
     fn focused_workspace_mut(&mut self) -> Option<&mut Workspace> { let idx = self.focused_workspace_idx(); self.workspaces_mut().get_mut(idx) }
@@ -260,7 +265,7 @@ mod schedule {
         fn monitor(id: isize) -> Monitor {
             let mut origin = Workspace { name: Some("origin".into()), tiles: vec![Container(vec![Window { hwnd: id*10+1 }])], ..Default::default() };
             origin.launch_identity.capture().unwrap();
-            Monitor { id, workspaces: Ring([origin].into(), 0), desktop_reveal: Reveal, wallpaper: None,
+            Monitor { id, workspaces: Ring([origin].into(), 0), desktop_reveal: Reveal, wallpaper: None, scoped_layout: None,
                       work_area_size: (), last_focused_workspace: None, workspace_names: HashMap::new() }
         }
         WindowManager { monitors: Ring([monitor(1), monitor(2)].into(), 0), is_paused: false, mouse_follows_focus: false, known_hwnds: HashMap::new() }

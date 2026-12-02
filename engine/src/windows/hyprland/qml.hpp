@@ -18,6 +18,7 @@ class HyprlandIpcQml: public QObject {
 	Q_PROPERTY(QString requestSocketPath READ requestSocketPath CONSTANT);
 	Q_PROPERTY(QString eventSocketPath READ eventSocketPath CONSTANT);
 	Q_PROPERTY(bool usingLua READ usingLua CONSTANT);
+	Q_PROPERTY(QVariantList appearanceMonitors READ appearanceMonitors NOTIFY appearanceMonitorsChanged);
 	Q_PROPERTY(qs::hyprland::ipc::HyprlandMonitor* focusedMonitor READ default NOTIFY focusedMonitorChanged BINDABLE bindableFocusedMonitor);
 	Q_PROPERTY(qs::hyprland::ipc::HyprlandWorkspace* focusedWorkspace READ default NOTIFY focusedWorkspaceChanged BINDABLE bindableFocusedWorkspace);
 	Q_PROPERTY(qs::hyprland::ipc::HyprlandToplevel* activeToplevel READ default NOTIFY activeToplevelChanged BINDABLE bindableActiveToplevel);
@@ -37,6 +38,7 @@ public:
 	Q_INVOKABLE static void dispatch(const QString& request);
 
 	Q_INVOKABLE static HyprlandMonitor* monitorFor(QuickshellScreenInfo* screen);
+	Q_INVOKABLE static QString appearanceSource(QuickshellScreenInfo* screen);
 
 	Q_INVOKABLE static void refreshMonitors();
 
@@ -47,6 +49,7 @@ public:
 	[[nodiscard]] static QString requestSocketPath();
 	[[nodiscard]] static QString eventSocketPath();
 	[[nodiscard]] static bool usingLua() { return false; }
+	[[nodiscard]] static QVariantList appearanceMonitors();
 	[[nodiscard]] static QBindable<HyprlandMonitor*> bindableFocusedMonitor();
 	[[nodiscard]] static QBindable<HyprlandWorkspace*> bindableFocusedWorkspace();
 	[[nodiscard]] static QBindable<HyprlandToplevel*> bindableActiveToplevel();
@@ -60,6 +63,7 @@ signals:
 	void focusedMonitorChanged();
 	void focusedWorkspaceChanged();
 	void activeToplevelChanged();
+	void appearanceMonitorsChanged();
 };
 
 } // namespace qs::hyprland::ipc

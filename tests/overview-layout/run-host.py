@@ -44,9 +44,13 @@ parts = {
     'LAYOUTS': cut(ws, '    pub(crate) fn layout_area(', '    pub fn update(&mut self)')
     + cut(ws, '    pub(crate) fn layout_rule(', '    fn update_inner(')
     + cut(ws, '    pub(crate) fn effective_layout_options(', '    pub fn hide(')
-    + cut(ws, '    fn enforce_resize_constraints(', '    pub fn new_monocle_container('),
+    + cut(ws, '    fn constrain_arrangement_resize(', '    pub fn new_monocle_container('),
+    'LAUNCHER_PROJECTION': item(ws, '    pub(crate) fn project_launcher_tile('),
     'THRESHOLD': item(ws, 'fn resolve_threshold_match('),
     'ASSIGN': item(source('window_manager.rs'), '    pub(crate) fn assign_default_layout('),
+    'SET_EXPLICIT_LAYOUT': item(ws, '    pub(crate) fn set_explicit_layout('),
+    'SET_LAYOUT_BASE': item(ws, '    pub(crate) fn set_layout_base('),
+    'DISPLAY_LAYOUT_SOURCE': source('hypr/display_layout.rs'),
     'LAYOUT_ACTIONS': cut(hypr, 'fn dwindle_chain_split(', 'fn with_main_ratio(')
     + cut(hypr, 'pub(crate) fn master_variant(', '/// `layoutmsg` on a master workspace'),
     'SETLAYOUT': cut(source('hypr/dispatch.rs'), '        "setlayout" =>', '        "exit" =>'),
