@@ -77,6 +77,7 @@ Singleton {
         required property ShellScreen modelData
 
         property var background
+        property var appearance
         property var rootWindow
         property var interactionWrapper
         property var bar

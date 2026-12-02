@@ -1327,6 +1327,8 @@ impl StaticConfig {
 
         let mut wm = WindowManager {
             monitors: Ring::default(),
+            display_layout_rules: Default::default(),
+            display_layout_inventory: Vec::new(),
             monitor_usr_idx_map: HashMap::new(),
             incoming_events: incoming,
             command_listener: listener,

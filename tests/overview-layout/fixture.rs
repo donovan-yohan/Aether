@@ -46,6 +46,7 @@ mod quit { pub(super) fn requested() -> bool { false } }
 fn current_virtual_desktop() -> Option<Vec<u8>> { Some(vec![9]) }
 mod hypr {
     use super::DefaultLayout;
+    pub(crate) mod display_layout { /* DISPLAY_LAYOUT_SOURCE */ }
     pub(super) fn numbered_workspaces() -> bool { super::NUMBERED.load(super::Ordering::SeqCst) }
     pub mod special { pub fn overlays_monitor(_: usize, _: isize) -> bool { false } }
     pub mod launch_workspace { pub fn reserves_for_launcher(_: &crate::Workspace) -> bool { false } }
@@ -93,6 +94,9 @@ struct CachedLayoutDefault { layout_options: Option<LayoutOptions>, layout_optio
 #[derive(Clone, Debug, Default)]
 struct Workspace {
     layout: Layout, layout_rules: Vec<(usize, Layout)>, layout_options: Option<LayoutOptions>,
+    layout_source: hypr::display_layout::WorkspaceLayoutSource,
+    layout_base: Option<Layout>,
+    preserve_layout_base: bool,
     layout_options_rules: Vec<(usize, LayoutOptions)>, layout_defaults_cache: HashMap<DefaultLayout, CachedLayoutDefault>,
     globals: WorkspaceGlobals, latest_layout: Vec<Rect>, resize_dimensions: Vec<Option<Rect>>, layout_flip: Option<Axis>,
     container_padding: Option<i32>, workspace_padding: Option<i32>, work_area_offset: Option<Rect>,
@@ -103,6 +107,8 @@ struct Workspace {
     drag_route_identity: WorkspaceRouteIdentity, numbered_overview_identity: WorkspaceRouteIdentity,
 }
 impl Workspace {
+/* SET_EXPLICIT_LAYOUT */
+/* SET_LAYOUT_BASE */
     fn containers(&self) -> &VecDeque<Container> { self.containers.elements() }
     fn add_container_to_back(&mut self, container: Container) { self.containers.entries.push_back(container); }
     fn focus_container(&mut self, idx: usize) { self.containers.idx = idx; }
@@ -205,6 +211,24 @@ mod overview_edit {
 /* NATIVE_PURE_TESTS */
 
     #[test]
+    fn scoped_resize_constraints_use_scratch_deltas_without_erasing_saved_axes() {
+        let resize = vec![Some(Rect { left: 4, top: 7, right: 11, bottom: 19 }), Some(Rect::default())];
+        let mut ws = Workspace {
+            layout: Layout::Default(DefaultLayout::Rows),
+            layout_source: hypr::display_layout::WorkspaceLayoutSource::DisplayDefault { fallback: Layout::Default(DefaultLayout::BSP) },
+            resize_dimensions: resize.clone(),
+            ..Default::default()
+        };
+        let constrained = ws.constrain_arrangement_resize(false).expect("scoped layout uses scratch deltas");
+        assert_eq!(constrained[0].unwrap().right, 0);
+        assert_eq!(constrained[0].unwrap().bottom, 19);
+        assert_eq!(ws.resize_dimensions, resize);
+        ws.layout_source = Default::default();
+        assert!(ws.constrain_arrangement_resize(false).is_none());
+        assert_eq!(ws.resize_dimensions, constrained);
+    }
+
+    #[test]
     fn key_to_numbered_card_projects_hidden_tiles_and_fences_stale_and_unsupported_intents() -> eyre::Result<()> {
         NUMBERED.store(true, Ordering::SeqCst);
         let mut wm = WindowManager::default();
@@ -281,6 +305,7 @@ mod overview_edit {
             assert_eq!(reopened[1].workspaces[1].windows[0].rect, edited.windows[0].rect);
             let hidden = &wm.monitors()[1].workspaces()[2];
             assert_eq!(hidden.layout, Layout::Default(DefaultLayout::Rows));
+            assert_eq!(hidden.layout_source, hypr::display_layout::WorkspaceLayoutSource::Explicit);
             assert_eq!(hidden.focused_container_idx(), 1);
             assert!(hidden.latest_layout.is_empty());
             assert_eq!(wm.monitors.focused_idx(), 0);

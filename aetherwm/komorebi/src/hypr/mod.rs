@@ -2,6 +2,7 @@
 //! Plan and status: HYPRLAND-PLAN.md at the repository root.
 
 pub mod conf;
+pub(crate) mod display_layout;
 pub mod dispatch;
 pub mod binds;
 pub mod special;
@@ -125,7 +126,7 @@ fn workspace_gaps(conf: &conf::HyprConf) -> (Option<i32>, Option<i32>) {
     (gaps_in, gaps_out)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum WorkspaceLayoutDefaults {
     Unchanged,
     Scrolling,
@@ -161,11 +162,11 @@ impl WorkspaceLayoutDefaults {
         }
     }
 
-    fn apply(self, workspace: &mut Workspace) {
+    fn apply(self, workspace: &mut Workspace, protect_explicit: bool) {
         match self {
             Self::Dwindle { set_bsp, multiplier, ratio } => {
                 if set_bsp {
-                    workspace.layout = crate::core::Layout::Default(DefaultLayout::BSP);
+                    workspace.apply_global_layout(DefaultLayout::BSP, protect_explicit);
                 }
                 let mut options = workspace.layout_options.unwrap_or_else(empty_layout_options);
                 let mut dwindle = options.dwindle.unwrap_or_default();
@@ -175,16 +176,16 @@ impl WorkspaceLayoutDefaults {
                 workspace.layout_options = Some(options);
             }
             Self::Master { layout, mfact } => {
-                workspace.layout = crate::core::Layout::Default(layout);
+                workspace.apply_global_layout(layout, protect_explicit);
                 workspace.layout_options = Some(with_main_ratio(workspace.layout_options, mfact));
             }
-            Self::Scrolling => workspace.layout = crate::core::Layout::Default(DefaultLayout::Scrolling),
+            Self::Scrolling => workspace.apply_global_layout(DefaultLayout::Scrolling, protect_explicit),
             Self::Unchanged => {}
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct NumberedWorkspaceDefaults {
     gaps_in: Option<i32>,
     gaps_out: Option<i32>,
@@ -201,16 +202,16 @@ impl NumberedWorkspaceDefaults {
         Self { gaps_in, gaps_out, layout: WorkspaceLayoutDefaults::from_config(conf) }
     }
 
-    fn apply(self, workspace: &mut Workspace) {
+    fn apply(self, workspace: &mut Workspace, protect_explicit: bool) {
         workspace.container_padding = self.gaps_in.or(workspace.container_padding);
         workspace.workspace_padding = self.gaps_out.or(workspace.workspace_padding);
-        self.layout.apply(workspace);
+        self.layout.apply(workspace, protect_explicit);
     }
 }
 
 pub(crate) fn apply_numbered_workspace_defaults(workspace: &mut Workspace) {
     if !numbered_workspaces() { return; }
-    NUMBERED_DEFAULTS.lock().apply(workspace);
+    NUMBERED_DEFAULTS.lock().apply(workspace, false);
 }
 // Preserve the last applied explicit bindings separately from generated defaults
 // and resolved SUPER aliases. A refused reload must not change this view.
@@ -262,18 +263,69 @@ fn check_config_admission(wm: &WindowManager) -> color_eyre::Result<()> {
 }
 
 fn apply_workspace_settings(wm: &mut WindowManager, settings: NumberedWorkspaceDefaults) {
-    for monitor in wm.monitors_mut() {
+    for monitor in wm.monitors.elements_mut() {
+        let protect_explicit = monitor.display_layout_default.is_some()
+            || wm.display_layout_rules.resolve(
+                &wm.display_layout_inventory, monitor.id, &monitor.device_id, monitor.serial_number_id.as_deref(),
+            ).is_some();
         for workspace in monitor.workspaces_mut() {
-            settings.apply(workspace);
+            settings.apply(workspace, protect_explicit);
         }
     }
+}
+
+// Caller owns the WM lock, including during display reconciliation. Only
+// displays whose active workspace changes are retiled, without resize reset.
+pub(crate) fn refresh_display_layouts(wm: &mut WindowManager, retile: bool) {
+    // An unavailable/withheld observation cannot publish a new selector or
+    // revoke the defaults already bound to incumbent rings.
+    if wm.display_layout_inventory.is_empty() {
+        return;
+    }
+    let offset = wm.work_area_offset;
+    for monitor in wm.monitors.elements_mut() {
+        let layout = wm.display_layout_rules.resolve(
+            &wm.display_layout_inventory, monitor.id, &monitor.device_id, monitor.serial_number_id.as_deref(),
+        );
+        if (monitor.display_layout_default.is_some() || layout.is_some())
+            && monitor.install_display_layout_default(layout) && retile {
+            monitor.update_workspace_globals(monitor.focused_workspace_idx(), monitor.work_area_offset.or(offset));
+            if let Some(workspace) = monitor.focused_workspace_mut()
+                && let Err(error) = workspace.update_after_display_layout_change()
+            {
+                tracing::warn!(%error, "hypr: display layout applied, but retiling failed");
+            }
+        }
+    }
+}
+
+pub(crate) fn refresh_cached_display_layout(monitor: &mut crate::monitor::Monitor, layout: Option<DefaultLayout>) {
+    // Rebase the saved fallback if a cached workspace missed a global layout
+    // edit. Do not touch its explicit choice, gaps, or resize state.
+    let global = match NUMBERED_DEFAULTS.lock().layout {
+        WorkspaceLayoutDefaults::Dwindle { set_bsp: true, .. } => Some(DefaultLayout::BSP),
+        WorkspaceLayoutDefaults::Master { layout, .. } => Some(layout),
+        WorkspaceLayoutDefaults::Scrolling => Some(DefaultLayout::Scrolling),
+        _ => None,
+    };
+    if let Some(global) = global {
+        for workspace in monitor.workspaces_mut() {
+            if matches!(workspace.layout_source, display_layout::WorkspaceLayoutSource::DisplayDefault { .. }) {
+                workspace.apply_global_layout(global, true);
+            }
+        }
+    }
+    monitor.install_display_layout_default(layout);
+}
+
+fn needs_global_retile(settings: NumberedWorkspaceDefaults) -> bool {
+    !matches!(settings.layout, WorkspaceLayoutDefaults::Unchanged) || settings.gaps_in.is_some() || settings.gaps_out.is_some()
 }
 
 fn retile_configured_workspaces(wm: &mut WindowManager, settings: NumberedWorkspaceDefaults) {
     let reset_resize = matches!(settings.layout,
         WorkspaceLayoutDefaults::Master { .. } | WorkspaceLayoutDefaults::Dwindle { .. });
-    if (!matches!(settings.layout, WorkspaceLayoutDefaults::Unchanged) || settings.gaps_in.is_some() || settings.gaps_out.is_some())
-        && let Err(error) = wm.retile_all(!reset_resize)
+    if needs_global_retile(settings) && let Err(error) = wm.retile_all(!reset_resize)
     {
         tracing::warn!(%error, "hypr: workspace config applied, but retiling failed");
     }
@@ -296,6 +348,14 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
     };
     let alt_too = ALT_TOO.load(std::sync::atomic::Ordering::SeqCst);
     let numbered = conf.dynamic_numbered_workspaces() && !crate::niri::mode();
+    if conf.unclosed_display_layout {
+        color_eyre::eyre::bail!("display layout config refused: unclosed aether:display_layout scope");
+    }
+    let display_rules = display_layout::Rules::parse(&conf.display_layout_entries)
+        .map_err(|error| color_eyre::eyre::eyre!("aether:display_layout: {error}"))?;
+    if (!manager.display_layout_rules.is_empty() || !display_rules.is_empty()) && !conf.errors.is_empty() {
+        color_eyre::eyre::bail!("display layout config refused: Hypr config has parse or source errors");
+    }
     let all = if alt_too { binds::alt_variants(&conf.binds, numbered) } else { conf.binds.clone() };
     let workspace_rules = rules::parse_workspace_rules(&conf);
     if numbered {
@@ -315,8 +375,15 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
     }
     *looks::ANIM_OVERRIDE.lock().unwrap() = None;
     let settings = NumberedWorkspaceDefaults::from_config(&conf);
-    if numbered {
-        *NUMBERED_DEFAULTS.lock() = settings;
+    let display_rules = if crate::niri::mode() { display_layout::Rules::default() } else { display_rules };
+    let display_scoped = !manager.display_layout_rules.is_empty() || !display_rules.is_empty();
+    let apply_global = !display_scoped
+        || accepted.as_ref().is_none_or(|previous| NumberedWorkspaceDefaults::from_config(previous) != settings);
+    let apply_workspace_rules = apply_global
+        || accepted.as_ref().is_none_or(|previous| previous.workspaces != conf.workspaces);
+    manager.display_layout_rules = display_rules;
+    *NUMBERED_DEFAULTS.lock() = settings;
+    if numbered && (apply_workspace_rules || !numbered_workspaces()) {
         for rule in &workspace_rules {
             if let Some((m, w)) = ipc::workspace_of(rule.id)
                 && let Some(monitor) = manager.monitors_mut().get_mut(m)
@@ -325,8 +392,11 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
             }
         }
     }
-    apply_workspace_settings(&mut manager, settings);
+    if apply_global {
+        apply_workspace_settings(&mut manager, settings);
+    }
     apply_layout_globals(&conf);
+    refresh_display_layouts(&mut manager, !apply_global || !needs_global_retile(settings));
     let count = rules::set_rules(&conf.window_rules, workspace_rules);
     let (changed, unknown) = {
         let mut configured = CONFIGURED_BINDS.lock();
@@ -341,13 +411,15 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
             }
         }
     }
-    if numbered {
+    if numbered && (changed || apply_workspace_rules) {
         manager.tidy_dynamic_workspaces();
     }
     if changed || numbered {
         ipc::on_state(&crate::state::State::from(&*manager));
     }
-    retile_configured_workspaces(&mut manager, settings);
+    if apply_global {
+        retile_configured_workspaces(&mut manager, settings);
+    }
     *accepted = Some(conf.clone());
     drop(manager);
     if !unknown.is_empty() {
@@ -362,8 +434,10 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
     if count > 0 {
         tracing::info!("hypr: {count} window rules");
     }
-    for message in rules::workspace_rule_messages() {
-        let _ = crate::process_command::run_command(wm, message);
+    if apply_workspace_rules || changed {
+        for message in rules::workspace_rule_messages() {
+            let _ = crate::process_command::run_command(wm, message);
+        }
     }
     looks::apply(wm, &conf);
     tracing::info!("hypr: applied config ({} binds)", conf.binds.len());
@@ -379,6 +453,9 @@ fn apply_keyword(wm: &Arc<Mutex<WindowManager>>, key: &str, value: &str) -> colo
     let mut manager = wm.lock();
     check_config_admission(&manager)?;
     let conf = conf::HyprConf::parse_str(&format!("{key} = {value}"), &config_path());
+    if !conf.display_layout_entries.is_empty() {
+        color_eyre::eyre::bail!("edit aether:display_layout in hyprland.conf and reload");
+    }
     if !conf.window_rules.is_empty() {
         rules::add_rules(&conf.window_rules);
         return Ok(());
@@ -394,9 +471,7 @@ fn apply_keyword(wm: &Arc<Mutex<WindowManager>>, key: &str, value: &str) -> colo
         let full = accepted.get_or_insert_with(conf::HyprConf::default);
         full.options.extend(conf.options.clone());
         let effective = NumberedWorkspaceDefaults::from_config(full);
-        if numbered_workspaces() {
-            *NUMBERED_DEFAULTS.lock() = effective;
-        }
+        *NUMBERED_DEFAULTS.lock() = effective;
         // Apply the accepted value without rewriting unrelated per-workspace settings.
         let layout = match key {
             "general:layout" => effective.layout,
@@ -460,6 +535,7 @@ pub fn start(wm: Arc<Mutex<WindowManager>>, alt_too: bool) {
         tracing::warn!(%error, "hypr: keeping legacy workspace mode at startup");
         let mut legacy = conf.clone();
         legacy.options.remove("general:dynamic_numbered_workspaces");
+        legacy.display_layout_entries.clear();
         if let Err(error) = load(&wm, || legacy) {
             tracing::warn!(%error, "hypr: failed to load startup configuration");
         }
@@ -771,7 +847,7 @@ pub fn master_action(wm: &Arc<Mutex<WindowManager>>, arg: &str) -> bool {
         }
         c if c.starts_with("orientation") => {
             let next = master_orientation(current, &c["orientation".len()..]);
-            workspace.layout = crate::core::Layout::Default(next);
+            workspace.set_explicit_layout(crate::core::Layout::Default(next));
         }
         _ => return false,
     }

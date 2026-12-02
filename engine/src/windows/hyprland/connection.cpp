@@ -19,6 +19,7 @@
 #include <qobject.h>
 #include <qpointer.h>
 #include <qproperty.h>
+#include <qscopeguard.h>
 #include <qscreen.h>
 #include <qtimer.h>
 #include <qtmetamacros.h>
@@ -181,7 +182,6 @@ HyprlandIpc::HyprlandIpc()
 	this->wmReconnectTimer.setInterval(2000);
 	QObject::connect(&this->wmReconnectTimer, &QTimer::timeout, this, &HyprlandIpc::wmConnect);
 	this->wmRefreshTimer.setSingleShot(true);
-	this->wmRefreshTimer.setInterval(25);
 	QObject::connect(&this->wmRefreshTimer, &QTimer::timeout, this, &HyprlandIpc::wmRefresh);
 	this->wmConnect();
 }
@@ -564,6 +564,8 @@ void HyprlandIpc::onCurrentDesktopChanged() {
 }
 
 void HyprlandIpc::onScreensChanged() {
+	this->invalidateWmAppearance();
+	this->scheduleWmRefresh();
 	qs::windows::InputMaskTracker::instance()->resetCursorMonitor();
 	this->syncMonitors(false);
 	this->updateFocusedMonitor(this->cursorMonitor());
@@ -595,19 +597,57 @@ void HyprlandIpc::onButtonPressed(QPoint position, quint32 /*time*/) {
 namespace {
 
 Q_LOGGING_CATEGORY(logWmLink, "quickshell.hyprland.wm", QtInfoMsg);
+constexpr int WM_REFRESH_INITIAL_MS = 25;
+constexpr int WM_REFRESH_MAX_MS = 1000;
+constexpr int WM_REQUEST_TIMEOUT_MS = 500;
 
-// one request on the WM's request socket (a named pipe), blocking: only ever called off the UI thread
-QByteArray wmRequest(const std::wstring& pipe, const QByteArray& request) {
-	if (!WaitNamedPipeW(pipe.c_str(), 500)) return {};
-	auto* handle = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+// One request off the UI thread. A server that accepts but never replies must not hold
+// the sole refresh worker. A timed-out operation is cancelled and reaped before reuse.
+QByteArray wmRequest(const std::wstring& pipe, const QByteArray& request, ULONG eventPid, bool* foreign = nullptr) {
+	QElapsedTimer deadline;
+	deadline.start();
+	if (!WaitNamedPipeW(pipe.c_str(), WM_REQUEST_TIMEOUT_MS)) return {};
+	auto* handle = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+	                          FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
 	if (handle == INVALID_HANDLE_VALUE) return {};
+	const auto closePipe = qScopeGuard([&] { CloseHandle(handle); });
+	ULONG requestPid = 0;
+	if (!GetNamedPipeServerProcessId(handle, &requestPid) || eventPid != requestPid) {
+		if (foreign) *foreign = true;
+		return {};
+	}
+	auto* event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	if (!event) return {};
+	const auto closeEvent = qScopeGuard([&] { CloseHandle(event); });
+	auto remaining = [&] { return std::max<qint64>(0, WM_REQUEST_TIMEOUT_MS - deadline.elapsed()); };
+	OVERLAPPED operation {};
+	operation.hEvent = event;
 	DWORD done = 0;
-	WriteFile(handle, request.constData(), static_cast<DWORD>(request.size()), &done, nullptr);
+	auto settle = [&](BOOL immediate) -> DWORD {
+		if (immediate) return ERROR_SUCCESS;
+		auto error = GetLastError();
+		if (error != ERROR_IO_PENDING) return error;
+		if (GetOverlappedResultEx(handle, &operation, &done, static_cast<DWORD>(remaining()), FALSE))
+			return ERROR_SUCCESS;
+		error = GetLastError();
+		if (error == WAIT_TIMEOUT || error == ERROR_IO_INCOMPLETE) {
+			CancelIoEx(handle, &operation);
+			GetOverlappedResult(handle, &operation, &done, TRUE);
+		}
+		return error;
+	};
+	const auto size = static_cast<DWORD>(request.size());
+	if (!remaining() || settle(WriteFile(handle, request.constData(), size, &done, &operation)) != ERROR_SUCCESS
+	    || done != size) return {};
 	QByteArray reply;
 	char buffer[65536];
-	while (ReadFile(handle, buffer, sizeof(buffer), &done, nullptr) && done > 0) reply.append(buffer, done);
-	CloseHandle(handle);
-	return reply;
+	while (remaining()) {
+		const auto error = settle(ReadFile(handle, buffer, sizeof(buffer), &done, &operation));
+		if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED) return reply;
+		if (error != ERROR_SUCCESS) return {}; // never publish a partial reply on timeout/error
+		if (done != 0) reply.append(buffer, done);
+	}
+	return {};
 }
 
 // the WM's events the shells get as they are (the emulation's own versions are off in wmMode); window events
@@ -669,62 +709,133 @@ void HyprlandIpc::wmReadEvents() {
 			this->emitEvent(name, line.mid(separator + 2));
 			continue;
 		}
-		if (wmForwarded(name)) this->wmPendingEvents.append({name, line.mid(separator + 2)});
+		if (name == "aetherappearanceoutputs") this->invalidateWmAppearance();
+		else if (name == "workspacev2") ++this->appearanceRevision;
+		const bool forwarded = wmForwarded(name);
+		// Client changes can supersede the full model without invalidating the monitor snapshot.
+		if (forwarded || name == "openwindow" || name == "closewindow") ++this->wmModelRevision;
+		if (forwarded) this->wmPendingEvents.append({name, line.mid(separator + 2)});
 		any = true;
 	}
-	if (any) this->wmRefreshTimer.start();
+	if (any) this->scheduleWmRefresh();
+}
+
+void HyprlandIpc::scheduleWmRefresh() {
+	if (!this->wmSocket || this->wmSocket->state() != QLocalSocket::ConnectedState) return;
+	if (this->wmRefreshing) {
+		this->wmRefreshAgain = true;
+	} else if (!this->wmRefreshTimer.isActive()) {
+		this->wmRefreshTimer.start(this->wmRefreshDelay);
+	}
 }
 
 void HyprlandIpc::wmRefresh() {
+	if (!this->wmSocket || this->wmSocket->state() != QLocalSocket::ConnectedState) return;
 	if (this->wmRefreshing) {
 		this->wmRefreshAgain = true;
 		return;
 	}
 	this->wmRefreshing = true;
 	auto pipe = this->wmRequestPipe;
-	std::thread([this, pipe]() {
-		auto monitors = wmRequest(pipe, "j/monitors");
-		auto workspaces = wmRequest(pipe, "j/workspaces");
-		auto clients = wmRequest(pipe, "j/clients");
+	const auto epoch = this->wmConnectionEpoch;
+	const auto revision = this->appearanceRevision;
+	const auto modelRevision = this->wmModelRevision;
+	ULONG eventPid = 0;
+	const auto eventHandle = reinterpret_cast<HANDLE>(this->wmSocket->socketDescriptor());
+	if (!GetNamedPipeServerProcessId(eventHandle, &eventPid)) eventPid = 0;
+	std::thread([this, pipe, epoch, revision, modelRevision, eventPid]() {
+		bool foreign = eventPid == 0;
+		auto monitors = foreign ? QByteArray() : wmRequest(pipe, "j/monitors", eventPid, &foreign);
+		const auto document = QJsonDocument::fromJson(monitors);
+		bool valid = document.isArray();
+		QVariantList rows;
+		for (const auto& value: document.array()) {
+			const auto row = value.toObject();
+			const auto name = row["name"];
+			const auto token = row["aetherAppearance"];
+			if (!name.isString() || name.toString().isEmpty()
+			    || !(token.isUndefined() || token.isNull() || token.isObject())) {
+				valid = false;
+				break;
+			}
+			rows.append(QVariantMap {
+			    {QStringLiteral("name"), name.toVariant()},
+			    {QStringLiteral("aetherAppearance"), token.toVariant()},
+			});
+		}
+		const bool haveMonitors = valid && !rows.empty();
+		QMetaObject::invokeMethod(this, [this, epoch, revision, valid, foreign, rows = std::move(rows)]() mutable {
+			// Never consume compatibility workspaces, a superseded snapshot, or a previous pipe.
+			if (epoch != this->wmConnectionEpoch || revision != this->appearanceRevision) return;
+			// An unavailable snapshot is not an empty topology. Keep last verified rows
+			// unless a reply or the pipe owner explicitly retires them.
+			if (valid) this->publishAppearance(std::move(rows));
+			else if (foreign) this->publishAppearance({});
+		}, Qt::QueuedConnection);
+
+		auto workspaces = haveMonitors ? wmRequest(pipe, "j/workspaces", eventPid) : QByteArray();
+		auto clients = haveMonitors ? wmRequest(pipe, "j/clients", eventPid) : QByteArray();
 		QMetaObject::invokeMethod(
 		    this,
-		    [this, monitors, workspaces, clients]() {
-			    this->wmRefreshing = false;
-			    this->wmApply(monitors, workspaces, clients);
-			    if (this->wmRefreshAgain) {
-				    this->wmRefreshAgain = false;
-				    this->wmRefreshTimer.start();
+		    [this, epoch, modelRevision, valid, haveMonitors, monitors, workspaces, clients]() {
+			    const auto current = [this, epoch, modelRevision] {
+				    return epoch == this->wmConnectionEpoch && modelRevision == this->wmModelRevision;
+			    };
+			    if (current()) {
+				    // An accepted empty monitor array is terminal; nonempty monitors alone aren't success.
+				    const bool settled = valid && (!haveMonitors || this->wmApply(monitors, workspaces, clients));
+				    if (current()) { // applying can synchronously notify observers
+					    if (settled) {
+						    this->wmRefreshDelay = WM_REFRESH_INITIAL_MS;
+					    } else {
+						    this->wmRefreshDelay = std::min(WM_REFRESH_MAX_MS, 2 * this->wmRefreshDelay);
+						    this->wmRefreshAgain = true;
+					    }
+				    }
 			    }
+			    // A retired worker only returns the slot and hands any queued successor on.
+			    this->wmRefreshing = false;
+			    if (std::exchange(this->wmRefreshAgain, false)) this->scheduleWmRefresh();
 		    },
 		    Qt::QueuedConnection
 		);
 	}).detach();
 }
 
-void HyprlandIpc::wmApply(const QByteArray& monitors, const QByteArray& workspaces, const QByteArray& clients) {
+bool HyprlandIpc::wmApply(const QByteArray& monitors, const QByteArray& workspaces, const QByteArray& clients) {
 	const auto mons = QJsonDocument::fromJson(monitors).array();
 	const auto spaces = QJsonDocument::fromJson(workspaces).array();
 	const auto windows = QJsonDocument::fromJson(clients);
-	if (mons.isEmpty() || spaces.isEmpty() || !windows.isArray()) return; // no valid answer: keep what there is
+	if (mons.isEmpty() || spaces.isEmpty() || !windows.isArray()) return false;
+
+	const auto fitsI32 = [](qint64 value) {
+		return value >= std::numeric_limits<qint32>::min() && value <= std::numeric_limits<qint32>::max();
+	};
+	constexpr auto invalid = std::numeric_limits<qint64>::min();
+	for (const auto& value: spaces) {
+		const auto workspace = value.toObject();
+		if (!workspace["name"].isString() || !fitsI32(workspace["id"].toInteger(invalid))
+		    || !fitsI32(workspace["monitorID"].toInteger(invalid))) return false;
+	}
 
 	// Only a complete client array (which may explicitly be empty) can retire WM assignments.
 	QHash<quint64, qint32> clientWorkspace;
 	for (const auto& value: windows.array()) {
 		const auto client = value.toObject();
 		const auto text = client["address"].toString();
-		if (!text.startsWith("0x")) return;
+		if (!text.startsWith("0x")) return false;
 		const auto hex = text.mid(2);
 		if (!std::ranges::all_of(hex, [](QChar c) {
 			    const auto code = c.unicode();
 			    return (code >= u'0' && code <= u'9') || (code >= u'a' && code <= u'f')
 			        || (code >= u'A' && code <= u'F');
-		    })) return;
+		    })) return false;
 		bool ok = false;
 		const auto address = hex.toULongLong(&ok, 16);
-		if (!ok || address == 0 || clientWorkspace.contains(address)) return;
+		if (!ok || address == 0 || clientWorkspace.contains(address)) return false;
 
-		const auto id = client["workspace"].toObject()["id"].toInteger(std::numeric_limits<qint64>::min());
-		if (id < std::numeric_limits<qint32>::min() || id > std::numeric_limits<qint32>::max()) return;
+		const auto id = client["workspace"].toObject()["id"].toInteger(invalid);
+		if (!fitsI32(id)) return false;
 		clientWorkspace.insert(address, static_cast<qint32>(id));
 	}
 
@@ -809,9 +920,29 @@ void HyprlandIpc::wmApply(const QByteArray& monitors, const QByteArray& workspac
 	// the WM's own events, now that the state they describe is in place
 	auto events = std::exchange(this->wmPendingEvents, {});
 	for (const auto& [name, data]: events) this->emitEvent(name, data);
+	return true;
+}
+
+void HyprlandIpc::publishAppearance(QVariantList rows) {
+	if (this->mAppearanceMonitors == rows) return;
+	this->mAppearanceMonitors = std::move(rows);
+	emit this->appearanceMonitorsChanged();
+}
+
+void HyprlandIpc::invalidateWmAppearance() {
+	++this->appearanceRevision;
+	++this->wmModelRevision;
+	this->wmRefreshDelay = WM_REFRESH_INITIAL_MS;
+	this->wmRefreshTimer.stop();
+	this->publishAppearance({});
 }
 
 void HyprlandIpc::wmLeave() {
+	++this->wmConnectionEpoch;
+	this->wmRefreshTimer.stop();
+	this->wmRefreshAgain = false;
+	this->wmRefreshDelay = WM_REFRESH_INITIAL_MS;
+	this->publishAppearance({});
 	this->wmPendingEvents.clear();
 	this->wmBuffer.clear();
 	if (!this->mWmMode) return;

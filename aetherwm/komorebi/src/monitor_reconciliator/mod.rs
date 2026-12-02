@@ -106,6 +106,139 @@ pub(crate) fn cached_monitors_fit_numbered_workspaces() -> bool {
     MONITOR_CACHE.get().is_none_or(|cache| cache.lock().values().all(Monitor::fits_numbered_workspaces))
 }
 
+fn cached_ring_for_display<'a>(
+    cache: &'a HashMap<String, Monitor>,
+    inventory: &[crate::hypr::display_layout::Identity],
+    monitor: &Monitor,
+) -> Option<(&'a String, &'a Monitor)> {
+    // The key may be a preference, not the identity of the captured ring.
+    let mut candidates = cache
+        .iter()
+        .filter(|(_, cached)| cached.id != 0 && same_physical_owner(inventory, monitor, cached));
+    if let Some(candidate) = candidates.next() {
+        return candidates.next().is_none().then_some(candidate);
+    }
+    // Static config templates have no captured physical owner. Keep their
+    // explicitly keyed legacy lookup separate from live ring adoption.
+    cache
+        .get_key_value(&monitor.device_id)
+        .filter(|(_, template)| template.id == 0)
+        .or_else(|| {
+            monitor.serial_number_id.as_ref().and_then(|serial| {
+                cache
+                    .get_key_value(serial)
+                    .filter(|(_, template)| template.id == 0)
+            })
+        })
+}
+
+fn same_physical_owner(
+    inventory: &[crate::hypr::display_layout::Identity],
+    observed: &Monitor,
+    prior: &Monitor,
+) -> bool {
+    crate::hypr::display_layout::same_cached_display(
+        inventory,
+        observed.id,
+        &observed.device_id,
+        observed.serial_number_id.as_deref(),
+        &prior.device_id,
+        prior.serial_number_id.as_deref(),
+    )
+}
+
+/// A missing entry in an accepted plan is a retirement; an ambiguous plan
+/// grants no authority to refresh, route, retire or readopt any ring.
+fn classify_live_displays(
+    live: &std::collections::VecDeque<Monitor>,
+    attached: &[Monitor],
+    inventory: &[crate::hypr::display_layout::Identity],
+    cache: &HashMap<String, Monitor>,
+) -> Option<Vec<Option<usize>>> {
+    // One HMONITOR can be reported by multiple target records. That is logical
+    // presence, not proof of a physical owner (even if all records agree).
+    // Do not classify it as a disconnect or select a representative target.
+    if inventory.iter().enumerate().any(|(i, entry)| {
+        inventory[..i]
+            .iter()
+            .any(|prior| prior.handle == entry.handle)
+    }) {
+        return None;
+    }
+
+    let mut claims = vec![false; attached.len()];
+    let mut matches = Vec::with_capacity(live.len());
+    for prior in live {
+        let mut matched = None;
+        for (index, (observed, entry)) in attached.iter().zip(inventory).enumerate() {
+            // An unidentified ring can continue at its exact logical handle,
+            // without turning that handle into cache or selector evidence.
+            let unidentified = prior.id == observed.id
+                && prior.device_id == observed.device_id
+                && !crate::hypr::display_layout::stable_id(&prior.device_id)
+                && prior.serial_number_id.is_none()
+                && entry.serial.is_none();
+            if unidentified || same_physical_owner(inventory, observed, prior) {
+                if matched.is_some()
+                    || claims[index]
+                    || cache.values().any(|cached| {
+                        cached.id != 0 && same_physical_owner(inventory, observed, cached)
+                    })
+                {
+                    // Live and captured rings use the same evidence. In
+                    // particular a weak path hit cannot choose between them.
+                    return None;
+                }
+                claims[index] = true;
+                matched = Some(index);
+            }
+        }
+        if matched.is_none()
+            && inventory.iter().any(|entry| {
+                let same_port = crate::hypr::display_layout::stable_id(&prior.device_id)
+                    && prior.device_id.eq_ignore_ascii_case(&entry.device);
+                let stable_serial = |id: &&str| crate::hypr::display_layout::stable_id(id);
+                let serials = prior
+                    .serial_number_id
+                    .as_deref()
+                    .filter(stable_serial)
+                    .zip(entry.serial.as_deref().filter(stable_serial));
+                // Still possibly present, but the evidence was not unique.
+                // A single observation with a known conflicting serial is
+                // instead positive evidence that the old owner is gone.
+                (prior.id == entry.handle || same_port || serials.is_some_and(|(a, b)| a == b))
+                    && !serials.is_some_and(|(a, b)| a != b)
+            })
+        {
+            return None;
+        }
+        matches.push(matched);
+    }
+    Some(matches)
+}
+
+fn refresh_live_display(monitor: &mut Monitor, attached: &Monitor) {
+    monitor.id = attached.id;
+    monitor.device.clone_from(&attached.device);
+    monitor.device_id.clone_from(&attached.device_id);
+    // An EDID read can temporarily omit a serial. Keep the previously proven
+    // owner so a subsequent different known serial still forces replacement.
+    // A serial known to collide, however, must never be re-admitted as unique.
+    if attached.serial_number_id.is_some()
+        || monitor
+            .serial_number_id
+            .as_ref()
+            .is_some_and(|prior| DUPLICATE_MONITOR_SERIAL_IDS.read().contains(prior))
+    {
+        monitor
+            .serial_number_id
+            .clone_from(&attached.serial_number_id);
+    }
+    monitor.name.clone_from(&attached.name);
+    monitor.size = attached.size;
+    monitor.work_area_size = attached.work_area_size;
+}
+
 pub fn insert_in_monitor_cache(serial_or_device_id: &str, monitor: Monitor) {
     let dip = DISPLAY_INDEX_PREFERENCES.read();
     let mut dip_ids = dip.values();
@@ -123,7 +256,9 @@ pub fn insert_in_monitor_cache(serial_or_device_id: &str, monitor: Monitor) {
     monitor_cache.insert(preferred_id, monitor);
 }
 
-pub fn attached_display_devices<F, I>(display_provider: F) -> color_eyre::Result<Vec<Monitor>>
+fn attached_display_devices<F, I>(
+    display_provider: F,
+) -> color_eyre::Result<(Vec<Monitor>, Vec<crate::hypr::display_layout::Identity>)>
 where
     F: Fn() -> I + Copy,
     I: Iterator<Item = Result<win32_display_data::Device, win32_display_data::Error>>,
@@ -162,42 +297,76 @@ where
         ));
     }
 
-    let all_displays = displays.into_iter().map(Result::unwrap).collect::<Vec<_>>();
+    Ok(observed_displays(
+        displays.into_iter().map(Result::unwrap).collect(),
+    ))
+}
 
-    let mut serial_id_map = HashMap::new();
+/// Route a stale handle without rebinding the ring. Only reconciliation can
+/// publish the new native identity and the layout inventory together.
+pub(crate) fn monitor_index_for_observed_handle<I>(
+    live: &std::collections::VecDeque<Monitor>,
+    handle: isize,
+    observed: I,
+) -> Option<usize>
+where
+    I: Iterator<Item = Result<win32_display_data::Device, win32_display_data::Error>>,
+{
+    let (attached, inventory) = observed_displays(observed.collect::<Result<Vec<_>, _>>().ok()?);
+    // The fallback can be called while reconciliation owns the cache lock.
+    // In that case it cannot prove a stale-handle route independently.
+    let empty = HashMap::new();
+    let cache = match MONITOR_CACHE.get() {
+        Some(cache) => Some(cache.try_lock()?),
+        None => None,
+    };
+    classify_live_displays(
+        live,
+        &attached,
+        &inventory,
+        cache.as_deref().unwrap_or(&empty),
+    )?
+    .into_iter()
+    .position(|index| index.is_some_and(|index| attached[index].id == handle))
+}
 
-    for d in &all_displays {
-        if let Some(id) = &d.serial_number_id {
-            *serial_id_map.entry(id.clone()).or_insert(0) += 1;
-        }
-    }
-
-    for d in &all_displays {
-        if let Some(id) = &d.serial_number_id
-            && serial_id_map.get(id).copied().unwrap_or_default() > 1
+pub(crate) fn record_duplicate_serials(displays: &[win32_display_data::Device]) {
+    // Raw aliases still count for selector uniqueness in the current sample.
+    // Only distinct, individually unaliased handles establish a process-
+    // lifetime collision. A target alias cannot poison a peer's serial.
+    let mut first_handle = HashMap::new();
+    for display in displays {
+        if let Some(serial) = &display.serial_number_id
+            && displays
+                .iter()
+                .filter(|other| other.hmonitor == display.hmonitor)
+                .count()
+                == 1
+            && *first_handle.entry(serial).or_insert(display.hmonitor) != display.hmonitor
         {
             let mut dupes = DUPLICATE_MONITOR_SERIAL_IDS.write();
-            if !dupes.contains(id) {
-                (*dupes).push(id.clone());
+            if !dupes.contains(serial) {
+                dupes.push(serial.clone());
             }
         }
     }
+}
 
-    Ok(all_displays
+fn observed_displays(
+    all_displays: Vec<win32_display_data::Device>,
+) -> (Vec<Monitor>, Vec<crate::hypr::display_layout::Identity>) {
+    record_duplicate_serials(&all_displays);
+
+    let mut inventory = Vec::with_capacity(all_displays.len());
+    let monitors = all_displays
         .into_iter()
         .map(|mut display| {
-            let path = display.device_path;
-
-            let (device, device_id) = if path.is_empty() {
-                (String::from("UNKNOWN"), String::from("UNKNOWN"))
-            } else {
-                let mut split: Vec<_> = path.split('#').collect();
-                split.remove(0);
-                split.remove(split.len() - 1);
-                let device = split[0].to_string();
-                let device_id = split.join("-");
-                (device, device_id)
-            };
+            let (device, device_id) = WindowsApi::monitor_device_ids(&display.device_path);
+            inventory.push(crate::hypr::display_layout::Identity {
+                handle: display.hmonitor,
+                device: device_id.clone(),
+                serial: display.serial_number_id.clone(),
+            });
 
             let name = display.device_name.trim_start_matches(r"\\.\").to_string();
             let name = name.split('\\').collect::<Vec<_>>()[0].to_string();
@@ -219,7 +388,8 @@ where
                 display.serial_number_id,
             )
         })
-        .collect::<Vec<_>>())
+        .collect();
+    (monitors, inventory)
 }
 
 pub fn listen_for_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result<()> {
@@ -379,116 +549,88 @@ where
                     .get_or_init(|| Mutex::new(HashMap::new()))
                     .lock();
 
-                let initial_monitor_count = wm.monitors().len();
-
-                // Get the currently attached display devices
-                let attached_devices = attached_display_devices(display_provider)?;
-
-                // Make sure that in our state any attached displays have the latest Win32 data
-                for monitor in wm.monitors_mut() {
-                    for attached in &attached_devices {
-                        let serial_number_ids_match = if let (Some(attached_snid), Some(m_snid)) =
-                            (&attached.serial_number_id, &monitor.serial_number_id)
-                        {
-                            attached_snid.eq(m_snid)
-                        } else {
-                            false
-                        };
-
-                        if serial_number_ids_match || attached.device_id.eq(&monitor.device_id) {
-                            monitor.id = attached.id;
-                            monitor.device = attached.device.clone();
-                            monitor.device_id = attached.device_id.clone();
-                            monitor.serial_number_id = attached.serial_number_id.clone();
-                            monitor.name = attached.name.clone();
-                            monitor.size = attached.size;
-                            monitor.work_area_size = attached.work_area_size;
-                        }
-                    }
-                }
-
-                if initial_monitor_count == attached_devices.len() {
-                    tracing::debug!("monitor counts match, reconciliation not required");
-                    drop(wm);
-                    continue 'receiver;
-                }
-
+                let (mut attached_devices, mut inventory) =
+                    attached_display_devices(display_provider)?;
                 if attached_devices.is_empty() {
                     tracing::debug!(
                         "no devices found, skipping reconciliation to avoid breaking state"
                     );
-                    drop(wm);
                     continue 'receiver;
                 }
 
-                // Handle potential monitor removal with verification
-                let attached_devices = if initial_monitor_count > attached_devices.len() {
-                    tracing::info!(
-                        "potential monitor removal detected ({initial_monitor_count} vs {}), verifying in 3s",
-                        attached_devices.len()
-                    );
-
-                    // Release locks before waiting
+                let mut verified_disconnection = false;
+                if wm.monitors().len() > attached_devices.len() {
+                    // Release both locks while a transient detach settles.
                     drop(wm);
                     drop(monitor_cache);
-
-                    // Wait 3 seconds for display state to stabilize
                     std::thread::sleep(std::time::Duration::from_secs(3));
-
-                    // Re-query the Win32 display APIs
-                    let re_queried_devices = match attached_display_devices(display_provider) {
-                        Ok(devices) => devices,
+                    (attached_devices, inventory) = match attached_display_devices(display_provider)
+                    {
+                        Ok(devices) if !devices.0.is_empty() => devices,
+                        Ok(_) => continue 'receiver,
                         Err(e) => {
                             tracing::error!("failed to re-query display devices: {}", e);
                             continue 'receiver;
                         }
                     };
+                    wm = wm_arc.lock();
+                    monitor_cache = MONITOR_CACHE
+                        .get_or_init(|| Mutex::new(HashMap::new()))
+                        .lock();
+                    verified_disconnection = true;
+                }
 
-                    tracing::debug!(
-                        "after verification: wm had {} monitors, initial query found {}, re-query found {}",
-                        initial_monitor_count,
-                        attached_devices.len(),
-                        re_queried_devices.len()
-                    );
-
-                    // If monitors are back, the removal was transient (spurious event)
-                    // Still try to restore state since windows might have been minimized
-                    if re_queried_devices.len() >= initial_monitor_count {
-                        tracing::info!(
-                            "monitor removal was transient (spurious event), attempting state restoration. Initial: {}, Re-queried: {}",
-                            initial_monitor_count,
-                            re_queried_devices.len()
-                        );
-
-                        // Re-acquire locks for state restoration
-                        wm = wm_arc.lock();
-
-                        // Update Win32 data for all monitors
-                        for monitor in wm.monitors_mut() {
-                            for attached in &re_queried_devices {
-                                let serial_number_ids_match =
-                                    if let (Some(attached_snid), Some(m_snid)) =
-                                        (&attached.serial_number_id, &monitor.serial_number_id)
-                                    {
-                                        attached_snid.eq(m_snid)
-                                    } else {
-                                        false
-                                    };
-
-                                if serial_number_ids_match
-                                    || attached.device_id.eq(&monitor.device_id)
-                                {
-                                    monitor.id = attached.id;
-                                    monitor.device = attached.device.clone();
-                                    monitor.device_id = attached.device_id.clone();
-                                    monitor.serial_number_id = attached.serial_number_id.clone();
-                                    monitor.name = attached.name.clone();
-                                    monitor.size = attached.size;
-                                    monitor.work_area_size = attached.work_area_size;
-                                }
-                            }
-                        }
-
+                let initial_monitor_count = wm.monitors().len();
+                let initial_focused_idx = wm.focused_monitor_idx();
+                let Some(matches) = classify_live_displays(
+                    wm.monitors(),
+                    &attached_devices,
+                    &inventory,
+                    &monitor_cache,
+                ) else {
+                    // No accepted selector evidence for this sample. Keep the
+                    // existing routing, defaults and rings until a later read
+                    // can distinguish retention, replacement and disconnect.
+                    wm.display_layout_inventory.clear();
+                    continue 'receiver;
+                };
+                let focused_owner = matches
+                    .get(initial_focused_idx)
+                    .copied()
+                    .flatten()
+                    .map(|index| attached_devices[index].id);
+                let mut unmatched_attached = vec![true; attached_devices.len()];
+                let mut removed_slots = Vec::new();
+                for (slot, matched) in matches.iter().copied().enumerate() {
+                    if let Some(index) = matched {
+                        unmatched_attached[index] = false;
+                    } else {
+                        removed_slots.push(slot);
+                    }
+                }
+                // Select against the same pre-mutation cache and observation.
+                // A captured ring or keyed template can be readopted only once.
+                let adoptions = attached_devices
+                    .iter()
+                    .zip(&unmatched_attached)
+                    .filter(|(_, unmatched)| **unmatched)
+                    .filter_map(|(attached, _)| {
+                        let (key, _) =
+                            cached_ring_for_display(&monitor_cache, &inventory, attached)?;
+                        Some((attached.id, key.clone()))
+                    })
+                    .collect::<HashMap<_, _>>();
+                for (monitor, matched) in wm.monitors_mut().iter_mut().zip(matches) {
+                    if let Some(index) = matched {
+                        refresh_live_display(monitor, &attached_devices[index]);
+                    }
+                }
+                wm.display_layout_inventory = inventory;
+                if removed_slots.is_empty() && unmatched_attached.iter().all(|unmatched| !unmatched)
+                {
+                    WindowsApi::rebuild_monitor_index_map(&mut wm);
+                    crate::hypr::refresh_display_layouts(&mut wm, !verified_disconnection);
+                    if verified_disconnection {
                         // Try to restore windows that might have been minimized
                         let offset = wm.work_area_offset;
                         for monitor in wm.monitors_mut() {
@@ -545,112 +687,35 @@ where
                         }
 
                         border_manager::send_notification(None);
-                        continue 'receiver;
                     }
+                    continue 'receiver;
+                }
 
-                    // If monitors are still missing, proceed with actual removal logic
-                    tracing::info!(
-                        "verified monitor removal ({initial_monitor_count} vs {}), removing disconnected monitors",
-                        re_queried_devices.len()
-                    );
-
-                    // Re-acquire locks for removal processing
-                    wm = wm_arc.lock();
-                    monitor_cache = MONITOR_CACHE
-                        .get_or_init(|| Mutex::new(HashMap::new()))
-                        .lock();
-
-                    // Make sure that in our state any attached displays have the latest Win32 data
-                    // We must do this again because we dropped the lock and are working with new data
-                    for monitor in wm.monitors_mut() {
-                        for attached in &re_queried_devices {
-                            let serial_number_ids_match =
-                                if let (Some(attached_snid), Some(m_snid)) =
-                                    (&attached.serial_number_id, &monitor.serial_number_id)
-                                {
-                                    attached_snid.eq(m_snid)
-                                } else {
-                                    false
-                                };
-
-                            if serial_number_ids_match || attached.device_id.eq(&monitor.device_id)
-                            {
-                                monitor.id = attached.id;
-                                monitor.device = attached.device.clone();
-                                monitor.device_id = attached.device_id.clone();
-                                monitor.serial_number_id = attached.serial_number_id.clone();
-                                monitor.name = attached.name.clone();
-                                monitor.size = attached.size;
-                                monitor.work_area_size = attached.work_area_size;
-                            }
-                        }
-                    }
-
-                    // Use re-queried devices for remaining logic
-                    re_queried_devices
-                } else {
-                    attached_devices
-                };
-
-                if initial_monitor_count > attached_devices.len() {
+                let count_neutral = initial_monitor_count == attached_devices.len();
+                let mut disconnected = Vec::new();
+                if !removed_slots.is_empty() {
                     tracing::info!("removing disconnected monitors");
-
-                    // Windows to remove from `known_hwnds`
                     let mut windows_to_remove = Vec::new();
+                    for &m_idx in &removed_slots {
+                        let m = &wm.monitors()[m_idx];
+                        let id = m
+                            .serial_number_id
+                            .as_ref()
+                            .map_or(m.device_id.clone(), |sn| sn.clone());
 
-                    // Collect the ids in our state which aren't in the current attached display ids
-                    // These are monitors that have been removed
-                    let mut newly_removed_displays = vec![];
+                        let focused_workspace_idx = m.focused_workspace_idx();
 
-                    for (m_idx, m) in wm.monitors().iter().enumerate() {
-                        if !attached_devices.iter().any(|attached| {
-                            attached.serial_number_id.eq(&m.serial_number_id)
-                                || attached.device_id.eq(&m.device_id)
-                        }) {
-                            let id = m
-                                .serial_number_id
-                                .as_ref()
-                                .map_or(m.device_id.clone(), |sn| sn.clone());
-
-                            newly_removed_displays.push(id.clone());
-
-                            let focused_workspace_idx = m.focused_workspace_idx();
-
-                            for (idx, workspace) in m.workspaces().iter().enumerate() {
-                                let is_focused_workspace = idx == focused_workspace_idx;
-                                let focused_container_idx = workspace.focused_container_idx();
-                                for (c_idx, container) in workspace.containers().iter().enumerate()
-                                {
-                                    let focused_window_idx = container.focused_window_idx();
-                                    for (w_idx, window) in container.windows().iter().enumerate() {
-                                        windows_to_remove.push(window.hwnd);
-                                        if is_focused_workspace
-                                            && c_idx == focused_container_idx
-                                            && w_idx == focused_window_idx
-                                        {
-                                            // Minimize the focused window since Windows might try
-                                            // to move it to another monitor if it was focused.
-                                            if window.is_focused() {
-                                                window.minimize();
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if let Some(maximized) = &workspace.maximized_window {
-                                    windows_to_remove.push(maximized.hwnd);
-                                    // Minimize the focused window since Windows might try
-                                    // to move it to another monitor if it was focused.
-                                    if maximized.is_focused() {
-                                        maximized.minimize();
-                                    }
-                                }
-
-                                if let Some(container) = &workspace.monocle_container {
-                                    for window in container.windows() {
-                                        windows_to_remove.push(window.hwnd);
-                                    }
-                                    if let Some(window) = container.focused_window() {
+                        for (idx, workspace) in m.workspaces().iter().enumerate() {
+                            let is_focused_workspace = idx == focused_workspace_idx;
+                            let focused_container_idx = workspace.focused_container_idx();
+                            for (c_idx, container) in workspace.containers().iter().enumerate() {
+                                let focused_window_idx = container.focused_window_idx();
+                                for (w_idx, window) in container.windows().iter().enumerate() {
+                                    windows_to_remove.push(window.hwnd);
+                                    if is_focused_workspace
+                                        && c_idx == focused_container_idx
+                                        && w_idx == focused_window_idx
+                                    {
                                         // Minimize the focused window since Windows might try
                                         // to move it to another monitor if it was focused.
                                         if window.is_focused() {
@@ -658,9 +723,22 @@ where
                                         }
                                     }
                                 }
+                            }
 
-                                for window in workspace.floating_windows() {
+                            if let Some(maximized) = &workspace.maximized_window {
+                                windows_to_remove.push(maximized.hwnd);
+                                // Minimize the focused window since Windows might try
+                                // to move it to another monitor if it was focused.
+                                if maximized.is_focused() {
+                                    maximized.minimize();
+                                }
+                            }
+
+                            if let Some(container) = &workspace.monocle_container {
+                                for window in container.windows() {
                                     windows_to_remove.push(window.hwnd);
+                                }
+                                if let Some(window) = container.focused_window() {
                                     // Minimize the focused window since Windows might try
                                     // to move it to another monitor if it was focused.
                                     if window.is_focused() {
@@ -669,79 +747,69 @@ where
                                 }
                             }
 
-                            // Remove any workspace_rules for this specific monitor
-                            let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
-                            let mut rules_to_remove = Vec::new();
-                            for (i, rule) in workspace_rules.iter().enumerate().rev() {
-                                if rule.monitor_index == m_idx {
-                                    rules_to_remove.push(i);
+                            for window in workspace.floating_windows() {
+                                windows_to_remove.push(window.hwnd);
+                                // Minimize the focused window since Windows might try
+                                // to move it to another monitor if it was focused.
+                                if window.is_focused() {
+                                    window.minimize();
                                 }
                             }
-                            for i in rules_to_remove {
-                                workspace_rules.remove(i);
-                            }
-
-                            // Let's add their state to the cache for later, make sure to use what
-                            // the user set as preference as the id.
-                            let dip = DISPLAY_INDEX_PREFERENCES.read();
-                            let mut dip_ids = dip.values();
-                            let preferred_id = if dip_ids.any(|id| id.eq(&m.device_id)) {
-                                m.device_id.clone()
-                            } else if dip_ids.any(|id| Some(id) == m.serial_number_id.as_ref()) {
-                                m.serial_number_id.clone().unwrap_or_default()
-                            } else {
-                                id
-                            };
-                            monitor_cache.insert(preferred_id, m.clone());
                         }
+
+                        // Remove any workspace_rules for this specific monitor
+                        let mut workspace_rules = WORKSPACE_MATCHING_RULES.lock();
+                        let mut rules_to_remove = Vec::new();
+                        for (i, rule) in workspace_rules.iter().enumerate().rev() {
+                            if rule.monitor_index == m_idx {
+                                rules_to_remove.push(i);
+                            }
+                        }
+                        for i in rules_to_remove {
+                            workspace_rules.remove(i);
+                        }
+
+                        // Let's add their state to the cache for later, make sure to use what
+                        // the user set as preference as the id.
+                        let dip = DISPLAY_INDEX_PREFERENCES.read();
+                        let mut dip_ids = dip.values();
+                        let preferred_id = if dip_ids.any(|id| id.eq(&m.device_id)) {
+                            m.device_id.clone()
+                        } else if dip_ids.any(|id| Some(id) == m.serial_number_id.as_ref()) {
+                            m.serial_number_id.clone().unwrap_or_default()
+                        } else {
+                            id
+                        };
+                        disconnected.push((preferred_id, m.clone()));
                     }
 
-                    // Update known_hwnds
                     wm.known_hwnds.retain(|i, _| !windows_to_remove.contains(i));
-
-                    if !newly_removed_displays.is_empty() {
-                        // After we have cached them, remove them from our state
-                        wm.monitors_mut().retain(|m| {
-                            !newly_removed_displays.iter().any(|id| {
-                                m.serial_number_id.as_ref().is_some_and(|sn| sn == id)
-                                    || m.device_id.eq(id)
-                            })
-                        });
+                    for &slot in removed_slots.iter().rev() {
+                        wm.monitors_mut().remove(slot);
                     }
-
-                    let post_removal_monitor_count = wm.monitors().len();
-                    let focused_monitor_idx = wm.focused_monitor_idx();
-                    if focused_monitor_idx >= post_removal_monitor_count {
-                        wm.focus_monitor(0)?;
-                    }
-
-                    let offset = wm.work_area_offset;
-
-                    for monitor in wm.monitors_mut() {
-                        // If we have lost a monitor, update everything to filter out any jank
-                        if initial_monitor_count != post_removal_monitor_count {
+                    if !count_neutral {
+                        let offset = wm.work_area_offset;
+                        for monitor in wm.monitors_mut() {
                             monitor.update_focused_workspace(offset)?;
                         }
                     }
                 }
 
                 let post_removal_monitor_count = wm.monitors().len();
-
-                // This is the list of device ids after we have removed detached displays. We can
-                // keep this with just the device_ids without the serial numbers since this is used
-                // only to check which one is the newly added monitor below if there is a new
-                // monitor. Everything done after with said new monitor will again consider both
-                // serial number and device ids.
-                let post_removal_device_ids = wm
-                    .monitors()
-                    .iter()
-                    .map(|m| &m.device_id)
-                    .cloned()
-                    .collect::<Vec<_>>();
-
-                // Check for and add any new monitors that may have been plugged in
-                // Monitor and display index preferences get applied in this function
-                WindowsApi::load_monitor_information(&mut wm)?;
+                let attached = attached_devices
+                    .into_iter()
+                    .zip(unmatched_attached)
+                    .filter_map(|(device, unmatched)| unmatched.then_some(device));
+                let vacancies = if count_neutral {
+                    removed_slots.as_slice()
+                } else {
+                    &[]
+                };
+                let new_handles =
+                    WindowsApi::append_attached_monitors(&mut wm, attached, vacancies);
+                let focused_monitor_idx = focused_owner
+                    .and_then(|id| wm.monitors().iter().position(|monitor| monitor.id == id))
+                    .unwrap_or(initial_focused_idx.min(wm.monitors().len().saturating_sub(1)));
 
                 let post_addition_monitor_count = wm.monitors().len();
 
@@ -753,21 +821,24 @@ where
                     let known_hwnds = wm.known_hwnds.clone();
                     let offset = wm.work_area_offset;
                     let mouse_follows_focus = wm.mouse_follows_focus;
-                    let focused_monitor_idx = wm.focused_monitor_idx();
-                    let focused_workspace_idx = wm.focused_workspace_idx()?;
-
                     // Look in the updated state for new monitors
-                    for (i, m) in wm.monitors_mut().iter_mut().enumerate() {
+                    let manager = &mut *wm;
+                    let inventory = &manager.display_layout_inventory;
+                    let layout_rules = &manager.display_layout_rules;
+                    for (i, m) in manager.monitors.elements_mut().iter_mut().enumerate() {
                         let device_id = &m.device_id;
-                        // We identify a new monitor when we encounter a new device id
-                        if !post_removal_device_ids.contains(device_id) {
+                        if new_handles.contains(&m.id) {
                             let mut cache_hit = false;
                             let mut cached_id = String::new();
-                            // Check if that device id exists in the cache for this session
-                            if let Some((id, cached)) = monitor_cache.get_key_value(device_id).or(m
-                                .serial_number_id
-                                .as_ref()
-                                .and_then(|sn| monitor_cache.get_key_value(sn)))
+                            let display_layout_default = layout_rules.resolve(
+                                inventory,
+                                m.id,
+                                device_id,
+                                m.serial_number_id.as_deref(),
+                            );
+                            if let Some(id) = adoptions.get(&m.id)
+                                && adoptions.values().filter(|key| *key == id).count() == 1
+                                && let Some(cached) = monitor_cache.get(id)
                             {
                                 cache_hit = true;
                                 cached_id = id.clone();
@@ -776,35 +847,17 @@ where
                                     "found monitor and workspace configuration for {id} in the monitor cache, applying"
                                 );
 
-                                // If it does, update the cached monitor info with the new one and
-                                // load the cached monitor removing any window that has since been
-                                // closed or moved to another workspace
-                                *m = Monitor {
-                                    // Data that should be the one just read from `win32-display-data`
-                                    id: m.id,
-                                    name: m.name.clone(),
-                                    device: m.device.clone(),
-                                    device_id: m.device_id.clone(),
-                                    serial_number_id: m.serial_number_id.clone(),
-                                    size: m.size,
-                                    work_area_size: m.work_area_size,
+                                // Keep the configuration and remembered owner of the proven
+                                // ring; use the new native coordinates and retire its reveal.
+                                let mut returned = cached.clone();
+                                refresh_live_display(&mut returned, m);
+                                returned.desktop_reveal = Default::default();
+                                *m = returned;
 
-                                    // The rest should come from the cached monitor
-                                    work_area_offset: cached.work_area_offset,
-                                    window_based_work_area_offset: cached
-                                        .window_based_work_area_offset,
-                                    window_based_work_area_offset_limit: cached
-                                        .window_based_work_area_offset_limit,
-                                    workspaces: cached.workspaces.clone(),
-                                    desktop_reveal: Default::default(),
-                                    last_focused_workspace: cached.last_focused_workspace,
-                                    workspace_names: cached.workspace_names.clone(),
-                                    container_padding: cached.container_padding,
-                                    workspace_padding: cached.workspace_padding,
-                                    wallpaper: cached.wallpaper.clone(),
-                                    floating_layer_behaviour: cached.floating_layer_behaviour,
-                                };
-
+                                crate::hypr::refresh_cached_display_layout(
+                                    m,
+                                    display_layout_default,
+                                );
                                 let focused_workspace_idx = m.focused_workspace_idx();
 
                                 for (j, workspace) in m.workspaces_mut().iter_mut().enumerate() {
@@ -949,30 +1002,59 @@ where
 
                                 // Restore windows from new monitor and update the focused
                                 // workspace
-                                m.load_focused_workspace(mouse_follows_focus)?;
+                                if count_neutral && i != focused_monitor_idx {
+                                    m.load_focused_workspace_passively()?;
+                                } else {
+                                    m.load_focused_workspace(mouse_follows_focus)?;
+                                }
                                 m.update_focused_workspace(offset)?;
                             }
 
+                            if !cache_hit {
+                                m.install_display_layout_default(display_layout_default);
+                                if count_neutral {
+                                    m.update_focused_workspace(offset)?;
+                                }
+                            }
                             // Entries in the cache should only be used once; remove the entry there was a cache hit
                             if cache_hit && !cached_id.is_empty() {
                                 monitor_cache.remove(&cached_id);
                             }
                         }
                     }
-
-                    // Refocus the previously focused monitor since the code above might
-                    // steal the focus away.
-                    wm.focus_monitor(focused_monitor_idx)?;
-                    wm.focus_workspace(focused_workspace_idx)?;
                 }
-
+                // Let a proven returning ring consume its entry before a newly
+                // departed panel at the same preferred path can replace it.
+                for (key, monitor) in disconnected {
+                    let key = if monitor_cache.get(&key).is_some_and(|prior| {
+                        prior.id != 0 && prior.serial_number_id != monitor.serial_number_id
+                    }) {
+                        monitor.serial_number_id.clone().unwrap_or(key)
+                    } else {
+                        key
+                    };
+                    monitor_cache.insert(key, monitor);
+                }
+                // Reindex the existing focus without touching the surviving workspace.
+                if !wm.monitors().is_empty() {
+                    wm.monitors.focus(focused_monitor_idx);
+                    if !count_neutral && !new_handles.is_empty() {
+                        let workspace = wm.focused_workspace_idx()?;
+                        wm.focus_workspace(workspace)?;
+                    }
+                }
                 let final_count = wm.monitors().len();
+                crate::hypr::refresh_display_layouts(
+                    &mut wm,
+                    count_neutral || post_removal_monitor_count == final_count,
+                );
 
-                if post_removal_monitor_count != final_count {
+                if !count_neutral && post_removal_monitor_count != final_count {
                     wm.retile_all(true)?;
                     // Second retile to fix DPI/resolution related jank
                     wm.retile_all(true)?;
-                    // Border updates to fix DPI/resolution related jank
+                }
+                if post_removal_monitor_count != final_count {
                     border_manager::send_notification(None);
                 }
             }
@@ -1260,7 +1342,7 @@ mod tests {
         };
 
         // Should contain the mock monitor
-        let result = attached_display_devices(display_provider).ok();
+        let result = attached_display_devices(display_provider).ok().map(|(monitors, _)| monitors);
         if let Some(monitors) = result {
             // Check Number of monitors
             assert_eq!(monitors.len(), 1, "Expected one monitor");

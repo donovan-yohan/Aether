@@ -6,6 +6,13 @@ struct Mutex<T>(std::sync::Mutex<T>);
 impl<T> Mutex<T> {
     const fn new(value: T) -> Self { Self(std::sync::Mutex::new(value)) }
     fn lock(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap_or_else(|error| error.into_inner()) }
+    fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, T>> {
+        match self.0.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
     fn try_lock_for(&self, _: std::time::Duration) -> Option<std::sync::MutexGuard<'_, T>> { Some(self.lock()) }
 }
 use std::sync::atomic::AtomicBool;
@@ -18,10 +25,12 @@ static DEFAULT_CONTAINER_PADDING: std::sync::atomic::AtomicI32 = std::sync::atom
 static DEFAULT_WORKSPACE_PADDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
 static PUBLICATIONS: AtomicU64 = AtomicU64::new(0);
 static RULE_WRITES: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_RETILES: AtomicU64 = AtomicU64::new(0);
 static RELOAD_CONFIG_INPUT: Mutex<Option<HyprConf>> = Mutex::new(None);
 fn load_config() -> HyprConf { RELOAD_CONFIG_INPUT.lock().clone().unwrap() }
 fn config_path() -> PathBuf { PathBuf::from(".") }
-struct MatchingRule { monitor_index: usize, workspace_index: usize }
+struct WorkspaceMatchingRule { monitor_index: usize, workspace_index: usize, matching_rule: (), initial_only: bool }
+type MatchingRule = WorkspaceMatchingRule;
 static WORKSPACE_MATCHING_RULES: Mutex<Vec<MatchingRule>> = Mutex::new(Vec::new());
 mod niri {
     #[derive(Default)] pub struct NiriConfig;
@@ -42,9 +51,12 @@ mod looks {
     }
 }
 mod state {
-    pub struct State;
-    impl From<&super::WindowManager> for State { fn from(_: &super::WindowManager) -> Self { Self } }
+    use super::{Monitor, Ring};
+    pub struct State { pub(super) monitors: Ring<Monitor> }
+    impl From<&super::WindowManager> for State { fn from(wm: &super::WindowManager) -> Self { Self { monitors: wm.monitors.clone() } } }
 }
+use state::State;
+use std::env::temp_dir;
 mod monitor_reconciliator {
     use super::{HashMap, Monitor, Mutex};
     pub(super) static MONITOR_CACHE: std::sync::OnceLock<Mutex<HashMap<String, Monitor>>> = std::sync::OnceLock::new();
@@ -62,7 +74,7 @@ mod rules {
 mod komorebi_layouts { pub const MAX_RATIOS: usize = 4; }
 mod core {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum DefaultLayout { BSP, Scrolling, RightMainVerticalStack, HorizontalStack, UltrawideVerticalStack, VerticalStack }
+    pub enum DefaultLayout { BSP, Rows, Scrolling, RightMainVerticalStack, HorizontalStack, UltrawideVerticalStack, VerticalStack }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Layout { Default(DefaultLayout) }
     impl Default for Layout { fn default() -> Self { Self::Default(DefaultLayout::BSP) } }
@@ -75,9 +87,15 @@ mod core {
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     pub struct Dwindle { pub split_width_multiplier: Option<f32>, pub default_ratio: Option<f32> }
 }
-use core::DefaultLayout;
+use core::{DefaultLayout, Layout};
 #[derive(Debug, Clone, PartialEq)] enum WindowKind { Single, Stack, Monocle, Floating, Unfocused }
-impl WindowManager { fn retile_all(&mut self, _: bool) -> Result<()> { Ok(()) } }
+impl WindowManager {
+    fn retile_all(&mut self, _: bool) -> Result<()> {
+        GLOBAL_RETILES.fetch_add(1, Ordering::SeqCst);
+        for monitor in self.monitors_mut() { monitor.update_focused_workspace(None)?; }
+        Ok(())
+    }
+}
 impl WindowManager {
     fn process_command(&mut self, message: SocketMessage, _: impl std::io::Write) -> Result<()> {
         let wm = self;
@@ -148,7 +166,7 @@ fn config_reload_refuses_late_monitor_cache_or_future_legacy_rule() {
             display.focus_workspace(10).unwrap();
             cache.lock().insert("disconnected".into(), display);
         } else {
-            WORKSPACE_MATCHING_RULES.lock().push(MatchingRule { monitor_index: 0, workspace_index: 10 });
+            WORKSPACE_MATCHING_RULES.lock().push(MatchingRule { monitor_index: 0, workspace_index: 10, matching_rule: (), initial_only: false });
         }
         let wm = Arc::new(Mutex::new(fixture()));
         *RELOAD_CONFIG_INPUT.lock() = Some(conf.clone());
@@ -157,6 +175,212 @@ fn config_reload_refuses_late_monitor_cache_or_future_legacy_rule() {
         WORKSPACE_MATCHING_RULES.lock().clear();
         assert!(!numbered_workspaces(), "reload accepted a route it will not be able to publish");
     }
+}
+
+fn physical_displays() -> Arc<Mutex<WindowManager>> {
+    NUMBERED.set(false);
+    let wm = Arc::new(Mutex::new(fixture()));
+    {
+        let mut manager = wm.lock();
+        manager.monitors_mut()[0].device_id = "PANEL-PATH-A".into();
+        manager.monitors_mut()[0].serial_number_id = Some("Maker:Portrait:007".into());
+        manager.monitors_mut()[1].device_id = "PANEL-PATH-B".into();
+        manager.display_layout_inventory = vec![
+            display_layout::Identity { handle: 11, device: "PANEL-PATH-A".into(), serial: Some("Maker:Portrait:007".into()) },
+            display_layout::Identity { handle: 22, device: "PANEL-PATH-B".into(), serial: None },
+        ];
+    }
+    wm
+}
+
+#[test]
+fn scoped_defaults_apply_to_existing_and_fresh_numbered_workspaces() {
+    let wm = physical_displays();
+    let config = parse(r"
+        general:dynamic_numbered_workspaces = true
+        general:layout = dwindle
+        aether {
+            display_layout {
+                serial:Maker:Portrait:007 = rows
+                device:panel-path-b = scrolling
+            }
+        }
+    ");
+    load_fixture(&wm, &config).unwrap();
+    let mut manager = wm.lock();
+    assert_eq!(manager.monitors()[0].workspaces()[0].layout, core::Layout::Default(DefaultLayout::Rows));
+    assert_eq!(manager.monitors()[1].workspaces()[0].layout, core::Layout::Default(DefaultLayout::Scrolling));
+    focus(&mut manager, 0x39).unwrap();
+    assert_eq!(manager.monitors()[0].workspaces()[8].layout, core::Layout::Default(DefaultLayout::Rows));
+    assert_eq!(manager.monitors()[1].focused_workspace_idx(), 0);
+}
+
+const BASE_LAYOUTS: &str = "general:dynamic_numbered_workspaces = true\ngeneral:layout = dwindle\ngeneral:gaps_in = 7";
+const ROWS_ON_A: &str = "\naether:display_layout:serial:Maker:Portrait:007 = rows";
+
+#[test]
+fn scoped_reload_preserves_explicit_choices_and_does_not_retile_or_reset_unconfigured_peers() {
+    let wm = physical_displays();
+    load_fixture(&wm, &parse(BASE_LAYOUTS)).unwrap();
+    let resize = vec![Some(Rect { right: 18, bottom: 23, ..Default::default() })];
+    {
+        let mut manager = wm.lock();
+        let peer = &mut manager.monitors_mut()[1].workspaces_mut()[0];
+        peer.set_explicit_layout(Layout::Default(DefaultLayout::VerticalStack));
+        peer.container_padding = Some(24);
+        peer.resize_dimensions = resize.clone();
+        manager.monitors_mut()[0].workspaces_mut()[0].resize_dimensions = resize.clone();
+    }
+    let global = GLOBAL_RETILES.load(Ordering::SeqCst);
+    let scoped = parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"));
+    load_fixture(&wm, &scoped).unwrap();
+    {
+        let mut manager = wm.lock();
+        let work = &mut manager.monitors_mut()[0].workspaces_mut()[0];
+        assert_eq!(work.layout, Layout::Default(DefaultLayout::Rows));
+        assert_eq!(work.layout_retiles, 1);
+        assert_eq!(work.resize_dimensions, resize);
+        // A choice equal to the inherited layout is still explicit.
+        work.set_explicit_layout(Layout::Default(DefaultLayout::Rows));
+        work.floating_windows_mut().push_back(Window { hwnd: 912 });
+        focus(&mut manager, 0x39).unwrap();
+        manager.monitors_mut()[0].workspaces_mut()[8].set_explicit_layout(Layout::Default(DefaultLayout::VerticalStack));
+        focus(&mut manager, 0x31).unwrap(); // retires the empty slot 9
+        focus(&mut manager, 0x39).unwrap();
+        assert_eq!(manager.monitors()[0].workspaces()[8].layout, Layout::Default(DefaultLayout::Rows));
+    }
+    load_fixture(&wm, &scoped).unwrap();
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{}", ROWS_ON_A.replace("rows", "scrolling")))).unwrap();
+    assert_eq!(GLOBAL_RETILES.load(Ordering::SeqCst), global);
+    {
+        let manager = wm.lock();
+        let first = &manager.monitors()[0];
+        assert_eq!(first.focused_workspace_idx(), 8);
+        assert_eq!(first.workspaces()[0].layout, Layout::Default(DefaultLayout::Rows));
+        assert_eq!(first.workspaces()[0].floating_windows()[0].hwnd, 912);
+        assert_eq!(first.workspaces()[8].layout, Layout::Default(DefaultLayout::Scrolling));
+        assert_eq!(first.workspaces()[8].layout_retiles, 1);
+        let peer = &manager.monitors()[1].workspaces()[0];
+        assert_eq!(peer.layout, Layout::Default(DefaultLayout::VerticalStack));
+        assert_eq!(peer.container_padding, Some(24));
+        assert_eq!(peer.resize_dimensions, resize);
+        assert_eq!(peer.layout_retiles, 0);
+    }
+    load_fixture(&wm, &parse(BASE_LAYOUTS)).unwrap();
+    let manager = wm.lock();
+    assert_eq!(manager.monitors()[0].workspaces()[8].layout, Layout::Default(DefaultLayout::BSP));
+    assert_eq!(manager.monitors()[0].workspaces()[0].layout, Layout::Default(DefaultLayout::Rows));
+    assert_eq!(manager.monitors()[1].workspaces()[0].layout, Layout::Default(DefaultLayout::VerticalStack));
+}
+
+#[test]
+fn physical_defaults_do_not_enable_numbered_navigation_or_retarget_moves() {
+    let wm = physical_displays();
+    load_fixture(&wm, &parse(&format!("general:layout = dwindle{ROWS_ON_A}"))).unwrap();
+    assert!(!numbered_workspaces());
+    assert!(matching(Trigger::Key(0x39), ALT, false).is_empty());
+    let mut manager = wm.lock();
+    let target = &mut manager.monitors_mut()[0];
+    target.workspaces_mut()[0].floating_windows_mut().push_back(Window { hwnd: 712 });
+    target.move_container_to_workspace_from(8, false, None, Some(712)).unwrap();
+    assert_eq!(target.focused_workspace_idx(), 0);
+    assert_eq!(target.workspaces()[8].layout, Layout::Default(DefaultLayout::Rows));
+    assert_eq!(target.workspaces()[8].floating_windows()[0].hwnd, 712);
+    target.workspaces_mut()[0].add_container_to_back(Container { windows: Ring { entries: [Window { hwnd: 713 }].into(), focused: 0 }, locked: false });
+    target.move_container_to_workspace_from(9, false, None, Some(713)).unwrap();
+    assert_eq!(target.workspaces()[9].layout, Layout::Default(DefaultLayout::Rows));
+    assert_eq!(target.workspaces()[9].containers()[0].windows()[0].hwnd, 713);
+    assert_eq!(manager.monitors()[1].workspaces().len(), 1);
+}
+
+#[test]
+fn ambiguous_physical_aliases_never_select_a_default() {
+    let wm = physical_displays();
+    let alias = "\naether:display_layout:device:PANEL-PATH-A = scrolling";
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}{alias}"))).unwrap();
+    // Two different uniquely observed aliases of one monitor disagree.
+    assert_eq!(wm.lock().monitors()[0].workspaces()[0].layout, Layout::Default(DefaultLayout::BSP));
+    {
+        let mut manager = wm.lock();
+        manager.display_layout_inventory[1].serial = Some("Maker:Portrait:007".into());
+        refresh_display_layouts(&mut manager, true);
+        // The serial is now ambiguous, but the independently unique device works.
+        assert_eq!(manager.monitors()[0].workspaces()[0].layout, Layout::Default(DefaultLayout::Scrolling));
+        assert_eq!(manager.monitors()[1].workspaces()[0].layout, Layout::Default(DefaultLayout::BSP));
+        manager.display_layout_inventory[1].device = "panel-path-a".into();
+        refresh_display_layouts(&mut manager, true);
+        assert_eq!(manager.monitors()[0].workspaces()[0].layout, Layout::Default(DefaultLayout::BSP));
+    }
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}\naether:display_layout:device:DISPLAY1 = rows"))).unwrap();
+    assert_eq!(wm.lock().monitors()[0].workspaces()[0].layout, Layout::Default(DefaultLayout::BSP));
+}
+
+#[test]
+fn malformed_or_duplicate_sourced_selectors_are_atomic_reload_refusals() {
+    let wm = physical_displays();
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
+    *config_ipc::WM.lock() = Some(wm.clone());
+    let publications = PUBLICATIONS.load(Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!("aether-layout-config-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("display.conf"), "aether:display_layout:device:panel-path-b = rows\n").unwrap();
+    std::fs::write(path.join("root.conf"), "aether:display_layout:device:PANEL-PATH-B = scrolling\nsource = display.conf\n").unwrap();
+    let duplicate = HyprConf::load(&path.join("root.conf"));
+    std::fs::write(path.join("root.conf"), "general:layout = scrolling\nsource = missing.conf\n").unwrap();
+    let missing_fragment = HyprConf::load(&path.join("root.conf"));
+    std::fs::remove_dir_all(&path).unwrap();
+    assert_eq!(duplicate.files.len(), 2);
+    assert!(duplicate.errors.is_empty());
+    *RELOAD_CONFIG_INPUT.lock() = Some(duplicate);
+    assert_eq!(config_ipc::request("reload", ""), "error: aether:display_layout: duplicate display selector");
+    *RELOAD_CONFIG_INPUT.lock() = Some(missing_fragment);
+    assert_eq!(config_ipc::request("reload", ""), "error: display layout config refused: Hypr config has parse or source errors");
+    for bad in ["serial: = rows", "device:UNKNOWN = rows", "model:PANEL-PATH-A = rows", "device:PANEL-PATH-A = grid"] {
+        let invalid = parse(&format!("general:layout = scrolling\naether:display_layout:{bad}"));
+        assert!(load_fixture(&wm, &invalid).is_err(), "admitted {bad}");
+    }
+    assert!(apply_keyword(&wm, "aether:display_layout:device:PANEL-PATH-A", "scrolling").is_err());
+    assert_eq!(PUBLICATIONS.load(Ordering::SeqCst), publications);
+    assert_eq!(accepted_option("general:layout").as_deref(), Some("dwindle"));
+    let mut manager = wm.lock();
+    focus(&mut manager, 0x39).unwrap();
+    assert_eq!(manager.monitors()[0].workspaces()[8].layout, Layout::Default(DefaultLayout::Rows));
+}
+
+#[test]
+fn reconnect_readopts_only_proven_scoped_rings_and_updates_inheriting_slots() {
+    let wm = physical_displays();
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
+    let mut manager = wm.lock();
+    let mut disconnected = manager.monitors_mut().pop_front().unwrap();
+    disconnected.ensure_workspace_count(2);
+    disconnected.workspaces_mut()[0].set_explicit_layout(Layout::Default(DefaultLayout::VerticalStack));
+    disconnected.workspaces_mut()[0].floating_windows_mut().push_back(Window { hwnd: 731 });
+    let mut cache = HashMap::new();
+    cache.insert("Maker:Portrait:007".into(), disconnected);
+    drop(manager);
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{}", ROWS_ON_A.replace("rows", "scrolling")))).unwrap();
+    let mut manager = wm.lock();
+    manager.display_layout_inventory[0].handle = 111;
+    manager.display_layout_inventory[0].device = "ANOTHER-PANEL-PORT".into();
+    let mut returned = Monitor { id: 111, device_id: "ANOTHER-PANEL-PORT".into(), serial_number_id: Some("Maker:Portrait:007".into()), ..Default::default() };
+    let scope = manager.display_layout_rules.resolve(&manager.display_layout_inventory, returned.id, &returned.device_id, returned.serial_number_id.as_deref());
+    assert_eq!(scope, Some(DefaultLayout::Scrolling));
+    let (key, cached) = cached_ring_for_display(&cache, &manager.display_layout_inventory, &returned, scope).unwrap();
+    assert_eq!(key, "Maker:Portrait:007");
+    returned.workspaces = cached.workspaces.clone();
+    refresh_cached_display_layout(&mut returned, scope);
+    assert_eq!(returned.workspaces()[0].layout, Layout::Default(DefaultLayout::VerticalStack));
+    assert_eq!(returned.workspaces()[0].floating_windows()[0].hwnd, 731);
+    assert_eq!(returned.workspaces()[1].layout, Layout::Default(DefaultLayout::Scrolling));
+    returned.ensure_workspace_count(3);
+    assert_eq!(returned.workspaces()[2].layout, Layout::Default(DefaultLayout::Scrolling));
+    // An untyped cache-key hit is insufficient when known physical data conflicts.
+    let cached = cache.remove("Maker:Portrait:007").unwrap();
+    cache.insert(returned.device_id.clone(), cached);
+    manager.display_layout_inventory[0].serial = Some("different-known-serial".into());
+    assert!(cached_ring_for_display(&cache, &manager.display_layout_inventory, &returned, scope).is_none());
+    assert!(!display_layout::same_cached_display(&manager.display_layout_inventory, 22, "PANEL-PATH-B", None, "not-the-device", None));
 }
 
 fn apply_then_focus_fresh(layout: &str, settings: &str, numbered: bool) -> (Workspace, Workspace) {

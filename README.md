@@ -68,6 +68,10 @@ aetherwm reload                # after editing hyprland.conf
 aetherwm stop
 ```
 
+### Workspace appearance on Windows
+
+[Assign stills and accents to groups of AetherWM workspaces](docs/windows-workspace-appearance.md), optionally per display. This is opt-in and does not change Windows wallpaper or export application themes.
+
 ### On-demand numbered workspaces
 
 Opt in with `general:dynamic_numbered_workspaces = true` in `hyprland.conf`, then run `aetherwm reload`.
@@ -93,6 +97,40 @@ cards or Hypr IPC workspaces. The temporary app launcher can reuse an unclaimed 
 shifting numbers or reusing the previous workspace. Canvas stays hidden if it cannot select an
 available numbered workspace. Moving an entire workspace between monitors is unavailable because the
 legacy move would shift its neighbors; moving individual windows still works.
+
+### Workspace layout defaults by physical display
+
+In Hyprland mode, run `aetherwmc monitor-information` to find `serial_number_id` and `device_id`.
+Use the exact identifier in `hyprland.conf` (or a `.conf` sourced from it), then run `aetherwm reload`:
+
+```ini
+aether {
+    display_layout {
+        serial:EXAMPLE:PORTRAIT:01 = rows
+        device:EXAMPLE-LANDSCAPE-DEVICE-INSTANCE = scrolling
+    }
+}
+```
+
+`rows` tiles windows above and below each other; `scrolling` uses horizontally scrolling columns.
+This does not change where apps open, workspace navigation, or the on-demand numbering setting.
+Leave a display out to keep its usual layout behavior.
+
+Prefer a populated, unique serial; preserve it exactly, including colons and case. If the serial
+is missing, unusable, or duplicated, use the full `device_id` (ASCII case-insensitive). That is a
+Windows device instance ID and can change with a port, adapter, or dock. Do not use `DISPLAY1`, a
+model name, orientation, or a workspace number. Use only one selector per display unless both
+aliases intentionally choose the same layout. A selector matching no display or multiple displays
+has no effect; conflicting uniquely matched aliases leave that display without a scoped default.
+Malformed declarations, unclosed display-layout blocks, and repeated selectors (including repeats
+in sourced files) refuse reload without replacing the last accepted config. Check the server's `ok` / `error:` reply, not just
+the CLI exit code.
+
+The default applies to existing and newly created workspaces that inherit their layout. An
+explicit workspace layout remains in force for that live workspace across reload and ordinary
+reconnect. A numbered workspace that retires and is recreated inherits again. Manual choices
+are not guaranteed to survive a WM restart. Removing a display's rule restores inherited
+workspaces to their ordinary layout; an explicit choice is not reset by removing the rule.
 
 ## In this repo
 

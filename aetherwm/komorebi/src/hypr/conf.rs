@@ -10,10 +10,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+use super::display_layout::PREFIX as DISPLAY_LAYOUT_PREFIX;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HyprConf {
     /// every `a:b:c = value` (section path joined with `:`), last one wins
     pub options: BTreeMap<String, String>,
+    /// Keep declaration multiplicity across sourced files; duplicate selectors are invalid.
+    pub(crate) display_layout_entries: Vec<(String, String)>,
+    pub(crate) unclosed_display_layout: bool,
     pub binds: Vec<Bind>,
     pub monitors: Vec<String>,
     pub workspaces: Vec<String>,
@@ -144,6 +149,7 @@ impl HyprConf {
         let mut conf = HyprConf::default();
         let mut state = ParseState::default();
         conf.read_file(path, &mut state, 0);
+        conf.unclosed_display_layout = state.needs_display_scope_close;
         conf
     }
 
@@ -152,6 +158,7 @@ impl HyprConf {
         let mut conf = HyprConf::default();
         let mut state = ParseState { dir: base.to_path_buf(), ..Default::default() };
         conf.parse_text(text, "<config>", &mut state, 0);
+        conf.unclosed_display_layout = state.needs_display_scope_close;
         conf
     }
 
@@ -193,12 +200,16 @@ impl HyprConf {
                 if state.sections.pop().is_none() {
                     self.errors.push(format!("{}: unmatched }}", at()));
                 }
+                if state.sections.is_empty() {
+                    state.needs_display_scope_close = false;
+                }
                 continue;
             }
             // `name {` opens a section (also `device:name {`, which Hyprland 0.3x accepted)
             if let Some(name) = line.strip_suffix('{') {
                 let name = name.trim();
                 state.sections.push(name.to_string());
+                state.needs_display_scope_close |= is_display_layout_key(&state.sections.join(":"));
                 continue;
             }
 
@@ -222,6 +233,9 @@ impl HyprConf {
             } else {
                 format!("{}:{key}", state.sections.join(":"))
             };
+            // A source is a fragment of this same stack. Validate when the
+            // outermost parse returns, not at the end of each sourced file.
+            state.needs_display_scope_close |= !state.sections.is_empty() && is_display_layout_key(&full_key);
 
             self.keyword(&full_key, key, &value, file, index + 1, state, depth);
         }
@@ -238,6 +252,10 @@ impl HyprConf {
         state: &mut ParseState,
         depth: usize,
     ) {
+        if key != "source" && is_display_layout_key(full_key) {
+            self.display_layout_entries.push((full_key.to_string(), value.to_string()));
+            return;
+        }
         let at = || format!("{file}:{line}");
         match key {
             "source" => {
@@ -302,8 +320,13 @@ impl HyprConf {
 struct ParseState {
     vars: BTreeMap<String, String>,
     sections: Vec<String>,
+    needs_display_scope_close: bool,
     submap: Option<String>,
     dir: PathBuf,
+}
+
+fn is_display_layout_key(key: &str) -> bool {
+    key == "aether:display_layout" || key.starts_with(DISPLAY_LAYOUT_PREFIX)
 }
 
 impl ParseState {

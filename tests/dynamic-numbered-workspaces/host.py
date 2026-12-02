@@ -25,8 +25,10 @@ source = '\n'.join([
     'use std::path::{Path, PathBuf}; use std::collections::BTreeMap;',
     'mod lua { pub fn merge(_: &std::path::Path, _: &mut super::HyprConf) { unreachable!() } }',
     'mod glob { pub fn glob(_: &str) -> Result<Vec<Result<std::path::PathBuf, ()>>, ()> { unreachable!() } }',
-    'mod tracing { macro_rules! warning { ($($t:tt)*) => {} } pub(crate) use warning as warn; pub(crate) use warning as info; }',
+    'mod tracing { macro_rules! log { ($($t:tt)*) => {} } pub(crate) use log as warn; pub(crate) use log as info; pub(crate) use log as debug; pub(crate) use log as error; }',
     'use hypr::ipc;',
+    'mod display_layout { ' + (src / 'hypr/display_layout.rs').read_text() + ' }',
+    'use display_layout::PREFIX as DISPLAY_LAYOUT_PREFIX;',
     cut(conf, '#[derive(Debug, Clone, Default, PartialEq)]', '#[cfg(test)]'),
     cut(binds, 'const SHIFT:', 'enum Job'),
     cut(binds, 'fn mod_bits(', '/// Replaces the bind table'),
@@ -99,10 +101,18 @@ def methods(file, left, right):
 fixture = Path(__file__).with_name('lifecycle.rs').read_text()
 for token, body in {
     'WORKSPACE_METHODS': cut('workspace.rs', '    pub fn is_empty(', '    pub fn contains_window(')
-        + cut('workspace.rs', '    pub(crate) fn member_windows(', '    pub fn visible_windows('),
-    'MONITOR_METHODS': (methods(monitor, '    pub fn ensure_workspace_count(', '    pub fn remove_workspaces(')
+        + cut('workspace.rs', '    pub(crate) fn member_windows(', '    pub fn visible_windows(')
+        + cut('workspace.rs', '    pub(crate) fn set_explicit_layout(', '    pub fn load_static_config(')
+        + cut('workspace.rs', '    pub(crate) fn layout_rule(', '    fn update_inner('),
+    'MONITOR_METHODS': (methods(monitor, '    pub(crate) fn fresh_workspace(', '    pub fn move_container_to_workspace(').rstrip().removesuffix('#[tracing::instrument(skip(self))]')
         + methods(monitor, '    pub(crate) fn move_container_to_workspace_from(', '    pub fn update_focused_workspace(').rstrip().removesuffix('#[tracing::instrument(skip(self))]')).replace('Workspace::default()', 'fresh_workspace()'),
+    'MONITOR_LOOKUP': cut('window_manager.rs', '    pub fn monitor_idx_from_window(', '    pub fn monitor_idx_from_current_pos(')
+        + (cut('window_manager.rs', '    fn monitor_idx_from_handle(', '    pub fn focused_workspace_idx(')
+           if '    fn monitor_idx_from_handle(' in (src / 'window_manager.rs').read_text() else ''),
     'TIDY_METHOD': cut('window_manager.rs', '    pub fn tidy_dynamic_workspaces(', '    pub fn remove_focused_workspace('),
+    'SWAP_METHOD': methods('window_manager.rs', '    pub fn update_focused_workspace_by_monitor_idx(', '    pub fn swap_focused_monitor(').rstrip().removesuffix('#[tracing::instrument(skip(self))]'),
+    'RESTORE_METHOD': methods('window_manager.rs', '    pub fn apply_state(', '    pub fn reload_configuration(').rstrip().removesuffix('#[tracing::instrument]'),
+    'SET_WORKSPACE_LAYOUT': methods('window_manager.rs', '    pub fn set_workspace_layout_default(', '    pub fn set_workspace_layout_custom<').rstrip().removesuffix('#[tracing::instrument(skip(self))]'),
     'OVERVIEW_METHODS': cut(overview, '#[derive(Clone, Debug)]\npub struct WindowView', 'enum Job {')
         + cut(overview, '#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct WorkspaceRoute', '#[derive(Clone, Copy, Debug)]\nstruct DragSource')
         + cut(overview, 'fn accepts_drop(', 'fn select_numbered_workspace(')
@@ -114,7 +124,9 @@ for token, body in {
     'OVERVIEW_FALLBACK': (cut(overview, 'fn fallback_tile(', '/// frame (no invisible resize borders)')
                           if 'fn commit_layout_edit(' in (src / overview).read_text() else ''),
     'IPC_TYPES': 'use crate::IDS_PER_MONITOR;\n' + cut(ipc, 'pub fn workspace_id(', '// ------------------------------------------------------------------------------------------------ model')
-        + cut(ipc, '#[derive(Debug, Clone, PartialEq)]\npub struct Client', 'fn rect_of('),
+        # The JSON appearance parser is covered by the workspace-appearance fixture.
+        + cut(ipc, '#[derive(Debug, Clone, PartialEq)]\npub struct Client', 'impl AppearanceSlot {')
+        + cut(ipc, '#[derive(Debug, Clone, Default, PartialEq)]\npub struct Model', 'fn rect_of('),
     'IPC_MEMBERSHIP': cut(ipc, '    pub fn ws_name(', '    // ---------------------------------------------------------------------------------------- JSON'),
     'IPC_EVENTS': cut(ipc, 'pub fn events_between(', '// -------------------------------------------------------------------------------------------- sockets'),
 }.items():
@@ -139,6 +151,7 @@ after = ('    crate::apply_numbered_workspace_defaults(&mut workspace);\n'
          if 'crate::hypr::apply_numbered_workspace_defaults(&mut workspace);' in raw_default else '')
 source += '\n' + Path(__file__).with_name('config-fixture.rs').read_text().replace('FRESH_DEFAULT_FIELDS', initial + after)
 source += '\n' + new_defaults + cut(hypr_mod, 'pub fn parse_colour(', 'static ALT_TOO:')
+source += '\n' + Path(__file__).with_name('ownership.rs').read_text()
 source += '\n' + cut(hypr_mod, 'static NUMBERED_WORKSPACES:', 'fn workspace_gaps(')
 source += '\n' + cut(hypr_mod, 'pub(crate) fn numbered_workspaces()', 'pub(crate) fn check_numbered_workspace_slot')
 source += '\n' + cut(hypr_mod, 'pub fn reload(wm:', '/// `komorebi --hyprland`')
@@ -157,8 +170,27 @@ source += '\n' + cut(hypr_mod, 'fn master_layout(', 'pub(crate) fn master_varian
                      if 'fn master_variant(' in main_text else '/// `layoutmsg` on a master workspace')
 cache = 'monitor_reconciliator/mod.rs'
 if 'fn cached_monitors_fit_numbered_workspaces(' in (src / cache).read_text():
-    cached_check = cut(cache, 'pub(crate) fn cached_monitors_fit_numbered_workspaces(', 'pub fn insert_in_monitor_cache(')
+    cached_check = cut(cache, 'pub(crate) fn cached_monitors_fit_numbered_workspaces(', 'fn cached_ring_for_display<')
     source = source.replace('CACHED_CAPACITY_BODY', cached_check)
+    source += '\n' + cut(cache, 'fn cached_ring_for_display<', 'pub fn insert_in_monitor_cache(')
+    if 'fn refresh_live_display(' in (src / cache).read_text():
+        source = source.replace('cached_ring_for_display(&cache, &manager.display_layout_inventory, &returned, scope)',
+                                'cached_ring_for_display(&cache, &manager.display_layout_inventory, &returned)')
+        source += '\nimpl WindowsApi {\n' + cut('windows_api.rs', '    pub(crate) fn append_attached_monitors(', '    pub fn enum_windows(') + '\n}\n'
+    source += '\n' + cut(cache, 'fn attached_display_devices<', 'pub fn listen_for_notifications(')
+    # Run the complete production connection-change arm. Only enumerate/position
+    # and window-side effects are adapted; all branching and cache adoption run.
+    connection = cut(cache, '                tracing::debug!("handling display connection change notification");', '\n            }\n        }\n\n        notify_subscribers(')
+    source += '\n' + r'''
+fn reconcile_fixture(wm_arc: &Mutex<WindowManager>, display_provider: impl Fn() -> std::vec::IntoIter<std::result::Result<win32_display_data::Device, win32_display_data::Error>> + Copy) -> Result<()> {
+    'receiver: loop {
+        let mut wm = wm_arc.lock();
+        CONNECTION_BODY
+        break 'receiver;
+    }
+    Ok(())
+}
+'''.replace('CONNECTION_BODY', connection.replace("continue 'receiver;", "break 'receiver;").replace('std::thread::sleep(std::time::Duration::from_secs(3));', ''))
 else:
     source = source.replace('CACHED_CAPACITY_BODY', '')
 for original, adapter in {
@@ -166,13 +198,27 @@ for original, adapter in {
     'pub(super)': 'pub(crate)', 'super::numbered_workspaces': 'numbered_workspaces',
     'super::check_numbered_workspace_slot': 'check_numbered_workspace_slot', 'step > ipc::IDS_PER_MONITOR': 'step > IDS_PER_MONITOR',
     'color_eyre::eyre::bail!': 'bail!',
+    'color_eyre::eyre::eyre!': 'format!',
+    'crate::hypr::display_layout::': 'crate::display_layout::',
+    'crate::hypr::refresh_display_layouts': 'refresh_display_layouts',
+    'crate::hypr::refresh_cached_display_layout': 'refresh_cached_display_layout',
+    'crate::monitor_reconciliator::monitor_index_for_observed_handle': 'monitor_index_for_observed_handle',
+
+    'Result::is_ok': 'std::result::Result::is_ok', 'map(Result::unwrap)': 'map(std::result::Result::unwrap)',
+    'Item = Result<win32_display_data': 'Item = std::result::Result<win32_display_data',
+    'collect::<Result<Vec<_>, _>>()': 'collect::<std::result::Result<Vec<_>, _>>()',
+    '&mut crate::monitor::Monitor': '&mut Monitor',
+    'Option<crate::DefaultLayout>': 'Option<DefaultLayout>',
+    'self.layout = Self::default().layout': 'self.layout = fresh_workspace().layout',
     '        LOAD_CONFIG\n': '        set_binds(&config.binds, config.dynamic_numbered_workspaces());\n',
     '        LOAD_OFF\n': '        set_binds(&[], false);\n',
 }.items():
     source = source.replace(original, adapter)
 
 selector = []
-if sys.argv[1:] == ['--without-retirement-fence']:
+if sys.argv[1:2] == ['--ownership'] and len(sys.argv) <= 3:
+    selector = [f'ownership_{sys.argv[2]}' if len(sys.argv) == 3 else 'ownership_']
+elif sys.argv[1:] == ['--without-retirement-fence']:
     fence = ('if !self.shows_numbered_workspace(monitor_index, slot) {\n'
              '                let workspace = &mut self.workspaces_mut()[slot];\n'
              '                workspace.numbered_overview_identity = Default::default();')

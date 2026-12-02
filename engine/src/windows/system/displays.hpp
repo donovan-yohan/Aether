@@ -27,6 +27,7 @@ class Displays: public QObject {
 	QML_SINGLETON;
 	// clang-format off
 	Q_PROPERTY(QVariantList displays READ displays NOTIFY displaysChanged);
+	Q_PROPERTY(QVariantList appearanceTargets READ appearanceTargets NOTIFY appearanceTargetsChanged);
 	Q_PROPERTY(QString primaryName READ primaryName NOTIFY displaysChanged);
 	Q_PROPERTY(bool busy READ busy NOTIFY busyChanged);
 	Q_PROPERTY(bool pendingConfirmation READ pendingConfirmation NOTIFY pendingConfirmationChanged);
@@ -41,6 +42,7 @@ public:
 	Q_DISABLE_COPY_MOVE(Displays);
 
 	[[nodiscard]] QVariantList displays();
+	[[nodiscard]] QVariantList appearanceTargets();
 	[[nodiscard]] QString primaryName();
 	[[nodiscard]] bool busy() const { return this->mBusy; }
 	[[nodiscard]] bool pendingConfirmation() const { return this->mPending; }
@@ -66,6 +68,7 @@ public:
 
 signals:
 	void displaysChanged();
+	void appearanceTargetsChanged();
 	void busyChanged();
 	void pendingConfirmationChanged();
 	void confirmSecondsLeftChanged();
@@ -120,6 +123,7 @@ private:
 	void fail(const QString& message);
 	bool applyLayoutChange(DisplayTopology topology);
 
+	QVariantList mAppearanceTargets;
 	bool mLoaded = false;
 	bool mBusy = false;
 	bool mPending = false;
