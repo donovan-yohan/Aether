@@ -673,7 +673,12 @@ Displays::Displays(QObject* parent): QObject(parent) {
 
 	auto* window = qs::windows::services::ServiceMessageWindow::instance();
 	window->addHandler(WM_DISPLAYCHANGE, [self = QPointer(this)](WPARAM /*w*/, LPARAM /*l*/) {
-		if (self && self->mLoaded) self->scheduleRefresh(250);
+		if (!self || !self->mLoaded) return;
+		if (!self->mAppearanceTargets.isEmpty()) {
+			self->mAppearanceTargets.clear();
+			emit self->appearanceTargetsChanged();
+		}
+		self->scheduleRefresh(250);
 	});
 }
 
@@ -691,14 +696,47 @@ QVariantList Displays::displays() {
 	return this->mDisplays;
 }
 
+QVariantList Displays::appearanceTargets() {
+	if (!this->mLoaded) this->load(false);
+	return this->mAppearanceTargets;
+}
+
 QString Displays::primaryName() {
 	if (!this->mLoaded) this->load(false);
 	return this->mPrimaryName;
 }
 
-void Displays::refresh() { this->load(true); }
+void Displays::refresh() {
+	this->cancelAppearanceRetry();
+	this->load(true);
+}
 
-void Displays::scheduleRefresh(int delay) { this->refreshTimer.start(delay); }
+void Displays::scheduleRefresh(int delay, int retry) {
+	this->mAppearanceRetry = retry;
+	this->refreshTimer.start(delay);
+}
+
+void Displays::cancelAppearanceRetry() {
+	// Leave ordinary display-change / settings refreshes armed.
+	if (this->mAppearanceRetry == 0) return;
+	this->refreshTimer.stop();
+	this->mAppearanceRetry = 0;
+}
+
+void Displays::publishAppearanceTargets(QVariantList targets, bool complete, bool notify) {
+	if (complete) {
+		this->cancelAppearanceRetry();
+	} else {
+		targets.clear(); // incomplete source or target identity cannot rule out a clone
+		if (!this->refreshTimer.isActive() && this->mAppearanceRetry < 3) {
+			this->scheduleRefresh(250 << this->mAppearanceRetry, this->mAppearanceRetry + 1);
+		}
+	}
+	if (targets != this->mAppearanceTargets) {
+		this->mAppearanceTargets = std::move(targets);
+		if (notify) emit this->appearanceTargetsChanged();
+	}
+}
 
 const Displays::Entry* Displays::find(const QString& id) const {
 	const auto entry = std::ranges::find(this->mEntries, id, &Entry::id);
@@ -710,6 +748,7 @@ void Displays::load(bool notify) {
 	if (!queryTopology(QDC_ONLY_ACTIVE_PATHS, active)) {
 		qCWarning(logDisplays) << "QueryDisplayConfig failed:" << GetLastError();
 		this->mLoaded = true;
+		this->publishAppearanceTargets({}, false, notify);
 		return;
 	}
 
@@ -744,11 +783,24 @@ void Displays::load(bool notify) {
 		}
 	};
 
+	QVariantList appearanceTargets;
+	bool completeAppearanceTargets = true;
 	for (const auto& path: active.paths) {
 		if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
 
+		DISPLAYCONFIG_SOURCE_DEVICE_NAME source {};
+		initHeader(source, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+		           path.sourceInfo.adapterId, path.sourceInfo.id);
+		const auto gdiName = DisplayConfigGetDeviceInfo(&source.header) == ERROR_SUCCESS
+		                       ? QString::fromWCharArray(source.viewGdiDeviceName) : QString();
+		completeAppearanceTargets &= !gdiName.isEmpty();
 		auto id = targetKey(path.targetInfo.adapterId, path.targetInfo.id);
-		if (std::ranges::find(entries, id, &Entry::id) != entries.end()) continue;
+		if (const auto existing = std::ranges::find(entries, id, &Entry::id); existing != entries.end()) {
+			// Keep all paths for the appearance join, including mirrored/duplicate targets.
+			appearanceTargets.append(QVariantMap {{QStringLiteral("name"), gdiName},
+			                                      {QStringLiteral("path"), existing->monitorPath}});
+			continue;
+		}
 
 		Entry entry;
 		entry.id = id;
@@ -758,17 +810,11 @@ void Displays::load(bool notify) {
 		entry.sourceId = path.sourceInfo.id;
 		entry.active = true;
 		fillTarget(entry);
+		completeAppearanceTargets &= !entry.monitorPath.isEmpty();
 
-		DISPLAYCONFIG_SOURCE_DEVICE_NAME source {};
-		initHeader(
-		    source,
-		    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-		    path.sourceInfo.adapterId,
-		    path.sourceInfo.id
-		);
-		if (DisplayConfigGetDeviceInfo(&source.header) == ERROR_SUCCESS) {
-			entry.gdiName = QString::fromWCharArray(source.viewGdiDeviceName);
-		}
+		entry.gdiName = gdiName;
+		appearanceTargets.append(QVariantMap {{QStringLiteral("name"), gdiName},
+		                                      {QStringLiteral("path"), entry.monitorPath}});
 
 		const auto sourceIndex = path.sourceInfo.modeInfoIdx;
 		if (sourceIndex < active.modes.size()
@@ -906,6 +952,7 @@ void Displays::load(bool notify) {
 	this->mDisplays = std::move(list);
 	this->mPrimaryName = primary;
 	this->mLoaded = true;
+	this->publishAppearanceTargets(std::move(appearanceTargets), completeAppearanceTargets, notify);
 
 	if (notify && changed) emit this->displaysChanged();
 }

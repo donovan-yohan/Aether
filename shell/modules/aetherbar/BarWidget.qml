@@ -83,85 +83,10 @@ Loader {
     // ---- workspaces (Ryoku): a pill slides to the one you are on, filled dots have windows ----
     Component {
         id: wsC
-        Chip {
-            id: wsChip
+        WorkspaceChip {
+            screen: w.screen
             barH: w.barH
-            hoverable: false
-            pad: 6
-            readonly property var occ: {
-                const o = {};
-                const l = Hypr.workspaces.values;
-                for (let i = 0; i < l.length; i++)
-                    if (l[i].id > 0 && l[i].toplevels.values.length > 0)
-                        o[l[i].id] = true;
-                return o;
-            }
-            // each monitor has its own group of workspaces (1-N, N+1-2N... as Caelestia's bar): show this screen's group
-            readonly property var mon: w.screen ? Hypr.monitorFor(w.screen) : null
-            readonly property int activeId: mon && mon.activeWorkspace ? mon.activeWorkspace.id : Hypr.activeWsId
-            readonly property int count: Math.max(1, AetherBarConfig.workspaces)
-            readonly property int base: Math.floor(Math.max(0, activeId - 1) / count) * count
-            readonly property real dot: w.barH - 18
-            onWheel: e => {
-                const next = wsChip.activeId + (e.angleDelta.y < 0 ? 1 : -1);
-                if (next > wsChip.base && next <= wsChip.base + wsChip.count)
-                    Hypr.focusWorkspace(next);
-            }
-            Item {
-                width: wsRow.width
-                height: wsChip.dot
-                Rectangle {   // the active pill
-                    readonly property int idx: wsChip.activeId - wsChip.base - 1
-                    x: idx * (wsChip.dot + 4) - 2
-                    y: -2
-                    width: wsChip.dot * (AetherBarConfig.wsNumbers ? 1 : 1.9) + 4
-                    height: wsChip.dot + 4
-                    radius: height / 2
-                    color: AetherStyle.primary
-                    Behavior on x { NumberAnimation { duration: 380; easing.type: Easing.OutBack; easing.overshoot: 1.3 } }
-                }
-                Row {
-                    id: wsRow
-                    spacing: 4
-                    Repeater {
-                        model: wsChip.count
-                        Item {
-                            id: cell
-                            required property int index
-                            readonly property int ws: wsChip.base + index + 1
-                            readonly property bool on: wsChip.activeId === ws
-                            readonly property bool used: !!wsChip.occ[ws]
-                            width: on && !AetherBarConfig.wsNumbers ? wsChip.dot * 1.9 : wsChip.dot
-                            height: wsChip.dot
-                            Behavior on width { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
-                            Rectangle {
-                                visible: !AetherBarConfig.wsNumbers
-                                anchors.centerIn: parent
-                                width: cell.on ? 0 : (cell.used ? 8 : 6)
-                                height: width
-                                radius: width / 2
-                                color: cell.used ? AetherStyle.textMain : AetherStyle.outlineVar
-                                Behavior on width { NumberAnimation { duration: 220 } }
-                            }
-                            Text {
-                                visible: AetherBarConfig.wsNumbers
-                                anchors.centerIn: parent
-                                text: cell.ws
-                                font.family: w.fontFamily
-                                font.pixelSize: 12
-                                font.weight: cell.on ? Font.Bold : Font.Medium
-                                color: cell.on ? AetherStyle.palette.m3onPrimary : (cell.used ? AetherStyle.textMain : AetherStyle.textSub)
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                anchors.margins: -2
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: if (!cell.on) Hypr.focusWorkspace(cell.ws)
-                            }
-                        }
-                    }
-                }
-            }
+            numberFontFamily: w.fontFamily
         }
     }
 

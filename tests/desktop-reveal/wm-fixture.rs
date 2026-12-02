@@ -133,6 +133,7 @@ impl WindowsApi {
 #[derive(Clone, Default)]
 struct Workspace {
     name: Option<String>,
+    scoped_layout: Option<&'static str>,
     launch_identity: modifier_drag_route::WorkspaceRouteIdentity,
     managed: Vec<Window>,
     drag_route_identity: modifier_drag_route::WorkspaceRouteIdentity,
@@ -154,6 +155,7 @@ impl Workspace {
 #[derive(Default)]
 struct Monitor {
     id: isize,
+    scoped_layout: Option<&'static str>,
     workspaces: Ring<Workspace>,
     workspace_names: HashMap<usize, String>,
     last_focused_workspace: Option<usize>,
@@ -161,6 +163,9 @@ struct Monitor {
     desktop_reveal: desktop_reveal::DesktopReveal,
 }
 impl Monitor {
+    // The numbered-workspace host executes the actual layout constructor.
+    // This marker proves that the preflight uses the correct monitor's room.
+    fn fresh_workspace(&self) -> Workspace { Workspace { scoped_layout: self.scoped_layout, ..Default::default() } }
     fn workspaces(&self) -> &VecDeque<Workspace> {
         &self.workspaces.members
     }
@@ -598,6 +603,8 @@ fn unrelated_app_foreground_or_click_on_peer_invalidates_all() {
 #[test]
 fn peer_admission_reveals_fresh_and_does_not_restore_stale_origins() {
     let mut wm = setup();
+    wm.monitors_mut()[0].scoped_layout = Some("rows");
+    wm.monitors_mut()[1].scoped_layout = Some("scrolling");
     // Fill the only eligible first-display empty slot so the group must append.
     wm.monitors_mut()[0].workspaces_mut()[3]
         .managed
@@ -605,6 +612,7 @@ fn peer_admission_reveals_fresh_and_does_not_restore_stale_origins() {
     assert!(wm.toggle_desktop(None).unwrap());
     assert_eq!(selection(&wm), (4, 1));
     assert_eq!(wm.monitors()[0].workspaces().len(), 5);
+    assert_eq!(wm.monitors()[0].workspaces()[4].scoped_layout, Some("rows"));
     // Accept a background app on the non-focused display and run the actual
     // monitor update used by window admission. Both markers lose authority.
     wm.monitors_mut()[1].workspaces_mut()[1]
@@ -616,6 +624,7 @@ fn peer_admission_reveals_fresh_and_does_not_restore_stale_origins() {
     assert_eq!(selection(&wm), (4, 2));
     assert_eq!(wm.monitors()[0].workspaces().len(), 5);
     assert_eq!(wm.monitors()[1].workspaces().len(), 3);
+    assert_eq!(wm.monitors()[1].workspaces()[2].scoped_layout, Some("scrolling"));
     assert!(wm.toggle_desktop(None).unwrap());
     assert_eq!(selection(&wm), (4, 1));
     assert_eq!(

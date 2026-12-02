@@ -773,7 +773,7 @@ fn reserve(wm: &mut WindowManager, index: usize, id: isize, device: &str) -> Opt
     };
 
     // Stamp a new lease identity, even when borrowing a reusable dense slot.
-    let mut workspace = Workspace::default();
+    let mut workspace = wm.monitors()[index].fresh_workspace();
     let identity = workspace.launch_identity.capture()?;
     if previous_index == index {
         // A same-monitor launcher switch must invalidate older queued reveal presses

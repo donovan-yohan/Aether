@@ -68,6 +68,10 @@ pub struct Workspace {
     /// Live modifier-drop incarnation. Moved workspaces keep it; cloned/restored ones do not.
     #[serde(skip)]
     pub(crate) drag_route_identity: WorkspaceRouteIdentity,
+    /// Receipt shared by display placement retries. A successful live placement
+    /// settles this generation; clones and retired slots never inherit it.
+    #[serde(skip)]
+    pub(crate) placement_identity: WorkspaceRouteIdentity,
     /// Independently stamped by launcher leases. Clones and restored workspaces carry no lease.
     #[serde(skip)]
     pub(crate) launch_identity: WorkspaceRouteIdentity,
@@ -80,6 +84,14 @@ pub struct Workspace {
     pub maximized_window_restore_idx: Option<usize>,
     pub floating_windows: Ring<Window>,
     pub layout: Layout,
+    #[serde(skip)]
+    pub(crate) layout_source: crate::hypr::display_layout::WorkspaceLayoutSource,
+    /// The base displaced by a threshold rule. `layout` is the effective value.
+    #[serde(skip)]
+    pub(crate) layout_base: Option<Layout>,
+    /// A display-bound workspace keeps reversible overrides across transplants.
+    #[serde(skip)]
+    pub(crate) preserve_layout_base: bool,
     pub layout_options: Option<LayoutOptions>,
     pub layout_rules: Vec<(usize, Layout)>,
     /// Threshold-based layout options rules (container_count >= threshold -> use these options).
@@ -142,6 +154,7 @@ impl Default for Workspace {
             numbered_persistent: false,
             numbered_overview_identity: Default::default(),
             drag_route_identity: WorkspaceRouteIdentity::default(),
+            placement_identity: WorkspaceRouteIdentity::default(),
             launch_identity: WorkspaceRouteIdentity::default(),
             containers: Ring::default(),
             monocle_container: None,
@@ -150,6 +163,9 @@ impl Default for Workspace {
             monocle_container_restore_idx: None,
             floating_windows: Ring::default(),
             layout: Layout::Default(DefaultLayout::BSP),
+            layout_source: Default::default(),
+            layout_base: None,
+            preserve_layout_base: false,
             layout_options: None,
             layout_rules: vec![],
             layout_options_rules: vec![],
@@ -240,6 +256,76 @@ fn resolve_threshold_match(
 }
 
 impl Workspace {
+    pub(crate) fn set_explicit_layout(&mut self, layout: Layout) {
+        self.layout_source = crate::hypr::display_layout::WorkspaceLayoutSource::Explicit;
+        self.set_layout_base(layout);
+    }
+
+    pub(crate) fn set_layout_base(&mut self, layout: Layout) {
+        self.layout_base = None;
+        self.layout = layout;
+        if self.preserve_layout_base {
+            self.apply_layout_rules();
+        }
+    }
+
+    pub(crate) fn apply_global_layout(&mut self, layout: DefaultLayout, protect_explicit: bool) {
+        use crate::hypr::display_layout::WorkspaceLayoutSource;
+        match &mut self.layout_source {
+            WorkspaceLayoutSource::DisplayDefault { fallback } => {
+                *fallback = Layout::Default(layout)
+            }
+            WorkspaceLayoutSource::Explicit if protect_explicit => {}
+            _ => {
+                self.layout_source = WorkspaceLayoutSource::Inherited;
+                self.preserve_layout_base = protect_explicit;
+                self.set_layout_base(Layout::Default(layout));
+            }
+        }
+    }
+
+    pub(crate) fn apply_display_layout_default(&mut self, layout: Option<DefaultLayout>) -> bool {
+        use crate::hypr::display_layout::WorkspaceLayoutSource;
+        if self.layout_source == WorkspaceLayoutSource::Explicit {
+            if layout.is_some() && !self.preserve_layout_base {
+                self.preserve_layout_base = true;
+                let previous = self.layout.clone();
+                self.apply_layout_rules();
+                return previous != self.layout;
+            }
+            return false;
+        }
+        let next = if let Some(layout) = layout {
+            self.preserve_layout_base = true;
+            if self.layout_source == WorkspaceLayoutSource::Inherited {
+                self.layout_source = WorkspaceLayoutSource::DisplayDefault {
+                    fallback: self.layout_base.as_ref().unwrap_or(&self.layout).clone(),
+                };
+            }
+            Layout::Default(layout)
+        } else if let WorkspaceLayoutSource::DisplayDefault { fallback } = &self.layout_source {
+            let fallback = fallback.clone();
+            self.layout_source = WorkspaceLayoutSource::Inherited;
+            fallback
+        } else {
+            return false;
+        };
+        let previous = self.layout.clone();
+        self.set_layout_base(next);
+        self.layout != previous
+    }
+
+    pub(crate) fn retire_explicit_layout(&mut self, display_default: Option<DefaultLayout>) {
+        use crate::hypr::display_layout::WorkspaceLayoutSource;
+        if self.layout_source == WorkspaceLayoutSource::Explicit {
+            self.layout_source = WorkspaceLayoutSource::Inherited;
+            if display_default.is_some() {
+                self.set_layout_base(Self::default().layout);
+                self.apply_display_layout_default(display_default);
+            }
+        }
+    }
+
     pub fn load_static_config(
         &mut self,
         config: &WorkspaceConfig,
@@ -252,13 +338,13 @@ impl Workspace {
         self.workspace_padding = config.workspace_padding;
 
         if let Some(layout) = &config.layout {
-            self.layout = Layout::Default(*layout);
+            self.set_explicit_layout(Layout::Default(*layout));
         }
 
         #[allow(deprecated)]
         if let Some(pathbuf) = &config.custom_layout {
             let layout = CustomLayout::from_path(pathbuf)?;
-            self.layout = Layout::Custom(layout);
+            self.set_explicit_layout(Layout::Custom(layout));
         }
 
         #[allow(deprecated)]
@@ -693,6 +779,7 @@ impl Workspace {
         adjusted_work_area: Rect,
         container_padding: i32,
         projection_only: bool,
+        resize_dimensions: &[Option<Rect>],
     ) -> Vec<Rect> {
         let Some(count) = NonZeroUsize::new(self.containers().len()) else {
             return Vec::new();
@@ -704,7 +791,7 @@ impl Workspace {
             count,
             Some(container_padding),
             self.layout_flip,
-            &self.resize_dimensions,
+            resize_dimensions,
             self.focused_container_idx(),
             effective_layout_options,
             &self.latest_layout,
@@ -761,7 +848,7 @@ impl Workspace {
             .or(workspace.globals.container_padding)
             .unwrap_or_default();
         let scrolling = matches!(workspace.layout, Layout::Default(DefaultLayout::Scrolling));
-        let tiles = workspace.calculate_tiles(area, padding, true);
+        let tiles = workspace.calculate_tiles(area, padding, true, &workspace.resize_dimensions);
         workspace
             .containers()
             .iter()
@@ -806,12 +893,22 @@ impl Workspace {
     }
 
     pub fn update(&mut self) -> eyre::Result<()> {
-        self.update_inner(true, None)
+        self.update_placement(false)
+    }
+
+    pub(crate) fn update_after_display_layout_change(&mut self) -> eyre::Result<()> {
+        self.update_placement(true)
+    }
+
+    fn update_placement(&mut self, preserve_resize: bool) -> eyre::Result<()> {
+        self.update_inner(true, None, preserve_resize)?;
+        self.placement_identity = Default::default();
+        Ok(())
     }
 
     pub(crate) fn update_overview_tiles(&mut self) -> eyre::Result<Vec<Option<Rect>>> {
         let mut projection = Vec::new();
-        self.update_inner(false, Some(&mut projection))?;
+        self.update_inner(false, Some(&mut projection), false)?;
         Ok(projection)
     }
 
@@ -825,8 +922,11 @@ impl Workspace {
     }
 
     fn apply_layout_rules(&mut self) {
-        if let Some(layout) = self.layout_rule() {
-            self.layout = layout.clone();
+        if let Some(layout) = self.layout_rule().cloned() {
+            self.layout_base.get_or_insert_with(|| self.layout.clone());
+            self.layout = layout;
+        } else if self.preserve_layout_base && let Some(base) = self.layout_base.take() {
+            self.layout = base;
         }
     }
 
@@ -834,6 +934,7 @@ impl Workspace {
         &mut self,
         animate: bool,
         mut projection: Option<&mut Vec<Option<Rect>>>,
+        preserve_resize: bool,
     ) -> eyre::Result<()> {
         if !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
             return Ok(());
@@ -867,9 +968,13 @@ impl Workspace {
         let border_width = self.globals.border_width;
         let border_offset = self.globals.border_offset;
         let mut adjusted_work_area = self.layout_area();
-        self.enforce_resize_constraints();
-
-        self.apply_layout_rules();
+        if self.preserve_layout_base {
+            self.apply_layout_rules();
+        }
+        let constrained_resize = self.constrain_arrangement_resize(preserve_resize);
+        if !self.preserve_layout_base {
+            self.apply_layout_rules();
+        }
 
         if let Some(window_container_behaviour_rules) = &self.window_container_behaviour_rules {
             let mut updated_behaviour = None;
@@ -908,6 +1013,7 @@ impl Workspace {
                     adjusted_work_area,
                     container_padding,
                     projection.is_some(),
+                    constrained_resize.as_deref().unwrap_or(&self.resize_dimensions),
                 );
                 let should_remove_titlebars = REMOVE_TITLEBARS.load(Ordering::SeqCst);
                 let no_titlebar = NO_TITLEBAR.lock().clone();
@@ -1199,6 +1305,7 @@ impl Workspace {
         // is reclaimed: stale overview input must not follow a reused number.
         self.cancel_preselect();
         self.drag_route_identity = Default::default();
+        self.placement_identity = Default::default();
         self.latest_layout.clear();
         self.resize_dimensions.clear();
         self.monocle_container_restore_idx = None;
@@ -1689,6 +1796,16 @@ impl Workspace {
         self.floating_windows_mut().push_back(window);
 
         Ok(())
+    }
+
+    fn constrain_arrangement_resize(&mut self, preserve_resize: bool) -> Option<Vec<Option<Rect>>> {
+        // A display default can select a layout with different resize axes.
+        // Constrain this arrangement without losing the workspace's saved deltas.
+        let saved = (preserve_resize || matches!(self.layout_source,
+            crate::hypr::display_layout::WorkspaceLayoutSource::DisplayDefault { .. }))
+            .then(|| self.resize_dimensions.clone());
+        self.enforce_resize_constraints();
+        saved.map(|saved| std::mem::replace(&mut self.resize_dimensions, saved))
     }
 
     fn enforce_resize_constraints(&mut self) {
