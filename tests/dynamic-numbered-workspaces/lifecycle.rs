@@ -24,7 +24,7 @@ impl<T> Ring<T> {
 #[derive(Clone, Default)]
 struct Container { windows: Ring<Window>, locked: bool }
 impl Container {
-    fn focused_window(&self) -> Option<&Window> { self.windows.entries.front() }
+    fn focused_window(&self) -> Option<&Window> { self.windows.entries.get(self.focused_window_idx()) }
     fn windows(&self) -> &VecDeque<Window> { &self.windows.entries }
     fn windows_mut(&mut self) -> &mut VecDeque<Window> { &mut self.windows.entries }
     fn focused_window_idx(&self) -> usize { self.windows.focused }
@@ -71,6 +71,7 @@ impl Workspace {
     fn update(&mut self) -> Result<()> { self.apply_layout_rules(); Ok(()) }
     fn update_after_display_layout_change(&mut self) -> Result<()> { self.layout_retiles += 1; Ok(()) }
     fn focused_container_idx(&self) -> usize { self.containers.focused }
+    fn focus_container(&mut self, slot: usize) { self.containers.focus(slot); }
     fn remove_container(&mut self, slot: usize) { self.containers_mut().remove(slot); }
     fn remove_container_by_idx(&mut self, slot: usize) { self.remove_container(slot); }
     // This fixture checks card membership and incarnation, not tile geometry.
@@ -83,7 +84,7 @@ impl Workspace {
     fn floating_windows_mut(&mut self) -> &mut VecDeque<Window> { &mut self.floating_windows.entries }
     fn remove_focused_container(&mut self) -> Option<Container> { self.containers.entries.pop_front() }
     fn add_container_to_back(&mut self, container: Container) { self.containers.entries.push_back(container); }
-    fn focused_container(&self) -> Option<&Container> { self.containers.entries.front() }
+    fn focused_container(&self) -> Option<&Container> { self.containers.entries.get(self.focused_container_idx()) }
     fn reintegrate_monocle_container(&mut self) -> Result<()> { unreachable!() }
     fn cancel_preselect(&mut self) {
         if let Some(slot) = self.preselected_container_idx.take() { self.containers.entries.remove(slot); }
@@ -114,6 +115,12 @@ impl Monitor {
     fn update_workspace_globals(&mut self, _: usize, _: Option<Rect>) {}
     fn update_workspaces_globals(&mut self, _: Option<Rect>) {}
     fn update_focused_workspace(&mut self, _: Option<Rect>) -> Result<()> {
+        #[cfg(display_layouts)]
+        PLACE_ATTEMPTS.lock().push(self.id);
+        #[cfg(display_layouts)]
+        if FAIL_PLACE_ON.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return Err("synthetic native placement failure".into());
+        }
         if let Some(workspace) = self.focused_workspace_mut() { workspace.topology_updates += 1; workspace.apply_layout_rules(); }
         Ok(())
     }
@@ -183,6 +190,7 @@ mod hypr {
 struct WindowsApi;
 impl WindowsApi {
     fn foreground_window() -> Result<isize> { unreachable!("fixture uses an exact selected HWND") }
+    #[cfg(not(display_layouts))]
     fn window_thread_process_id(_: isize) -> (u32, u32) { (1, 2) }
 }
 fn frame(_: isize) -> Option<Rect> { None }

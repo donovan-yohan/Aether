@@ -22,6 +22,8 @@ preference = span('monitor.rs', '#[derive(Clone, Copy)]\npub(crate) enum Display
 reconciler = (src / 'monitor_reconciliator/mod.rs').read_text()
 cache_insert = reconciler.split('pub fn insert_in_monitor_cache(', 1)[1].split('\n}\n', 1)[0]
 cache_insert = 'pub fn insert_in_monitor_cache(' + cache_insert + '\n}'
+has_cache = 'struct MonitorCache {' in reconciler
+cache_types = span('monitor_reconciliator/mod.rs', 'type WindowOwners =', 'static MONITOR_CACHE:') if has_cache else ''
 # Both actual config-selection/application loops, including cache publication.
 static_config = (src / 'static_config.rs').read_text()
 def config_loop(method):
@@ -169,6 +171,10 @@ fn check_static_config(apply:fn(&mut WindowManager,Config)->eyre::Result<()>) {
     assert_eq!(wm.display_layout_inventory.len(),5);
 }
 '''.replace('STABLE', stable).replace('RECORD', record).replace('INSERT_CACHE', cache_insert).replace('API', api).replace(' PREFERENCE', ' '+preference).replace('POSTLOAD', config_loop('postload')).replace('RELOAD', config_loop('reload'))
+if has_cache:
+    source = source.replace('mod monitor_reconciliator {', cache_types + '\nmod monitor_reconciliator {')
+    source = source.replace('HashMap<String,Monitor>', 'MonitorCache').replace('Lock::new(HashMap::new())', 'Lock::new(MonitorCache::default())')
+    source = source.replace('cache().lock().clear()', 'cache().lock().entries.clear()').replace('cache().lock().is_empty()', 'cache().lock().entries.is_empty()').replace('&entries["B-2"]', '&entries.entries["B-2"].monitor')
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / 'startup.rs'
     path.write_text(source)

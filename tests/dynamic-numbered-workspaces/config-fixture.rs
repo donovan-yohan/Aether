@@ -58,8 +58,11 @@ mod state {
 use state::State;
 use std::env::temp_dir;
 mod monitor_reconciliator {
-    use super::{HashMap, Monitor, Mutex};
+    use super::*;
+    #[cfg(not(reconcile_cache))]
     pub(super) static MONITOR_CACHE: std::sync::OnceLock<Mutex<HashMap<String, Monitor>>> = std::sync::OnceLock::new();
+    #[cfg(reconcile_cache)]
+    pub(super) static MONITOR_CACHE: std::sync::OnceLock<Mutex<MonitorCache>> = std::sync::OnceLock::new();
     CACHED_CAPACITY_BODY
 }
 mod binds { pub(crate) use super::{alt_variants, current_binds, set_binds}; }
@@ -160,10 +163,13 @@ fn config_reload_refuses_late_monitor_cache_or_future_legacy_rule() {
     let conf = HyprConf::parse_str("general:dynamic_numbered_workspaces = true", Path::new("."));
     for cached in [true, false] {
         NUMBERED.set(false);
-        let cache = monitor_reconciliator::MONITOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let cache = monitor_reconciliator::MONITOR_CACHE.get_or_init(|| Mutex::new(Default::default()));
         if cached {
             let mut display = Monitor::default();
             display.focus_workspace(10).unwrap();
+            #[cfg(reconcile_cache)]
+            cache.lock().entries.insert("disconnected".into(), detached(display));
+            #[cfg(not(reconcile_cache))]
             cache.lock().insert("disconnected".into(), display);
         } else {
             WORKSPACE_MATCHING_RULES.lock().push(MatchingRule { monitor_index: 0, workspace_index: 10, matching_rule: (), initial_only: false });
@@ -171,6 +177,9 @@ fn config_reload_refuses_late_monitor_cache_or_future_legacy_rule() {
         let wm = Arc::new(Mutex::new(fixture()));
         *RELOAD_CONFIG_INPUT.lock() = Some(conf.clone());
         let _ = reload(&wm);
+        #[cfg(reconcile_cache)]
+        cache.lock().entries.clear();
+        #[cfg(not(reconcile_cache))]
         cache.lock().clear();
         WORKSPACE_MATCHING_RULES.lock().clear();
         assert!(!numbered_workspaces(), "reload accepted a route it will not be able to publish");
@@ -364,7 +373,7 @@ fn reconnect_readopts_only_proven_scoped_rings_and_updates_inheriting_slots() {
     disconnected.workspaces_mut()[0].set_explicit_layout(Layout::Default(DefaultLayout::VerticalStack));
     disconnected.workspaces_mut()[0].floating_windows_mut().push_back(Window { hwnd: 731 });
     let mut cache = HashMap::new();
-    cache.insert("Maker:Portrait:007".into(), disconnected);
+    cache.insert("Maker:Portrait:007".into(), detached(disconnected));
     drop(manager);
     load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{}", ROWS_ON_A.replace("rows", "scrolling")))).unwrap();
     let mut manager = wm.lock();
@@ -375,7 +384,7 @@ fn reconnect_readopts_only_proven_scoped_rings_and_updates_inheriting_slots() {
     assert_eq!(scope, Some(DefaultLayout::Scrolling));
     let (key, cached) = cached_ring_for_display(&cache, &manager.display_layout_inventory, &returned, scope).unwrap();
     assert_eq!(key, "Maker:Portrait:007");
-    returned.workspaces = cached.workspaces.clone();
+    returned.workspaces = cached.monitor.workspaces.clone();
     refresh_cached_display_layout(&mut returned, scope);
     assert_eq!(returned.workspaces()[0].layout, Layout::Default(DefaultLayout::VerticalStack));
     assert_eq!(returned.workspaces()[0].floating_windows()[0].hwnd, 731);

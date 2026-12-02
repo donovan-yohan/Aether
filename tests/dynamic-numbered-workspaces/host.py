@@ -189,8 +189,13 @@ if 'fn cached_monitors_fit_numbered_workspaces(' in (src / cache).read_text():
     source = source.replace('CACHED_CAPACITY_BODY', cached_check)
 else:
     source = source.replace('CACHED_CAPACITY_BODY', '')
+has_cache = 'struct MonitorCache {' in (src / cache).read_text()
+if has_display_layouts and not has_cache:
+    raise SystemExit('Pre-return-cache display-layout source: run the ownership fixture from its matching revision. For main without display_layout.rs the common host suite remains available.')
+if has_cache:
+    source += '\n' + cut(cache, 'type WindowOwners =', 'static MONITOR_CACHE:')
 if has_display_layouts:
-    source += '\n' + cut(cache, 'fn cached_ring_for_display<', 'pub fn insert_in_monitor_cache(')
+    source += '\n' + cut(cache, 'fn cached_ring_for_display<', 'fn attached_display_devices<')
     if 'pub(crate) enum DisplayPreferenceMatch' in (src / monitor).read_text():
         source += '\n' + cut(monitor, '#[derive(Clone, Copy)]\npub(crate) enum DisplayPreferenceMatch', 'impl Monitor {\n    pub fn new(')
     # Include the real startup producer as well as its notification consumer.
@@ -202,16 +207,20 @@ if has_display_layouts:
     # Run the complete production connection-change arm. Only enumerate/position
     # and window-side effects are adapted; all branching and cache adoption run.
     connection = cut(cache, '                tracing::debug!("handling display connection change notification");', '\n            }\n        }\n\n        notify_subscribers(')
+    publication = cut(cache, '        notify_subscribers(\n            Notification {', '\n    }\n\n    Ok(())').replace('wm.as_ref().into()', '(&*wm).into()')
     source += '\n' + r'''
 fn reconcile_fixture(wm_arc: &Mutex<WindowManager>, display_provider: impl Fn() -> std::vec::IntoIter<std::result::Result<win32_display_data::Device, win32_display_data::Error>> + Copy) -> Result<()> {
     'receiver: loop {
         let mut wm = wm_arc.lock();
-        CONNECTION_BODY
+        let initial_state = State::from(&*wm);
+        let notification = ();
+        'connection: { CONNECTION_BODY }
+        PUBLISH_MONITOR
         break 'receiver;
     }
     Ok(())
 }
-'''.replace('CONNECTION_BODY', connection.replace("continue 'receiver;", "break 'receiver;").replace('std::thread::sleep(std::time::Duration::from_secs(3));', ''))
+'''.replace('PUBLISH_MONITOR', publication).replace('CONNECTION_BODY', connection.replace("continue 'receiver;", "break 'receiver;").replace('std::thread::sleep(std::time::Duration::from_secs(3));', ''))
 for original, adapter in {
     'super::lua::merge': 'lua::merge', 'super::ipc::IDS_PER_MONITOR': 'IDS_PER_MONITOR',
     'pub(super)': 'pub(crate)', 'super::numbered_workspaces': 'numbered_workspaces',
@@ -252,6 +261,6 @@ with tempfile.TemporaryDirectory(prefix='aether-numbered-') as tmp:
     path = Path(tmp) / 'host.rs'
     path.write_text(source)
     binary = Path(tmp) / 'host'
-    cfg = (['--cfg', 'display_layouts'] if has_display_layouts else []) + (['--cfg', 'appearance'] if has_appearance else [])
+    cfg = (['--cfg', 'display_layouts'] if has_display_layouts else []) + (['--cfg', 'appearance'] if has_appearance else []) + (['--cfg', 'reconcile_cache'] if has_cache else [])
     subprocess.run(['rustc', '--edition=2024', '-Awarnings', *cfg, '--test', str(path), '-o', str(binary)], check=True)
     raise SystemExit(subprocess.run([str(binary), '--test-threads=1', *selector]).returncode)

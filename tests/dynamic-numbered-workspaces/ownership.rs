@@ -13,8 +13,11 @@ mod win32_display_data {
     #[derive(Debug)]
     pub struct Error;
     pub fn connected_displays_all() -> impl Iterator<Item = Result<Device, Error>> {
-        super::OBSERVED.lock().clone().into_iter().map(Ok)
-            .chain(super::STARTUP_INCOMPLETE.swap(false, super::Ordering::SeqCst).then_some(Err(Error)))
+        super::OBSERVED.lock().clone().into_iter().map(Ok).chain(
+            super::STARTUP_INCOMPLETE
+                .swap(false, super::Ordering::SeqCst)
+                .then_some(Err(Error)),
+        )
     }
 }
 mod monitor {
@@ -51,7 +54,9 @@ mod border_manager {
     pub fn send_notification(_: Option<isize>) {}
 }
 fn target_path(device_id: &str) -> String {
-    let (model, port) = device_id.split_once('-').expect("synthetic model-port device ID");
+    let (model, port) = device_id
+        .split_once('-')
+        .expect("synthetic model-port device ID");
     format!("DISPLAY#{model}#{port}#fixture")
 }
 fn device(hmonitor: isize, path: &str, serial: Option<&str>) -> win32_display_data::Device {
@@ -64,14 +69,52 @@ fn device(hmonitor: isize, path: &str, serial: Option<&str>) -> win32_display_da
         work_area_size: Rect::default(),
     }
 }
-fn cache() -> &'static Mutex<HashMap<String, Monitor>> {
-    monitor_reconciliator::MONITOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn cache() -> &'static Mutex<MonitorCache> {
+    monitor_reconciliator::MONITOR_CACHE.get_or_init(|| Mutex::new(MonitorCache::default()))
 }
 static STARTUP_INCOMPLETE: AtomicBool = AtomicBool::new(false);
 static OBSERVED: Mutex<Vec<win32_display_data::Device>> = Mutex::new(Vec::new());
 static FOCUS_LOADS: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
 static FAIL_FOCUS_LOAD_ON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static PLACE_ATTEMPTS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static FAIL_PLACE_ON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static HWND_OWNERS: Mutex<BTreeMap<isize, (u32, u32)>> = Mutex::new(BTreeMap::new());
+static RESTORES: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+enum NotificationEvent {
+    Monitor(()),
+}
+struct Notification {
+    event: NotificationEvent,
+    state: State,
+}
+static DELIVERED_AREAS: Mutex<Vec<(isize, Rect)>> = Mutex::new(Vec::new());
+impl State {
+    fn has_been_modified(&self, manager: &WindowManager) -> bool {
+        self.monitors
+            .entries
+            .iter()
+            .map(|m| (m.id, m.work_area_size))
+            .ne(manager.monitors().iter().map(|m| (m.id, m.work_area_size)))
+    }
+}
+fn notify_subscribers(notification: Notification, modified: bool) -> Result<()> {
+    if modified {
+        *DELIVERED_AREAS.lock() = notification
+            .state
+            .monitors
+            .entries
+            .iter()
+            .map(|m| (m.id, m.work_area_size))
+            .collect();
+    }
+    MONITOR_NOTICES.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+static MONITOR_NOTICES: AtomicU64 = AtomicU64::new(0);
 impl WindowsApi {
+    fn window_thread_process_id(hwnd: isize) -> (u32, u32) {
+        HWND_OWNERS.lock().get(&hwnd).copied().unwrap_or((1, 2))
+    }
     fn monitor_from_window(hwnd: isize) -> isize {
         hwnd
     }
@@ -82,13 +125,12 @@ impl WindowsApi {
             .find(|monitor| monitor.id == handle)
             .ok_or_eyre("unobserved handle")
     }
-    fn is_window(_: isize) -> bool {
-        false
+    fn is_window(hwnd: isize) -> bool {
+        hwnd > 0
     }
-    fn restore_window(_: isize) {
-        unreachable!("no native HWND exists")
+    fn restore_window(hwnd: isize) {
+        RESTORES.lock().push(hwnd)
     }
-
 }
 fn connect(wm: &Mutex<WindowManager>, devices: Vec<win32_display_data::Device>) {
     connect_after_probe(wm, None, devices);
@@ -177,7 +219,7 @@ fn ownership_startup_incomplete_scope_keeps_legacy_config_but_not_numbered_or_sc
 
 #[test]
 fn ownership_geometry_retiles_only_changed_survivors_including_replacement() {
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let wm = physical_displays();
     load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
     let updates = || {
@@ -223,7 +265,7 @@ fn ownership_failing_readoption_preserves_both_rings_at_shared_key() {
     let wm = physical_displays();
     named_slot(&mut wm.lock().monitors_mut()[0], "outgoing");
     let returned = cached_owner(44, "PANEL-PATH-A", Some("returning"), "incoming");
-    *cache().lock() = [("PANEL-PATH-A".into(), returned)].into_iter().collect();
+    cache().lock().entries = [("PANEL-PATH-A".into(), returned)].into_iter().collect();
     DISPLAY_INDEX_PREFERENCES
         .write()
         .insert(0, "PANEL-PATH-A".into());
@@ -240,13 +282,14 @@ fn ownership_failing_readoption_preserves_both_rings_at_shared_key() {
     FAIL_FOCUS_LOAD_ON.store(33, Ordering::SeqCst);
     let result = reconcile_fixture(&wm, provider);
     DISPLAY_INDEX_PREFERENCES.write().clear();
-    assert_eq!(result, Err("synthetic native load failure".into()));
+    assert!(result.is_ok());
+    assert!(cache().lock().pending.contains_key(&33));
     assert_eq!(
         wm.lock().monitors()[0].workspaces()[1].name.as_deref(),
         Some("incoming")
     );
     assert_eq!(
-        cache().lock()["PANEL-PATH-A"].workspaces()[1]
+        cache().lock().entries["PANEL-PATH-A"].monitor.workspaces()[1]
             .name
             .as_deref(),
         Some("outgoing")
@@ -267,15 +310,17 @@ fn ownership_failing_readoption_preserves_both_rings_at_shared_key() {
         Some("outgoing")
     );
     assert_eq!(
-        cache().lock()["returning"].workspaces()[1].name.as_deref(),
+        cache().lock().entries["returning"].monitor.workspaces()[1]
+            .name
+            .as_deref(),
         Some("incoming")
     );
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
 }
 
 #[test]
 fn ownership_ambiguity_duplicate_logical_monitor_is_non_destructive_without_scopes() {
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let wm = physical_displays();
     {
         let mut manager = wm.lock();
@@ -310,13 +355,13 @@ fn ownership_ambiguity_duplicate_logical_monitor_is_non_destructive_without_scop
         );
         assert_eq!(monitor.workspaces()[1].floating_windows()[0].hwnd, 71);
         assert_eq!(manager.known_hwnds.get(&71), Some(&(0, 1)));
-        assert!(cache().lock().is_empty());
+        assert!(cache().lock().entries.is_empty());
     }
 }
 
 #[test]
 fn ownership_ambiguity_repeated_serial_aliases_do_not_prevent_a_later_scoped_renewal() {
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let wm = physical_displays();
     let serial = "Maker:Portrait:007";
     let original = device(11, "PANEL-PATH-A", Some(serial));
@@ -346,12 +391,12 @@ fn ownership_ambiguity_repeated_serial_aliases_do_not_prevent_a_later_scoped_ren
     assert_eq!(m.id, 33);
     assert_eq!(m.workspaces()[1].name.as_deref(), Some("renewal-ring"));
     assert_eq!(m.display_layout_default, Some(DefaultLayout::Rows));
-    assert!(cache().lock().is_empty());
+    assert!(cache().lock().entries.is_empty());
 }
 
 #[test]
 fn ownership_ambiguity_target_alias_does_not_poison_another_displays_serial() {
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let wm = physical_displays();
     let a = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
     let peer = device(22, "PANEL-PATH-B", Some("peer-renewal-serial"));
@@ -402,7 +447,7 @@ fn ownership_ambiguity_weak_live_path_does_not_choose_over_prior_cache() {
         "cached-competitor",
     );
     // The cache key is deliberately unrelated to the observed device path.
-    *cache().lock() = [("preference".into(), returning)].into_iter().collect();
+    cache().lock().entries = [("preference".into(), returning)].into_iter().collect();
     FOCUS_LOADS.lock().clear();
     let peer = device(22, "PANEL-PATH-B", None);
     let mut weak = device(11, "PANEL-PATH-A", None);
@@ -436,7 +481,7 @@ fn ownership_ambiguity_weak_live_path_does_not_choose_over_prior_cache() {
         assert_eq!(peer.workspaces()[1].name.as_deref(), Some("peer"));
         assert_eq!(peer.display_layout_default, Some(DefaultLayout::Scrolling));
         assert!(FOCUS_LOADS.lock().is_empty());
-        assert_eq!(cache().lock().len(), 1);
+        assert_eq!(cache().lock().entries.len(), 1);
     }
     weak.hmonitor = 33;
     *OBSERVED.lock() = vec![weak.clone(), peer.clone()];
@@ -482,10 +527,12 @@ fn ownership_ambiguity_weak_live_path_does_not_choose_over_prior_cache() {
             manager.monitors()[1].workspaces()[1].name.as_deref(),
             Some("peer")
         );
-        let cache = cache().lock();
+        let cache = &cache().lock().entries;
         assert!(!cache.contains_key("preference"));
         assert_eq!(
-            cache["Maker:Portrait:007"].workspaces()[1].name.as_deref(),
+            cache["Maker:Portrait:007"].monitor.workspaces()[1]
+                .name
+                .as_deref(),
             Some("incumbent")
         );
     }
@@ -493,7 +540,9 @@ fn ownership_ambiguity_weak_live_path_does_not_choose_over_prior_cache() {
     assert_eq!(wm.lock().monitors().len(), 1);
     assert_eq!(wm.lock().monitors()[0].id, 22);
     assert_eq!(
-        cache().lock()["returning-serial"].workspaces()[1]
+        cache().lock().entries["returning-serial"]
+            .monitor
+            .workspaces()[1]
             .name
             .as_deref(),
         Some("cached-competitor")
@@ -508,13 +557,13 @@ fn ownership_ambiguity_weak_live_path_does_not_choose_over_prior_cache() {
         returned.workspaces()[1].name.as_deref(),
         Some("cached-competitor")
     );
-    assert!(!cache().lock().contains_key("returning-serial"));
-    cache().lock().clear();
+    assert!(!cache().lock().entries.contains_key("returning-serial"));
+    *cache().lock() = MonitorCache::default();
 }
 
 #[test]
 fn ownership_equal_count_replacement_never_takes_old_ring_or_updates_peer() {
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let wm = physical_displays();
     let config = parse(&format!(
         "{BASE_LAYOUTS}{ROWS_ON_A}\naether:display_layout:serial:synthetic-new = scrolling"
@@ -578,18 +627,19 @@ fn ownership_equal_count_replacement_never_takes_old_ring_or_updates_peer() {
         ),
         (peer_updates, peer_retiles)
     );
-    assert!(cache().lock().values().any(|m| {
-        m.workspaces()
+    assert!(cache().lock().entries.values().any(|e| {
+        e.monitor
+            .workspaces()
             .get(1)
             .and_then(|workspace| workspace.name.as_deref())
             == Some("retired-owner")
     }));
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
 }
 
 #[test]
 fn ownership_same_physical_serial_keeps_ring_across_device_path_change() {
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let wm = physical_displays();
     load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
     named_slot(&mut wm.lock().monitors_mut()[0], "retained");
@@ -611,12 +661,12 @@ fn ownership_same_physical_serial_keeps_ring_across_device_path_change() {
     );
     assert_eq!(target.focused_workspace_idx(), 1);
     assert_eq!(manager.monitors()[1].id, 22);
-    assert!(cache().lock().is_empty());
+    assert!(cache().lock().entries.is_empty());
 }
 
 #[test]
 fn ownership_verified_detach_rechecks_identity_even_when_counts_recover() {
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let wm = physical_displays();
     load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
     named_slot(&mut wm.lock().monitors_mut()[0], "old-ring");
@@ -642,12 +692,12 @@ fn ownership_verified_detach_rechecks_identity_even_when_counts_recover() {
         manager.monitors()[1].workspaces()[0].topology_updates,
         peer_updates
     );
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
 }
 
 #[test]
 fn ownership_missing_serial_does_not_erase_a_known_owner_before_replacement() {
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let wm = physical_displays();
     load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
     named_slot(&mut wm.lock().monitors_mut()[0], "known-owner");
@@ -662,10 +712,16 @@ fn ownership_missing_serial_does_not_erase_a_known_owner_before_replacement() {
         vec![device(33, "PANEL-PATH-A", Some("new-owner")), peer],
     );
     assert_eq!(wm.lock().monitors()[0].workspaces().len(), 1);
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
 }
 
-fn cached_owner(id: isize, path: &str, serial: Option<&str>, name: &str) -> Monitor {
+fn detached(monitor: Monitor) -> CachedMonitor {
+    CachedMonitor {
+        monitor,
+        detached: Some(HashMap::new()),
+    }
+}
+fn cached_owner(id: isize, path: &str, serial: Option<&str>, name: &str) -> CachedMonitor {
     let mut owner = Monitor {
         id,
         device_id: path.into(),
@@ -673,12 +729,12 @@ fn cached_owner(id: isize, path: &str, serial: Option<&str>, name: &str) -> Moni
         ..Default::default()
     };
     named_slot(&mut owner, name);
-    owner
+    detached(owner)
 }
-fn adopt_from_cache(serial: Option<&str>, entries: Vec<(&str, Monitor)>) -> Option<String> {
+fn adopt_from_cache(serial: Option<&str>, entries: Vec<(&str, CachedMonitor)>) -> Option<String> {
     let wm = physical_displays();
     load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
-    *cache().lock() = entries
+    cache().lock().entries = entries
         .into_iter()
         .map(|(key, owner)| (key.into(), owner))
         .collect();
@@ -699,7 +755,7 @@ fn adopt_from_cache(serial: Option<&str>, entries: Vec<(&str, Monitor)>) -> Opti
         .workspaces()
         .get(1)
         .and_then(|w| w.name.clone());
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     out
 }
 #[test]
@@ -855,7 +911,7 @@ fn ownership_unclosed_scoped_block_rejects_at_reload_without_partial_publication
 
 #[test]
 fn ownership_threshold_exit_recovers_manual_and_inherited_base_after_reload_and_cache() {
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let wm = physical_displays();
     let config = parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"));
     load_fixture(&wm, &config).unwrap();
@@ -922,7 +978,7 @@ fn ownership_threshold_exit_recovers_manual_and_inherited_base_after_reload_and_
         work.containers_mut().pop_back();
     }
     verify(readopted, false);
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
 }
 
 #[test]
@@ -1047,7 +1103,7 @@ fn ownership_count_neutral_readopts_only_the_returning_ring_without_activating_t
         Some("returning-serial"),
         "returning-ring",
     );
-    *cache().lock() = [("PANEL-PATH-A".into(), returned)].into_iter().collect();
+    cache().lock().entries = [("PANEL-PATH-A".into(), returned)].into_iter().collect();
     DISPLAY_INDEX_PREFERENCES
         .write()
         .insert(0, "PANEL-PATH-A".into());
@@ -1067,20 +1123,26 @@ fn ownership_count_neutral_readopts_only_the_returning_ring_without_activating_t
     assert_eq!(manager.monitors()[manager.focused_monitor_idx()].id, 22);
     assert_eq!(&*FOCUS_LOADS.lock(), &[(33, false)]);
     assert_eq!(
-        cache().lock().get("PANEL-PATH-A").unwrap().workspaces()[1]
+        cache()
+            .lock()
+            .entries
+            .get("PANEL-PATH-A")
+            .unwrap()
+            .monitor
+            .workspaces()[1]
             .name
             .as_deref(),
         Some("newly-retired-ring")
     );
     DISPLAY_INDEX_PREFERENCES.write().clear();
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
 }
 
 #[test]
 fn ownership_unknown_serial_cache_readoption_still_fences_a_later_known_replacement() {
     let wm = physical_displays();
     load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
-    *cache().lock() = [(
+    cache().lock().entries = [(
         "expected".into(),
         cached_owner(44, "new-port", Some("expected"), "known-cached-ring"),
     )]
@@ -1105,7 +1167,7 @@ fn ownership_unknown_serial_cache_readoption_still_fences_a_later_known_replacem
         vec![a, peer, device(34, "new-port", Some("different-owner"))],
     );
     assert_eq!(wm.lock().monitors()[2].workspaces().len(), 1);
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
 }
 
 #[test]
@@ -1170,7 +1232,7 @@ fn cached_members_container(handles: &[isize]) -> Container {
 
 fn multi_return(fail_first: bool) {
     let wm = physical_displays();
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     let original = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
     let peer = device(22, "PANEL-PATH-B", None);
     let first = device(44, "RETURN-A", Some("returning-a"));
@@ -1190,8 +1252,16 @@ fn multi_return(fail_first: bool) {
         named_slot(&mut manager.monitors_mut()[2], "first");
         named_slot(&mut manager.monitors_mut()[3], "second");
         let a = &mut manager.monitors_mut()[2].workspaces_mut()[1];
+        a.workspace_config = Some(WorkspaceConfig {
+            workspace_rules: Some(vec![()]),
+            initial_workspace_rules: Some(vec![()]),
+        });
         a.maximized_window = Some(Window { hwnd: 711 });
         let c = &mut manager.monitors_mut()[3].workspaces_mut()[1];
+        c.workspace_config = Some(WorkspaceConfig {
+            workspace_rules: Some(vec![()]),
+            initial_workspace_rules: None,
+        });
         c.add_container_to_back(cached_members_container(&[712]));
         c.add_container_to_back(cached_members_container(&[713]));
         c.add_container_to_back(cached_members_container(&[-719, 717]));
@@ -1217,6 +1287,7 @@ fn multi_return(fail_first: bool) {
         manager.known_hwnds.insert(712, (1, 0));
         manager.known_hwnds.insert(713, (1, 0)); // reserved without a visible member
     }
+    WORKSPACE_MATCHING_RULES.lock().clear();
     let provider = || {
         vec![
             Ok(device(33, "RETURN-A", Some("returning-a"))),
@@ -1226,21 +1297,55 @@ fn multi_return(fail_first: bool) {
         .into_iter()
     };
     FOCUS_LOADS.lock().clear();
+    RESTORES.lock().clear();
+    PLACE_ATTEMPTS.lock().clear();
     if fail_first {
         FAIL_FOCUS_LOAD_ON.store(33, Ordering::SeqCst);
-        assert_eq!(
-            reconcile_fixture(&wm, provider),
-            Err("synthetic native load failure".into())
-        );
-        assert_eq!(&*FOCUS_LOADS.lock(), &[(33, true)]);
+        reconcile_fixture(&wm, provider).unwrap();
+        assert!(cache().lock().pending.contains_key(&33));
+        assert_eq!(&*FOCUS_LOADS.lock(), &[(33, true), (66, true)]);
     } else {
         reconcile_fixture(&wm, provider).unwrap();
         assert_eq!(&*FOCUS_LOADS.lock(), &[(33, true), (66, true)]);
     }
+    let restored = RESTORES.lock().clone();
+    assert!(restored.contains(&717) && restored.contains(&711));
+    assert!(
+        PLACE_ATTEMPTS.lock().contains(&66),
+        "the second return was never placed"
+    );
+    if fail_first {
+        assert!(
+            !PLACE_ATTEMPTS.lock().contains(&33),
+            "placement ran before load"
+        );
+    }
     for replay in [false, true] {
         if replay {
+            PLACE_ATTEMPTS.lock().clear();
             reconcile_fixture(&wm, provider).unwrap();
+            if fail_first {
+                assert_eq!(&*FOCUS_LOADS.lock(), &[(33, true), (66, true), (33, false)]);
+                assert_eq!(&*PLACE_ATTEMPTS.lock(), &[33]);
+            } else {
+                assert_eq!(&*FOCUS_LOADS.lock(), &[(33, true), (66, true)]);
+                assert!(PLACE_ATTEMPTS.lock().is_empty());
+            }
+            assert!(cache().lock().pending.is_empty());
+            assert_eq!(&*RESTORES.lock(), &restored);
         }
+        let rules = WORKSPACE_MATCHING_RULES.lock();
+        let owners: Vec<_> = rules
+            .iter()
+            .map(|r| (r.monitor_index, r.workspace_index, r.initial_only))
+            .collect();
+        let ids: Vec<_> = wm.lock().monitors().iter().map(|m| m.id).collect();
+        let owners: Vec<_> = owners
+            .iter()
+            .map(|&(i, j, initial)| (ids[i], j, initial))
+            .collect();
+        assert_eq!(owners, [(33, 1, false), (33, 1, true), (66, 1, false)]);
+        drop(rules);
         let manager = wm.lock();
         let members = |hwnd| {
             manager
@@ -1272,16 +1377,16 @@ fn multi_return(fail_first: bool) {
                 Some(name)
             );
         }
-        let entries = cache().lock();
+        let entries = &cache().lock().entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(
-            entries["Maker:Portrait:007"].workspaces()[1]
+            entries["Maker:Portrait:007"].monitor.workspaces()[1]
                 .name
                 .as_deref(),
             Some("outgoing")
         );
     }
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
 }
 #[test]
 fn ownership_multi_return_native_failure_and_repeat() {
@@ -1295,7 +1400,7 @@ fn ownership_multi_return_success_and_repeat() {
 fn startup_with_shared_serial(partial: bool) -> Arc<Mutex<WindowManager>> {
     let wm = physical_displays();
     let serial = Some("Maker:Portrait:007");
-    cache().lock().clear();
+    *cache().lock() = MonitorCache::default();
     DUPLICATE_MONITOR_SERIAL_IDS.write().clear();
     *OBSERVED.lock() = vec![
         device(11, "PANEL-PATH-A", serial),
@@ -1371,7 +1476,7 @@ fn ownership_partial_startup_then_complete_read_and_established_conflict() {
         assert!(manager.display_layout_inventory.is_empty());
         assert_eq!(manager.monitors()[0].serial_number_id.as_deref(), serial);
         assert_eq!(manager.monitors()[1].serial_number_id, None);
-        assert!(cache().lock().is_empty());
+        assert!(cache().lock().entries.is_empty());
     }
 }
 #[test]
@@ -1405,7 +1510,7 @@ fn ownership_startup_preference_expires_without_proving_a_ring_or_a_scoped_layou
     let serial = Some("Maker:Portrait:007");
     for ambiguous_first in [false, true] {
         let wm = physical_displays();
-        cache().lock().clear();
+        *cache().lock() = MonitorCache::default();
         DUPLICATE_MONITOR_SERIAL_IDS.write().clear();
         DISPLAY_INDEX_PREFERENCES
             .write()
@@ -1493,8 +1598,232 @@ fn ownership_startup_preference_expires_without_proving_a_ring_or_a_scoped_layou
                     .iter()
                     .all(|m| m.startup_preference_serial.is_none())
             );
-            assert!(cache().lock().is_empty());
+            assert!(cache().lock().entries.is_empty());
         }
         DISPLAY_INDEX_PREFERENCES.write().clear();
     }
+}
+
+#[test]
+fn ownership_review_preference_copy_is_not_a_detached_owner() {
+    *cache().lock() = MonitorCache::default();
+    let wm = physical_displays();
+    let a = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+    let b = device(22, "PANEL-PATH-B", None);
+    let c = device(33, "THIRD-PORT", Some("third"));
+    DISPLAY_INDEX_PREFERENCES
+        .write()
+        .insert(0, "PANEL-PATH-A".into());
+    let original = wm.lock().monitors()[0].clone();
+    insert_in_monitor_cache("Maker:Portrait:007", original);
+    connect(&wm, vec![a.clone(), b.clone(), c.clone()]);
+    assert_eq!(wm.lock().monitors().len(), 3);
+    named_slot(&mut wm.lock().monitors_mut()[0], "newer than config copy");
+    connect(&wm, vec![b.clone(), c.clone()]);
+    connect(&wm, vec![a, b, c]);
+    assert_eq!(
+        wm.lock().monitors()[0].workspaces()[1].name.as_deref(),
+        Some("newer than config copy")
+    );
+    DISPLAY_INDEX_PREFERENCES.write().clear();
+    *cache().lock() = MonitorCache::default();
+}
+#[test]
+fn ownership_review_empty_fences_and_accepted_no_slot_publication() {
+    for verify in [false, true] {
+        *cache().lock() = MonitorCache::default();
+        let wm = physical_displays();
+        let a = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+        let mut b = device(22, "PANEL-PATH-B", None);
+        load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
+        let before = MONITOR_NOTICES.load(Ordering::SeqCst);
+        connect_after_probe(&wm, verify.then(|| vec![b.clone()]), vec![]);
+        assert!(wm.lock().display_layout_inventory.is_empty());
+        assert_eq!(wm.lock().monitors().len(), 2);
+        load_fixture(
+            &wm,
+            &parse(&format!(
+                "{BASE_LAYOUTS}{}",
+                ROWS_ON_A.replace("rows", "scrolling")
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            wm.lock().monitors()[0].display_layout_default,
+            Some(DefaultLayout::Rows)
+        );
+        assert_eq!(MONITOR_NOTICES.load(Ordering::SeqCst), before);
+        DELIVERED_AREAS.lock().clear();
+        b.work_area_size.left = 91;
+        connect(&wm, vec![a, b]);
+        assert_eq!(wm.lock().monitors()[1].work_area_size.left, 91);
+        assert_eq!(
+            wm.lock().monitors()[0].display_layout_default,
+            Some(DefaultLayout::Scrolling)
+        );
+        assert_eq!(MONITOR_NOTICES.load(Ordering::SeqCst), before + 1);
+        assert!(
+            DELIVERED_AREAS
+                .lock()
+                .iter()
+                .any(|(id, r)| *id == 22 && r.left == 91)
+        );
+    }
+}
+#[test]
+fn ownership_review_filter_preserves_selected_stack_and_member_and_rejects_reused_hwnds() {
+    *cache().lock() = MonitorCache::default();
+    let wm = physical_displays();
+    let a = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+    let b = device(22, "PANEL-PATH-B", None);
+    {
+        let mut wm = wm.lock();
+        let w = &mut wm.monitors_mut()[0].workspaces_mut()[0];
+        for handles in [&[-1][..], &[-2, 21, 22], &[23]] {
+            w.add_container_to_back(cached_members_container(handles));
+        }
+        w.focus_container(1);
+        w.containers_mut()[1].focus_window(1);
+        let mut monocle = cached_members_container(&[-3, 31, 32]);
+        monocle.focus_window(1);
+        w.monocle_container = Some(monocle);
+        w.maximized_window = Some(Window { hwnd: 41 });
+        w.floating_windows_mut()
+            .extend([42, 43, 44].map(|hwnd| Window { hwnd }));
+        HWND_OWNERS.lock().insert(44, (0, 0));
+    }
+    connect(&wm, vec![b.clone()]);
+    HWND_OWNERS
+        .lock()
+        .extend([(41, (303, 2)), (42, (1, 303)), (44, (1, 2))]);
+    RESTORES.lock().clear();
+    connect(&wm, vec![a, b]);
+    let wm = wm.lock();
+    let w = &wm
+        .monitors()
+        .iter()
+        .find(|m| m.id == 11)
+        .unwrap()
+        .workspaces()[0];
+    assert_eq!(
+        w.focused_container()
+            .unwrap()
+            .focused_window()
+            .unwrap()
+            .hwnd,
+        21
+    );
+    assert_eq!(
+        w.monocle_container
+            .as_ref()
+            .unwrap()
+            .focused_window()
+            .unwrap()
+            .hwnd,
+        31
+    );
+    assert!(w.maximized_window.is_none());
+    assert_eq!(
+        w.floating_windows()
+            .iter()
+            .map(|w| w.hwnd)
+            .collect::<Vec<_>>(),
+        [43]
+    );
+    assert_eq!(&*RESTORES.lock(), &[21, 23, 31, 43]);
+    HWND_OWNERS.lock().clear();
+}
+
+#[test]
+fn ownership_review_placement_retry_uses_only_accepted_live_owner() {
+    for case in ["renew", "replace", "select", "reveal"] {
+        *cache().lock() = Default::default();
+        let wm = physical_displays();
+        let peer = device(22, "PANEL-PATH-B", None);
+        let mut a = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+        let original = a.clone();
+        named_slot(&mut wm.lock().monitors_mut()[0], "selected");
+        connect(&wm, vec![peer.clone()]);
+        // The configured copy/template must not displace genuine departure custody.
+        insert_in_monitor_cache("Maker:Portrait:007", Monitor::default());
+        let replacement = device(99, "DIFFERENT-PORT", Some("other"));
+        connect(&wm, vec![peer.clone(), replacement]);
+        FAIL_PLACE_ON.store(11, Ordering::SeqCst);
+        FOCUS_LOADS.lock().clear();
+        PLACE_ATTEMPTS.lock().clear();
+        connect(&wm, vec![peer.clone(), a.clone()]);
+        assert_eq!(&*FOCUS_LOADS.lock(), &[(11, false)]);
+        assert_eq!(&*PLACE_ATTEMPTS.lock(), &[11]);
+        assert!(cache().lock().pending.contains_key(&11));
+        connect(&wm, vec![]);
+        connect(&wm, vec![peer.clone(), a.clone(), a.clone()]);
+        assert_eq!(&*PLACE_ATTEMPTS.lock(), &[11]);
+        let slot = wm
+            .lock()
+            .monitors()
+            .iter()
+            .position(|m| m.id == 11)
+            .unwrap();
+        match case {
+            "renew" => {
+                a.hmonitor = 77;
+                a.device_path = target_path("NEW-PORT");
+            }
+            "replace" => a.serial_number_id = Some("replacement".into()),
+            "select" => wm.lock().monitors_mut()[slot].focus_workspace(0).unwrap(),
+            "reveal" => wm.lock().monitors_mut()[slot].desktop_reveal.0 = true,
+            _ => unreachable!(),
+        }
+        connect(&wm, vec![peer.clone(), a.clone()]);
+        let expected: &[isize] = match case {
+            "renew" => &[11, 77],
+            "replace" => &[11, 11],
+            _ => &[11],
+        };
+        // A fresh replacement gets one ordinary update, never the old debt as well.
+        assert_eq!(&*PLACE_ATTEMPTS.lock(), expected);
+        assert_eq!(&*FOCUS_LOADS.lock(), &[(11, false)]);
+        assert!(cache().lock().pending.is_empty());
+        connect(&wm, vec![peer, a]);
+        assert_eq!(&*PLACE_ATTEMPTS.lock(), expected);
+        if case == "replace" {
+            assert_eq!(wm.lock().monitors()[slot].workspaces().len(), 1);
+            assert_eq!(
+                cache().lock().entries[original.serial_number_id.as_ref().unwrap()]
+                    .monitor
+                    .workspaces()[1]
+                    .name
+                    .as_deref(),
+                Some("selected")
+            );
+        }
+    }
+}
+
+#[test]
+fn ownership_review_survivor_placement_failure_cannot_starve_return() {
+    *cache().lock() = Default::default();
+    let wm = physical_displays();
+    let peer = device(22, "PANEL-PATH-B", None);
+    let a = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+    connect(&wm, vec![peer.clone()]);
+    connect(
+        &wm,
+        vec![
+            peer.clone(),
+            device(33, "NEW-C", None),
+            device(44, "NEW-D", None),
+        ],
+    );
+    FAIL_PLACE_ON.store(22, Ordering::SeqCst);
+    FOCUS_LOADS.lock().clear();
+    PLACE_ATTEMPTS.lock().clear();
+    connect(&wm, vec![peer.clone(), a.clone()]);
+    assert_eq!(&*PLACE_ATTEMPTS.lock(), &[22, 11]);
+    assert_eq!(&*FOCUS_LOADS.lock(), &[(11, true)]);
+    assert!(cache().lock().pending.contains_key(&22));
+    connect(&wm, vec![peer, a]);
+    assert_eq!(&*PLACE_ATTEMPTS.lock(), &[22, 11, 22]);
+    assert_eq!(&*FOCUS_LOADS.lock(), &[(11, true)]);
+    assert!(cache().lock().pending.is_empty());
 }
