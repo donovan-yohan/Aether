@@ -25,6 +25,10 @@ Item {
 
     readonly property bool hasAccent: (_progress < 1 && !!_base.choice.accent)
         || (_progress > 0 && !!_next?.choice.accent)
+    // An undecoded or failed still leaves the last good palette on screen. For the pill,
+    // admit only the requested palette or a running transition toward it (including reversal).
+    readonly property bool accentMatchesRoute: (_inFlight && _goal === 1 ? _next?.choice.accent ?? _base.choice.accent
+        : _base.choice.accent) === (route?.profile?.accent ?? "")
 
     function accentFor(fallback: color): color {
         if (!hasAccent)

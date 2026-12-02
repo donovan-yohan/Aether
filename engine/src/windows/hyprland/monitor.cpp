@@ -101,14 +101,19 @@ void HyprlandMonitor::refreshIpcObject() {
 }
 
 void HyprlandMonitor::restoreBindings() {
+	// The compatibility workspace can point to the same object, but is not WM-owned.
+	this->bWmActiveWorkspaceId = 0;
 	this->bActiveWorkspace.setBinding([this]() { return this->ipc->bindableFocusedWorkspace().value(); });
 	this->bFocused.setBinding([this]() { return this->ipc->bindableFocusedMonitor().value() == this; });
 }
 
 void HyprlandMonitor::setWmActiveWorkspace(HyprlandWorkspace* workspace) {
+	Qt::beginPropertyUpdateGroup();
 	if (this->bActiveWorkspace.hasBinding() || this->bActiveWorkspace.value() != workspace) {
 		this->bActiveWorkspace = workspace;
 	}
+	this->bWmActiveWorkspaceId = workspace ? workspace->bindableId().value() : 0;
+	Qt::endPropertyUpdateGroup();
 }
 
 } // namespace qs::hyprland::ipc

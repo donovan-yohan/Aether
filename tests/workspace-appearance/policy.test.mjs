@@ -14,14 +14,21 @@ const gdi = n => `\\\\.\\DISPLAY${n}`;
 const path = id => `\\\\?\\DISPLAY#${id.replace('-', '#')}#{guid}`;
 const targets = [{ name: gdi(1), path: path(east) }, { name: gdi(7), path: path(west) }];
 const row = (name, deviceId, slot, version = 1) => ({name, aetherAppearance: {version, deviceId, slot}});
-const wm = [row('DISPLAY7', west, 4), row('DISPLAY1', east, 2)];
+const wm = [{...row('DISPLAY7', west, 4), activeWorkspaceId: 14}, {...row('DISPLAY1', east, 2), activeWorkspaceId: 2}];
 const screens = [gdi(1), gdi(7)];
 
 test('join physical targets and WM normal slot without geometry, index or focus', () => {
     const match = policy.assignment(gdi(7), screens, targets, wm);
     assert.equal(match?.identity, west.toLowerCase());
     assert.equal(match?.slot, 4);
+    assert.equal(match?.workspaceId, 14);
     assert.equal(policy.assignment(gdi(1), screens, targets, wm)?.slot, 2);
+    assert.equal(policy.assignment(gdi(1), screens, targets, wm)?.workspaceId, 2);
+    for (const activeWorkspaceId of [undefined, null, '14', 0, -1, 14.5]) {
+        const route = policy.assignment(gdi(7), screens, targets, [{...wm[0], activeWorkspaceId}, wm[1]]);
+        assert.equal(route?.slot, 4, 'appearance still resolves when only the pill projection lacks its ID');
+        assert.equal(route.workspaceId, null);
+    }
 });
 
 test('refuse legacy WM, malformed, stale, mirrored and duplicate attach', () => {

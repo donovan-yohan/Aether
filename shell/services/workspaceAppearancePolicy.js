@@ -34,9 +34,10 @@ function assignment(screen, screens, targets, wm) {
     const byId = wm.filter(row => deviceId(row.aetherAppearance?.deviceId) === identity);
     if (byName.length !== 1 || byId.length !== 1 || byName[0] !== byId[0])
         return null;
-    const token = byId[0].aetherAppearance;
+    const {aetherAppearance: token, activeWorkspaceId} = byId[0];
     return token.version === 1 && Number.isInteger(token.slot) && token.slot >= 1 && token.slot <= 10
-        ? {identity, slot: token.slot} : null;
+        ? {identity, slot: token.slot, workspaceId: Number.isInteger(activeWorkspaceId) && activeWorkspaceId > 0
+            ? activeWorkspaceId : null} : null;
 }
 
 function fileUrl(path) {

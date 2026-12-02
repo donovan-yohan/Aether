@@ -79,7 +79,9 @@ struct QString : std::string {
 struct Field {
     QString value;
     qint64 number = std::numeric_limits<qint64>::min();
-    std::string toVariant() const { return value; }
+    std::string toVariant() const {
+        return number == std::numeric_limits<qint64>::min() ? std::string(value) : std::to_string(number);
+    }
     QString toString() const { return value; }
     qint64 toInteger(qint64 fallback) const { return number == std::numeric_limits<qint64>::min() ? fallback : number; }
     bool isString() const { return value == "DISPLAY7" || value == "one"; }
@@ -88,7 +90,10 @@ struct Field {
     bool isUndefined() const { return value.empty(); }
     Field toObject() const { return *this; }
     Field operator[](const char* name) const {
-        return value == "workspace" && std::string(name) == "id" ? Field{{}, 1} : Field{};
+        if (std::string(name) != "id") return {};
+        if (value == "workspace") return {{}, 1};
+        if (value == "active-workspace") return {{}, 14};
+        return {};
     }
 };
 struct Value {
@@ -105,6 +110,7 @@ struct Value {
         }
         if (key == "address") return {{reply == "bad-client" ? "0xno" : "0x123"}};
         if (key == "workspace") return {{"workspace"}};
+        if (key == "activeWorkspace") return {{"active-workspace"}};
         if (key == "name") return {{reply == "bad-row" ? "" : "DISPLAY7"}};
         return {{reply == "retired" ? "null" : "token"}};
     }
@@ -296,6 +302,7 @@ int main(int argc, char** argv) {
         ipc.wmRefresh();
         drain(1); // early monitor publication, while the full completion is still queued
         assert(ipc.notices == 1 && ipc.mAppearanceMonitors.size() == 1 && ipc.applyAttempts == 0);
+        assert(ipc.mAppearanceMonitors[0].at("activeWorkspaceId") == "14");
         drain(1);
         assert(ipc.applyAttempts == 0 && !ipc.wmRefreshing && ipc.wmRefreshTimer.isActive());
         assert(ipc.wmRefreshTimer.delay == 50 && monitorCalls == 1 && applyingReads == 2);
