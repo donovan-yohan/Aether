@@ -256,10 +256,10 @@ impl WindowManager {
 
             let offset = self.work_area_offset;
             let mouse_follows_focus = self.mouse_follows_focus;
-            let display_scoped = !self.display_layout_rules.is_empty();
             for (monitor_idx, monitor) in self.monitors_mut().iter_mut().enumerate() {
                 let mut focused_workspace = 0;
                 if let Some(state_monitor) = state.monitors.elements().get(monitor_idx) {
+                    let display_scoped = monitor.display_layout_default.is_some();
                     let fresh = monitor.fresh_workspace();
                     monitor
                         .workspaces_mut()
@@ -270,36 +270,29 @@ impl WindowManager {
                     {
                         if let Some(state_workspace) = state_monitor.workspaces().get(workspace_idx)
                         {
-                            // to make sure padding and layout_options changes get applied for users after a quick restart
-                            let container_padding = workspace.container_padding;
-                            let workspace_padding = workspace.workspace_padding;
-                            let layout_options = workspace.layout_options;
-                            // State/IPC snapshots store the effective layout, not
-                            // the manual choice or physical default behind it.
-                            // While scoped, restore membership but keep the
-                            // destination's live layout policy (or fresh default).
-                            let destination_layout = display_scoped.then(|| {
-                                (
-                                    workspace.layout.clone(),
-                                    workspace.layout_base.take(),
-                                    workspace.layout_source.clone(),
-                                    workspace.preserve_layout_base,
-                                    std::mem::take(&mut workspace.layout_rules),
-                                )
-                            });
-
-                            *workspace = state_workspace.clone();
-
-                            workspace.container_padding = container_padding;
-                            workspace.workspace_padding = workspace_padding;
-                            workspace.layout_options = layout_options;
-                            if let Some((layout, base, source, preserve_base, rules)) = destination_layout {
-                                workspace.layout = layout;
-                                workspace.layout_base = base;
-                                workspace.layout_source = source;
-                                workspace.preserve_layout_base = preserve_base;
-                                workspace.layout_rules = rules;
+                            // Restore membership from the snapshot; padding and options
+                            // still come from the currently loaded configuration.
+                            let mut restored = state_workspace.clone();
+                            restored.container_padding = workspace.container_padding;
+                            restored.workspace_padding = workspace.workspace_padding;
+                            restored.layout_options = workspace.layout_options;
+                            // The serialized effective layout cannot reconstruct a
+                            // live explicit choice, threshold base or display default.
+                            if display_scoped || matches!(workspace.layout_source,
+                                crate::hypr::display_layout::WorkspaceLayoutSource::Explicit)
+                            {
+                                restored.layout = workspace.layout.clone();
+                                restored.layout_base = workspace.layout_base.take();
+                                restored.layout_source = workspace.layout_source.clone();
+                                restored.preserve_layout_base = workspace.preserve_layout_base;
+                                restored.layout_flip = workspace.layout_flip;
+                                restored.layout_rules = std::mem::take(&mut workspace.layout_rules);
+                                restored.layout_options_rules =
+                                    std::mem::take(&mut workspace.layout_options_rules);
+                                restored.layout_defaults_cache =
+                                    std::mem::take(&mut workspace.layout_defaults_cache);
                             }
+                            *workspace = restored;
 
                             if state_monitor.focused_workspace_idx() == workspace_idx {
                                 focused_workspace = workspace_idx;

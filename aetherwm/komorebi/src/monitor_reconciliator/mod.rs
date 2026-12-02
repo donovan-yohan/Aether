@@ -620,16 +620,27 @@ where
                         Some((attached.id, key.clone()))
                     })
                     .collect::<HashMap<_, _>>();
+                let mut changed_geometry = Vec::new();
                 for (monitor, matched) in wm.monitors_mut().iter_mut().zip(matches) {
                     if let Some(index) = matched {
-                        refresh_live_display(monitor, &attached_devices[index]);
+                        let attached = &attached_devices[index];
+                        if monitor.size != attached.size
+                            || monitor.work_area_size != attached.work_area_size
+                        {
+                            changed_geometry.push(attached.id);
+                        }
+                        refresh_live_display(monitor, attached);
                     }
                 }
                 wm.display_layout_inventory = inventory;
                 if removed_slots.is_empty() && unmatched_attached.iter().all(|unmatched| !unmatched)
                 {
                     WindowsApi::rebuild_monitor_index_map(&mut wm);
-                    crate::hypr::refresh_display_layouts(&mut wm, !verified_disconnection);
+                    crate::hypr::refresh_display_layouts_for_geometry(
+                        &mut wm,
+                        !verified_disconnection,
+                        &changed_geometry,
+                    );
                     if verified_disconnection {
                         // Try to restore windows that might have been minimized
                         let offset = wm.work_area_offset;
@@ -787,12 +798,6 @@ where
                     for &slot in removed_slots.iter().rev() {
                         wm.monitors_mut().remove(slot);
                     }
-                    if !count_neutral {
-                        let offset = wm.work_area_offset;
-                        for monitor in wm.monitors_mut() {
-                            monitor.update_focused_workspace(offset)?;
-                        }
-                    }
                 }
 
                 let post_removal_monitor_count = wm.monitors().len();
@@ -811,11 +816,74 @@ where
                     .and_then(|id| wm.monitors().iter().position(|monitor| monitor.id == id))
                     .unwrap_or(initial_focused_idx.min(wm.monitors().len().saturating_sub(1)));
 
+                // Commit all ring transfers under the model/cache locks before a
+                // native load or placement can fail. Only consume entries for
+                // monitors that append actually admitted, with a unique claim.
+                let mut readopted = Vec::new();
+                {
+                    let manager = &mut *wm;
+                    for m in manager.monitors.elements_mut() {
+                        if !new_handles.contains(&m.id) {
+                            continue;
+                        }
+                        let layout = manager.display_layout_rules.resolve(
+                            &manager.display_layout_inventory,
+                            m.id,
+                            &m.device_id,
+                            m.serial_number_id.as_deref(),
+                        );
+                        if let Some(key) = adoptions.get(&m.id)
+                            && adoptions.values().filter(|other| *other == key).count() == 1
+                            && let Some(mut returned) = monitor_cache.remove(key)
+                        {
+                            tracing::info!("readopting cached workspace ring for {key}");
+                            refresh_live_display(&mut returned, m);
+                            returned.desktop_reveal = Default::default();
+                            *m = returned;
+                            crate::hypr::refresh_cached_display_layout(m, layout);
+                            readopted.push(m.id);
+                        } else {
+                            m.install_display_layout_default(layout);
+                        }
+                    }
+                }
+                // Let a proven returning ring consume its entry before a newly
+                // departed panel at the same preferred path can replace it.
+                for (key, monitor) in disconnected {
+                    let key = if monitor_cache.get(&key).is_some_and(|prior| {
+                        prior.id != 0 && prior.serial_number_id != monitor.serial_number_id
+                    }) {
+                        monitor.serial_number_id.clone().unwrap_or(key)
+                    } else {
+                        key
+                    };
+                    monitor_cache.insert(key, monitor);
+                }
+                if !wm.monitors().is_empty() {
+                    wm.monitors.focus(focused_monitor_idx);
+                }
+                // Install the survivor policies before any fallible native load.
+                // Count-changing removals/additions already place the survivors below.
+                let topology_retile =
+                    !count_neutral && (!removed_slots.is_empty() || !new_handles.is_empty());
+                crate::hypr::refresh_display_layouts_for_geometry(
+                    &mut wm,
+                    !topology_retile,
+                    &changed_geometry,
+                );
+                if !count_neutral && !removed_slots.is_empty() {
+                    let offset = wm.work_area_offset;
+                    for monitor in wm.monitors_mut() {
+                        if !new_handles.contains(&monitor.id) {
+                            monitor.update_focused_workspace(offset)?;
+                        }
+                    }
+                }
                 let post_addition_monitor_count = wm.monitors().len();
 
-                if post_addition_monitor_count > post_removal_monitor_count {
+                if !new_handles.is_empty() {
                     tracing::info!(
-                        "monitor count mismatch ({post_removal_monitor_count} vs {post_addition_monitor_count}), adding connected monitors",
+                        "applying connected monitors ({post_removal_monitor_count} to {post_addition_monitor_count} slots)",
                     );
 
                     let known_hwnds = wm.known_hwnds.clone();
@@ -823,41 +891,9 @@ where
                     let mouse_follows_focus = wm.mouse_follows_focus;
                     // Look in the updated state for new monitors
                     let manager = &mut *wm;
-                    let inventory = &manager.display_layout_inventory;
-                    let layout_rules = &manager.display_layout_rules;
                     for (i, m) in manager.monitors.elements_mut().iter_mut().enumerate() {
-                        let device_id = &m.device_id;
                         if new_handles.contains(&m.id) {
-                            let mut cache_hit = false;
-                            let mut cached_id = String::new();
-                            let display_layout_default = layout_rules.resolve(
-                                inventory,
-                                m.id,
-                                device_id,
-                                m.serial_number_id.as_deref(),
-                            );
-                            if let Some(id) = adoptions.get(&m.id)
-                                && adoptions.values().filter(|key| *key == id).count() == 1
-                                && let Some(cached) = monitor_cache.get(id)
-                            {
-                                cache_hit = true;
-                                cached_id = id.clone();
-
-                                tracing::info!(
-                                    "found monitor and workspace configuration for {id} in the monitor cache, applying"
-                                );
-
-                                // Keep the configuration and remembered owner of the proven
-                                // ring; use the new native coordinates and retire its reveal.
-                                let mut returned = cached.clone();
-                                refresh_live_display(&mut returned, m);
-                                returned.desktop_reveal = Default::default();
-                                *m = returned;
-
-                                crate::hypr::refresh_cached_display_layout(
-                                    m,
-                                    display_layout_default,
-                                );
+                            if readopted.contains(&m.id) {
                                 let focused_workspace_idx = m.focused_workspace_idx();
 
                                 for (j, workspace) in m.workspaces_mut().iter_mut().enumerate() {
@@ -1008,53 +1044,20 @@ where
                                     m.load_focused_workspace(mouse_follows_focus)?;
                                 }
                                 m.update_focused_workspace(offset)?;
-                            }
-
-                            if !cache_hit {
-                                m.install_display_layout_default(display_layout_default);
-                                if count_neutral {
-                                    m.update_focused_workspace(offset)?;
-                                }
-                            }
-                            // Entries in the cache should only be used once; remove the entry there was a cache hit
-                            if cache_hit && !cached_id.is_empty() {
-                                monitor_cache.remove(&cached_id);
+                            } else if count_neutral {
+                                m.update_focused_workspace(offset)?;
                             }
                         }
                     }
                 }
-                // Let a proven returning ring consume its entry before a newly
-                // departed panel at the same preferred path can replace it.
-                for (key, monitor) in disconnected {
-                    let key = if monitor_cache.get(&key).is_some_and(|prior| {
-                        prior.id != 0 && prior.serial_number_id != monitor.serial_number_id
-                    }) {
-                        monitor.serial_number_id.clone().unwrap_or(key)
-                    } else {
-                        key
-                    };
-                    monitor_cache.insert(key, monitor);
-                }
-                // Reindex the existing focus without touching the surviving workspace.
-                if !wm.monitors().is_empty() {
-                    wm.monitors.focus(focused_monitor_idx);
-                    if !count_neutral && !new_handles.is_empty() {
-                        let workspace = wm.focused_workspace_idx()?;
-                        wm.focus_workspace(workspace)?;
-                    }
-                }
-                let final_count = wm.monitors().len();
-                crate::hypr::refresh_display_layouts(
-                    &mut wm,
-                    count_neutral || post_removal_monitor_count == final_count,
-                );
-
-                if !count_neutral && post_removal_monitor_count != final_count {
+                if !count_neutral && !new_handles.is_empty() {
+                    let workspace = wm.focused_workspace_idx()?;
+                    wm.focus_workspace(workspace)?;
                     wm.retile_all(true)?;
                     // Second retile to fix DPI/resolution related jank
                     wm.retile_all(true)?;
                 }
-                if post_removal_monitor_count != final_count {
+                if !new_handles.is_empty() {
                     border_manager::send_notification(None);
                 }
             }

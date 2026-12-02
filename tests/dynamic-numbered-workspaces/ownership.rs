@@ -132,6 +132,161 @@ fn named_slot(monitor: &mut Monitor, name: &str) {
 }
 
 #[test]
+fn ownership_explicit_survives_reloads_after_scope_removal_but_inherited_accepts_global() {
+    let wm = physical_displays();
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
+    {
+        let mut manager = wm.lock();
+        named_slot(&mut manager.monitors_mut()[0], "inherited");
+        manager.monitors_mut()[0].workspaces_mut()[0].name = Some("manual".into());
+        manager
+            .set_workspace_layout_default(0, 0, DefaultLayout::Scrolling)
+            .unwrap();
+    }
+    for global in [BASE_LAYOUTS, BASE_LAYOUTS, "general:layout = master"] {
+        load_fixture(&wm, &parse(global)).unwrap();
+        let manager = wm.lock();
+        let target = &manager.monitors()[0];
+        assert_eq!(target.display_layout_default, None);
+        assert_eq!(
+            target.workspaces()[0].layout,
+            Layout::Default(DefaultLayout::Scrolling)
+        );
+        assert_eq!(
+            target.workspaces()[0].layout_source,
+            display_layout::WorkspaceLayoutSource::Explicit
+        );
+        let inherited = if global == BASE_LAYOUTS {
+            DefaultLayout::BSP
+        } else {
+            DefaultLayout::VerticalStack
+        };
+        assert_eq!(target.workspaces()[1].layout, Layout::Default(inherited));
+    }
+}
+
+#[test]
+fn ownership_startup_incomplete_scope_keeps_legacy_config_but_not_numbered_or_scoped_rules() {
+    let wm = physical_displays();
+    *ACCEPTED_CONFIG.lock() = None;
+    let input = parse(
+        "general:dynamic_numbered_workspaces = true\ngeneral:gaps_in = 17\nbind = ALT, 9, exec, test-start\naether:display_layout {\ndevice:PANEL-PATH-A = rows",
+    );
+    assert!(input.unclosed_display_layout && !input.display_layout_entries.is_empty());
+    assert!(load_fixture(&wm, &input).is_err());
+    startup_fixture(wm.clone(), input);
+    assert_eq!(accepted_option("general:gaps_in").as_deref(), Some("17"));
+    assert_eq!(
+        wm.lock().monitors()[0].workspaces()[0].container_padding,
+        Some(17)
+    );
+    assert_eq!(
+        matching(Trigger::Key(0x39), ALT, false)[0].arg,
+        "test-start"
+    );
+    assert!(!numbered_workspaces());
+    assert!(wm.lock().display_layout_rules.is_empty());
+}
+
+#[test]
+fn ownership_geometry_retiles_only_changed_survivors_including_replacement() {
+    cache().lock().clear();
+    let wm = physical_displays();
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
+    let updates = || {
+        wm.lock()
+            .monitors()
+            .iter()
+            .map(|m| {
+                let w = &m.workspaces()[m.focused_workspace_idx()];
+                w.topology_updates + w.layout_retiles
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut a = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+    let b = device(22, "PANEL-PATH-B", None);
+    let before = updates();
+    a.work_area_size.left = 80;
+    connect(&wm, vec![a.clone(), b.clone()]);
+    assert_eq!(updates(), vec![before[0] + 1, before[1]]);
+    connect(&wm, vec![a.clone(), b]);
+    assert_eq!(updates(), vec![before[0] + 1, before[1]]);
+    // A unique serial keeps A's ring across a port change. Both geometry and
+    // its newly matching rule change during the same count-neutral replacement.
+    load_fixture(
+        &wm,
+        &parse(&format!(
+            "{BASE_LAYOUTS}{ROWS_ON_A}\naether:display_layout:device:NEW-A = scrolling"
+        )),
+    )
+    .unwrap();
+    a.device_path = "NEW-A".into();
+    a.size.right = 2400;
+    connect(&wm, vec![a, device(55, "NEW-PORT", Some("replacement"))]);
+    assert_eq!(updates()[0], before[0] + 2);
+    // Conflicting serial and device rules remove the old Rows default.
+    assert_eq!(
+        wm.lock().monitors()[0].workspaces()[0].layout,
+        Layout::Default(DefaultLayout::BSP)
+    );
+}
+
+#[test]
+fn ownership_failing_readoption_preserves_both_rings_at_shared_key() {
+    let wm = physical_displays();
+    named_slot(&mut wm.lock().monitors_mut()[0], "outgoing");
+    let returned = cached_owner(44, "PANEL-PATH-A", Some("returning"), "incoming");
+    *cache().lock() = [("PANEL-PATH-A".into(), returned)].into_iter().collect();
+    DISPLAY_INDEX_PREFERENCES
+        .write()
+        .insert(0, "PANEL-PATH-A".into());
+    let mut peer = device(22, "PANEL-PATH-B", None);
+    peer.work_area_size.right = 1200;
+    let provider = || {
+        vec![
+            Ok(device(33, "PANEL-PATH-A", Some("returning"))),
+            Ok(peer.clone()),
+        ]
+        .into_iter()
+    };
+    let peer_retiles = wm.lock().monitors()[1].workspaces()[0].layout_retiles;
+    FAIL_FOCUS_LOAD_ON.store(33, Ordering::SeqCst);
+    let result = reconcile_fixture(&wm, provider);
+    DISPLAY_INDEX_PREFERENCES.write().clear();
+    assert_eq!(result, Err("synthetic native load failure".into()));
+    assert_eq!(
+        wm.lock().monitors()[0].workspaces()[1].name.as_deref(),
+        Some("incoming")
+    );
+    assert_eq!(
+        cache().lock()["PANEL-PATH-A"].workspaces()[1]
+            .name
+            .as_deref(),
+        Some("outgoing")
+    );
+    assert_eq!(
+        wm.lock().monitors()[1].workspaces()[0].layout_retiles,
+        peer_retiles + 1
+    );
+    connect(
+        &wm,
+        vec![
+            device(11, "PANEL-PATH-A", Some("Maker:Portrait:007")),
+            device(22, "PANEL-PATH-B", None),
+        ],
+    );
+    assert_eq!(
+        wm.lock().monitors()[0].workspaces()[1].name.as_deref(),
+        Some("outgoing")
+    );
+    assert_eq!(
+        cache().lock()["returning"].workspaces()[1].name.as_deref(),
+        Some("incoming")
+    );
+    cache().lock().clear();
+}
+
+#[test]
 fn ownership_ambiguity_duplicate_logical_monitor_is_non_destructive_without_scopes() {
     cache().lock().clear();
     let wm = physical_displays();
@@ -804,6 +959,17 @@ fn ownership_state_restore_keeps_destination_layout_policy_without_changing_lega
         manager
             .set_workspace_layout_default(0, 0, DefaultLayout::VerticalStack)
             .unwrap();
+        manager.monitors_mut()[1].ensure_workspace_count(2);
+        manager
+            .set_workspace_layout_default(1, 1, DefaultLayout::Rows)
+            .unwrap();
+        let policy = &mut manager.monitors_mut()[0].workspaces_mut()[0];
+        policy.layout_flip = Some(true);
+        policy.layout_rules = vec![(5, Layout::Default(DefaultLayout::Rows))];
+        policy.layout_options_rules = vec![(7, empty_layout_options())];
+        policy
+            .layout_defaults_cache
+            .insert(DefaultLayout::Rows, empty_layout_options());
         manager.apply_state(snapshot());
         assert_eq!(
             manager.monitors()[0].workspaces()[0].layout,
@@ -815,7 +981,27 @@ fn ownership_state_restore_keeps_destination_layout_policy_without_changing_lega
         );
         assert_eq!(
             manager.monitors()[1].workspaces()[0].layout,
-            Layout::Default(DefaultLayout::BSP)
+            Layout::Default(DefaultLayout::Scrolling),
+            "unrelated inherited destination lost saved layout"
+        );
+        assert_eq!(
+            manager.monitors()[1].workspaces()[1].layout,
+            Layout::Default(DefaultLayout::Rows)
+        );
+        let policy = &manager.monitors()[0].workspaces()[0];
+        assert_eq!(policy.layout_flip, Some(true));
+        assert_eq!(
+            policy.layout_rules,
+            vec![(5, Layout::Default(DefaultLayout::Rows))]
+        );
+        assert_eq!(
+            policy.layout_options_rules,
+            vec![(7, empty_layout_options())]
+        );
+        assert!(
+            policy
+                .layout_defaults_cache
+                .contains_key(&DefaultLayout::Rows)
         );
         assert_eq!(
             manager.monitors()[1].workspaces()[1].name.as_deref(),
@@ -827,6 +1013,10 @@ fn ownership_state_restore_keeps_destination_layout_policy_without_changing_lega
     manager.apply_state(snapshot());
     assert_eq!(
         manager.monitors()[0].workspaces()[0].layout,
+        Layout::Default(DefaultLayout::VerticalStack)
+    );
+    assert_eq!(
+        manager.monitors()[1].workspaces()[0].layout,
         Layout::Default(DefaultLayout::Scrolling)
     );
 }

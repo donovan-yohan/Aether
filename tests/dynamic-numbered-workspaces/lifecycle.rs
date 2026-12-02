@@ -54,8 +54,12 @@ struct Workspace {
     preselected_container_idx: Option<usize>, promotion_swap_container_idx: Option<usize>,
     tile: bool, launcher_owned: bool,
     layout: core::Layout, layout_options: Option<core::LayoutOptions>, layout_rules: Vec<(usize, core::Layout)>,
+    #[cfg(display_layouts)]
     layout_source: display_layout::WorkspaceLayoutSource,
     layout_base: Option<core::Layout>,
+    layout_options_rules: Vec<(usize, core::LayoutOptions)>,
+    layout_defaults_cache: HashMap<DefaultLayout, core::LayoutOptions>,
+    layout_flip: Option<bool>,
     preserve_layout_base: bool,
     layout_retiles: usize, topology_updates: usize,
     workspace_padding: Option<i32>, container_padding: Option<i32>,
@@ -109,6 +113,7 @@ impl Monitor {
         if let Some(workspace) = self.focused_workspace_mut() { workspace.topology_updates += 1; workspace.apply_layout_rules(); }
         Ok(())
     }
+    #[cfg(display_layouts)]
     fn load_focused_workspace(&mut self, _: bool) -> Result<()> {
         FOCUS_LOADS.lock().push((self.id, true));
         if FAIL_FOCUS_LOAD_ON.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
@@ -116,6 +121,7 @@ impl Monitor {
         }
         Ok(())
     }
+    #[cfg(display_layouts)]
     fn load_focused_workspace_passively(&mut self) -> Result<()> { FOCUS_LOADS.lock().push((self.id, false)); Ok(()) }
 
     fn workspaces(&self) -> &VecDeque<Workspace> { &self.workspaces.entries }
@@ -128,7 +134,10 @@ impl Monitor {
 struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
 struct WindowManager {
     monitors: Ring<Monitor>, is_paused: bool, work_area_offset: Option<Rect>,
-    display_layout_rules: display_layout::Rules, display_layout_inventory: Vec<display_layout::Identity>,
+    #[cfg(display_layouts)]
+    display_layout_rules: display_layout::Rules,
+    #[cfg(display_layouts)]
+    display_layout_inventory: Vec<display_layout::Identity>,
     known_hwnds: HashMap<isize, (usize, usize)>, mouse_follows_focus: bool, monitor_usr_idx_map: HashMap<usize, usize>,
 }
 impl WindowManager { fn monitors(&self) -> &VecDeque<Monitor> { &self.monitors.entries } }
@@ -143,6 +152,7 @@ impl WindowManager {
     fn focused_workspace_idx(&self) -> Result<usize> { self.monitors().get(self.focused_monitor_idx()).map(Monitor::focused_workspace_idx).ok_or_eyre("no monitor") }
     fn focus_monitor(&mut self, idx: usize) -> Result<()> { self.monitors.focus(idx); Ok(()) }
     fn focus_workspace(&mut self, idx: usize) -> Result<()> { let m = self.focused_monitor_idx(); self.monitors_mut()[m].focus_workspace(idx) }
+    #[cfg(display_layouts)]
     fn update_focused_workspace(&mut self, _: bool, _: bool) -> Result<()> { self.update_focused_workspace_by_monitor_idx(self.focused_monitor_idx()) }
 }
 static DYNAMIC_WORKSPACES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -180,7 +190,10 @@ OVERVIEW_FALLBACK
 fn fixture() -> WindowManager {
     let mut wm = WindowManager {
         monitors: Ring::default(), is_paused: false, work_area_offset: None,
-        display_layout_rules: Default::default(), display_layout_inventory: vec![],
+        #[cfg(display_layouts)]
+        display_layout_rules: Default::default(),
+        #[cfg(display_layouts)]
+        display_layout_inventory: vec![],
         known_hwnds: HashMap::new(), mouse_follows_focus: false, monitor_usr_idx_map: HashMap::new(),
     };
     for id in [11, 22] {
@@ -212,6 +225,7 @@ mod ipc_model {
             focused_workspace: monitor.focused_workspace_idx(),
             workspace_names: monitor.workspaces().iter().map(|w| w.name.clone()).collect(),
             numbered_slots: Some((0..monitor.workspaces().len()).filter(|&slot| monitor.shows_numbered_workspace(m, slot)).collect()),
+            #[cfg(appearance)]
             appearance: None,
         }).collect();
         Model { monitors, focused_monitor: wm.monitors.focused_idx(), ..Default::default() }

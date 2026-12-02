@@ -8,7 +8,7 @@ From the repository root, run `python3 tests/dynamic-numbered-workspaces/host.py
 - `python3 tests/launcher-workspace/reservation-host.py --numbered` executes real focus and reservation/release bodies after visiting workspace 10 then 1. Ordinary and `--retirement` are the off-mode controls.
 - `python3 tests/desktop-reveal/run-host.py` and `python3 tests/desktop-reveal/run-input-event-host.py` cover the retained reveal and input-event cases.
 
-To replay against a compatible predecessor, extract its `aetherwm/komorebi/src` into a separate scratch checkout. Point the config and Canvas drivers at that checkout using `AETHER_PROBE_SOURCE`, and use `--source <checkout> --numbered` with the launcher driver. The runners do not require Git history for their ordinary current-source checks.
+To replay against a compatible predecessor, extract its `aetherwm/komorebi/src` into a separate scratch checkout. Point the config and Canvas drivers at that checkout using `AETHER_PROBE_SOURCE`, and use `--source <checkout> --numbered` with the launcher driver. With a source that predates `hypr/display_layout.rs`, the config driver runs the common numbered-workspace cases; requesting `--ownership` explicitly reports that display ownership is unavailable. The runners do not require Git history for their ordinary current-source checks.
 
 The Windows type/build-graph check from `aetherwm/` is `cargo check --locked --offline --target x86_64-pc-windows-msvc -p komorebi -p komorebic --tests`.
 

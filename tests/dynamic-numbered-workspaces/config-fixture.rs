@@ -73,7 +73,7 @@ mod rules {
 }
 mod komorebi_layouts { pub const MAX_RATIOS: usize = 4; }
 mod core {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum DefaultLayout { BSP, Rows, Scrolling, RightMainVerticalStack, HorizontalStack, UltrawideVerticalStack, VerticalStack }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Layout { Default(DefaultLayout) }
@@ -177,6 +177,7 @@ fn config_reload_refuses_late_monitor_cache_or_future_legacy_rule() {
     }
 }
 
+#[cfg(display_layouts)]
 fn physical_displays() -> Arc<Mutex<WindowManager>> {
     NUMBERED.set(false);
     let wm = Arc::new(Mutex::new(fixture()));
@@ -194,6 +195,7 @@ fn physical_displays() -> Arc<Mutex<WindowManager>> {
 }
 
 #[test]
+#[cfg(display_layouts)]
 fn scoped_defaults_apply_to_existing_and_fresh_numbered_workspaces() {
     let wm = physical_displays();
     let config = parse(r"
@@ -219,6 +221,7 @@ const BASE_LAYOUTS: &str = "general:dynamic_numbered_workspaces = true\ngeneral:
 const ROWS_ON_A: &str = "\naether:display_layout:serial:Maker:Portrait:007 = rows";
 
 #[test]
+#[cfg(display_layouts)]
 fn scoped_reload_preserves_explicit_choices_and_does_not_retile_or_reset_unconfigured_peers() {
     let wm = physical_displays();
     load_fixture(&wm, &parse(BASE_LAYOUTS)).unwrap();
@@ -274,6 +277,7 @@ fn scoped_reload_preserves_explicit_choices_and_does_not_retile_or_reset_unconfi
 }
 
 #[test]
+#[cfg(display_layouts)]
 fn physical_defaults_do_not_enable_numbered_navigation_or_retarget_moves() {
     let wm = physical_displays();
     load_fixture(&wm, &parse(&format!("general:layout = dwindle{ROWS_ON_A}"))).unwrap();
@@ -294,6 +298,7 @@ fn physical_defaults_do_not_enable_numbered_navigation_or_retarget_moves() {
 }
 
 #[test]
+#[cfg(display_layouts)]
 fn ambiguous_physical_aliases_never_select_a_default() {
     let wm = physical_displays();
     let alias = "\naether:display_layout:device:PANEL-PATH-A = scrolling";
@@ -316,6 +321,7 @@ fn ambiguous_physical_aliases_never_select_a_default() {
 }
 
 #[test]
+#[cfg(display_layouts)]
 fn malformed_or_duplicate_sourced_selectors_are_atomic_reload_refusals() {
     let wm = physical_displays();
     load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
@@ -348,6 +354,7 @@ fn malformed_or_duplicate_sourced_selectors_are_atomic_reload_refusals() {
 }
 
 #[test]
+#[cfg(display_layouts)]
 fn reconnect_readopts_only_proven_scoped_rings_and_updates_inheriting_slots() {
     let wm = physical_displays();
     load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();

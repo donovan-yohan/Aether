@@ -269,14 +269,21 @@ fn apply_workspace_settings(wm: &mut WindowManager, settings: NumberedWorkspaceD
                 &wm.display_layout_inventory, monitor.id, &monitor.device_id, monitor.serial_number_id.as_deref(),
             ).is_some();
         for workspace in monitor.workspaces_mut() {
-            settings.apply(workspace, protect_explicit);
+            // The workspace retains its reversible base after its rule goes away.
+            settings.apply(workspace, protect_explicit || workspace.preserve_layout_base);
         }
     }
 }
 
-// Caller owns the WM lock, including during display reconciliation. Only
-// displays whose active workspace changes are retiled, without resize reset.
+// Caller owns the WM lock. Only a changed effective layout or observed
+// geometry needs placement; neither requires resetting the saved resizes.
 pub(crate) fn refresh_display_layouts(wm: &mut WindowManager, retile: bool) {
+    refresh_display_layouts_for_geometry(wm, retile, &[]);
+}
+
+pub(crate) fn refresh_display_layouts_for_geometry(
+    wm: &mut WindowManager, retile: bool, changed_geometry: &[isize],
+) {
     // An unavailable/withheld observation cannot publish a new selector or
     // revoke the defaults already bound to incumbent rings.
     if wm.display_layout_inventory.is_empty() {
@@ -287,13 +294,14 @@ pub(crate) fn refresh_display_layouts(wm: &mut WindowManager, retile: bool) {
         let layout = wm.display_layout_rules.resolve(
             &wm.display_layout_inventory, monitor.id, &monitor.device_id, monitor.serial_number_id.as_deref(),
         );
-        if (monitor.display_layout_default.is_some() || layout.is_some())
-            && monitor.install_display_layout_default(layout) && retile {
+        let changed_layout = (monitor.display_layout_default.is_some() || layout.is_some())
+            && monitor.install_display_layout_default(layout);
+        if retile && (changed_layout || changed_geometry.contains(&monitor.id)) {
             monitor.update_workspace_globals(monitor.focused_workspace_idx(), monitor.work_area_offset.or(offset));
             if let Some(workspace) = monitor.focused_workspace_mut()
                 && let Err(error) = workspace.update_after_display_layout_change()
             {
-                tracing::warn!(%error, "hypr: display layout applied, but retiling failed");
+                tracing::warn!(%error, "hypr: display changed, but retiling failed");
             }
         }
     }
@@ -536,6 +544,7 @@ pub fn start(wm: Arc<Mutex<WindowManager>>, alt_too: bool) {
         let mut legacy = conf.clone();
         legacy.options.remove("general:dynamic_numbered_workspaces");
         legacy.display_layout_entries.clear();
+        legacy.unclosed_display_layout = false;
         if let Err(error) = load(&wm, || legacy) {
             tracing::warn!(%error, "hypr: failed to load startup configuration");
         }

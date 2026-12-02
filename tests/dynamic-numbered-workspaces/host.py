@@ -21,14 +21,21 @@ dispatch = 'hypr/dispatch.rs'
 monitor = 'monitor.rs'
 overview = 'overview.rs'
 ipc = 'hypr/ipc.rs'
+display_module = src / 'hypr/display_layout.rs'
+has_display_layouts = display_module.is_file()
+has_appearance = 'impl AppearanceSlot {' in (src / ipc).read_text()
+if not has_display_layouts:
+    if sys.argv[1:2] == ['--ownership']:
+        raise SystemExit('display ownership tests require a source with hypr/display_layout.rs')
+    print('Pre-display-layout source: running common numbered-workspace cases only.', flush=True)
 source = '\n'.join([
     'use std::path::{Path, PathBuf}; use std::collections::BTreeMap;',
     'mod lua { pub fn merge(_: &std::path::Path, _: &mut super::HyprConf) { unreachable!() } }',
     'mod glob { pub fn glob(_: &str) -> Result<Vec<Result<std::path::PathBuf, ()>>, ()> { unreachable!() } }',
     'mod tracing { macro_rules! log { ($($t:tt)*) => {} } pub(crate) use log as warn; pub(crate) use log as info; pub(crate) use log as debug; pub(crate) use log as error; }',
     'use hypr::ipc;',
-    'mod display_layout { ' + (src / 'hypr/display_layout.rs').read_text() + ' }',
-    'use display_layout::PREFIX as DISPLAY_LAYOUT_PREFIX;',
+    ('mod display_layout { ' + display_module.read_text() + ' }\nuse display_layout::PREFIX as DISPLAY_LAYOUT_PREFIX;'
+     if has_display_layouts else ''),
     cut(conf, '#[derive(Debug, Clone, Default, PartialEq)]', '#[cfg(test)]'),
     cut(binds, 'const SHIFT:', 'enum Job'),
     cut(binds, 'fn mod_bits(', '/// Replaces the bind table'),
@@ -98,21 +105,26 @@ source = '\n'.join([
 def methods(file, left, right):
     return re.sub(r'^\s*#\[tracing::instrument.*\]\n', '\n', cut(file, left, right), flags=re.MULTILINE)
 
+monitor_range = (('    pub(crate) fn fresh_workspace(', '    pub fn move_container_to_workspace(') if has_display_layouts
+                 else ('    pub fn ensure_workspace_count(', '    pub fn remove_workspaces('))
+display_methods = {
+    'MONITOR_LOOKUP': cut('window_manager.rs', '    pub fn monitor_idx_from_window(', '    pub fn monitor_idx_from_current_pos(')
+        + (cut('window_manager.rs', '    fn monitor_idx_from_handle(', '    pub fn focused_workspace_idx(')
+           if '    fn monitor_idx_from_handle(' in (src / 'window_manager.rs').read_text() else ''),
+    'SWAP_METHOD': methods('window_manager.rs', '    pub fn update_focused_workspace_by_monitor_idx(', '    pub fn swap_focused_monitor(').rstrip().removesuffix('#[tracing::instrument(skip(self))]'),
+    'RESTORE_METHOD': methods('window_manager.rs', '    pub fn apply_state(', '    pub fn reload_configuration(').rstrip().removesuffix('#[tracing::instrument]'),
+    'SET_WORKSPACE_LAYOUT': methods('window_manager.rs', '    pub fn set_workspace_layout_default(', '    pub fn set_workspace_layout_custom<').rstrip().removesuffix('#[tracing::instrument(skip(self))]'),
+} if has_display_layouts else dict.fromkeys(('MONITOR_LOOKUP', 'SWAP_METHOD', 'RESTORE_METHOD', 'SET_WORKSPACE_LAYOUT'), '')
 fixture = Path(__file__).with_name('lifecycle.rs').read_text()
 for token, body in {
     'WORKSPACE_METHODS': cut('workspace.rs', '    pub fn is_empty(', '    pub fn contains_window(')
         + cut('workspace.rs', '    pub(crate) fn member_windows(', '    pub fn visible_windows(')
-        + cut('workspace.rs', '    pub(crate) fn set_explicit_layout(', '    pub fn load_static_config(')
+        + (cut('workspace.rs', '    pub(crate) fn set_explicit_layout(', '    pub fn load_static_config(') if has_display_layouts else '')
         + cut('workspace.rs', '    pub(crate) fn layout_rule(', '    fn update_inner('),
-    'MONITOR_METHODS': (methods(monitor, '    pub(crate) fn fresh_workspace(', '    pub fn move_container_to_workspace(').rstrip().removesuffix('#[tracing::instrument(skip(self))]')
+    'MONITOR_METHODS': (methods(monitor, *monitor_range).rstrip().removesuffix('#[tracing::instrument(skip(self))]')
         + methods(monitor, '    pub(crate) fn move_container_to_workspace_from(', '    pub fn update_focused_workspace(').rstrip().removesuffix('#[tracing::instrument(skip(self))]')).replace('Workspace::default()', 'fresh_workspace()'),
-    'MONITOR_LOOKUP': cut('window_manager.rs', '    pub fn monitor_idx_from_window(', '    pub fn monitor_idx_from_current_pos(')
-        + (cut('window_manager.rs', '    fn monitor_idx_from_handle(', '    pub fn focused_workspace_idx(')
-           if '    fn monitor_idx_from_handle(' in (src / 'window_manager.rs').read_text() else ''),
     'TIDY_METHOD': cut('window_manager.rs', '    pub fn tidy_dynamic_workspaces(', '    pub fn remove_focused_workspace('),
-    'SWAP_METHOD': methods('window_manager.rs', '    pub fn update_focused_workspace_by_monitor_idx(', '    pub fn swap_focused_monitor(').rstrip().removesuffix('#[tracing::instrument(skip(self))]'),
-    'RESTORE_METHOD': methods('window_manager.rs', '    pub fn apply_state(', '    pub fn reload_configuration(').rstrip().removesuffix('#[tracing::instrument]'),
-    'SET_WORKSPACE_LAYOUT': methods('window_manager.rs', '    pub fn set_workspace_layout_default(', '    pub fn set_workspace_layout_custom<').rstrip().removesuffix('#[tracing::instrument(skip(self))]'),
+    **display_methods,
     'OVERVIEW_METHODS': cut(overview, '#[derive(Clone, Debug)]\npub struct WindowView', 'enum Job {')
         + cut(overview, '#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct WorkspaceRoute', '#[derive(Clone, Copy, Debug)]\nstruct DragSource')
         + cut(overview, 'fn accepts_drop(', 'fn select_numbered_workspace(')
@@ -125,7 +137,7 @@ for token, body in {
                           if 'fn commit_layout_edit(' in (src / overview).read_text() else ''),
     'IPC_TYPES': 'use crate::IDS_PER_MONITOR;\n' + cut(ipc, 'pub fn workspace_id(', '// ------------------------------------------------------------------------------------------------ model')
         # The JSON appearance parser is covered by the workspace-appearance fixture.
-        + cut(ipc, '#[derive(Debug, Clone, PartialEq)]\npub struct Client', 'impl AppearanceSlot {')
+        + cut(ipc, '#[derive(Debug, Clone, PartialEq)]\npub struct Client', 'impl AppearanceSlot {' if has_appearance else '#[derive(Debug, Clone, Default, PartialEq)]\npub struct Model')
         + cut(ipc, '#[derive(Debug, Clone, Default, PartialEq)]\npub struct Model', 'fn rect_of('),
     'IPC_MEMBERSHIP': cut(ipc, '    pub fn ws_name(', '    // ---------------------------------------------------------------------------------------- JSON'),
     'IPC_EVENTS': cut(ipc, 'pub fn events_between(', '// -------------------------------------------------------------------------------------------- sockets'),
@@ -151,10 +163,13 @@ after = ('    crate::apply_numbered_workspace_defaults(&mut workspace);\n'
          if 'crate::hypr::apply_numbered_workspace_defaults(&mut workspace);' in raw_default else '')
 source += '\n' + Path(__file__).with_name('config-fixture.rs').read_text().replace('FRESH_DEFAULT_FIELDS', initial + after)
 source += '\n' + new_defaults + cut(hypr_mod, 'pub fn parse_colour(', 'static ALT_TOO:')
-source += '\n' + Path(__file__).with_name('ownership.rs').read_text()
+if has_display_layouts:
+    source += '\n' + Path(__file__).with_name('ownership.rs').read_text()
 source += '\n' + cut(hypr_mod, 'static NUMBERED_WORKSPACES:', 'fn workspace_gaps(')
 source += '\n' + cut(hypr_mod, 'pub(crate) fn numbered_workspaces()', 'pub(crate) fn check_numbered_workspace_slot')
 source += '\n' + cut(hypr_mod, 'pub fn reload(wm:', '/// `komorebi --hyprland`')
+if has_display_layouts:
+    source += '\nfn startup_fixture(wm: Arc<Mutex<WindowManager>>, conf: HyprConf) {\n' + cut(hypr_mod, '    if let Err(error) = load(&wm, || conf.clone())', '    for command in &conf.exec_once') + '}\n'
 if legacy_load:
     source += '\n' + cut(hypr_mod, 'pub fn apply_layouts(', '/// Aether: windows the WM never tiles.')
 source += '\nfn load_fixture(wm: &Arc<Mutex<WindowManager>>, conf: &HyprConf) -> Result<()> { ' + (
@@ -170,8 +185,11 @@ source += '\n' + cut(hypr_mod, 'fn master_layout(', 'pub(crate) fn master_varian
                      if 'fn master_variant(' in main_text else '/// `layoutmsg` on a master workspace')
 cache = 'monitor_reconciliator/mod.rs'
 if 'fn cached_monitors_fit_numbered_workspaces(' in (src / cache).read_text():
-    cached_check = cut(cache, 'pub(crate) fn cached_monitors_fit_numbered_workspaces(', 'fn cached_ring_for_display<')
+    cached_check = cut(cache, 'pub(crate) fn cached_monitors_fit_numbered_workspaces(', 'fn cached_ring_for_display<' if has_display_layouts else 'pub fn insert_in_monitor_cache(')
     source = source.replace('CACHED_CAPACITY_BODY', cached_check)
+else:
+    source = source.replace('CACHED_CAPACITY_BODY', '')
+if has_display_layouts:
     source += '\n' + cut(cache, 'fn cached_ring_for_display<', 'pub fn insert_in_monitor_cache(')
     if 'fn refresh_live_display(' in (src / cache).read_text():
         source = source.replace('cached_ring_for_display(&cache, &manager.display_layout_inventory, &returned, scope)',
@@ -191,8 +209,6 @@ fn reconcile_fixture(wm_arc: &Mutex<WindowManager>, display_provider: impl Fn() 
     Ok(())
 }
 '''.replace('CONNECTION_BODY', connection.replace("continue 'receiver;", "break 'receiver;").replace('std::thread::sleep(std::time::Duration::from_secs(3));', ''))
-else:
-    source = source.replace('CACHED_CAPACITY_BODY', '')
 for original, adapter in {
     'super::lua::merge': 'lua::merge', 'super::ipc::IDS_PER_MONITOR': 'IDS_PER_MONITOR',
     'pub(super)': 'pub(crate)', 'super::numbered_workspaces': 'numbered_workspaces',
@@ -232,5 +248,6 @@ with tempfile.TemporaryDirectory(prefix='aether-numbered-') as tmp:
     path = Path(tmp) / 'host.rs'
     path.write_text(source)
     binary = Path(tmp) / 'host'
-    subprocess.run(['rustc', '--edition=2024', '-Awarnings', '--test', str(path), '-o', str(binary)], check=True)
+    cfg = (['--cfg', 'display_layouts'] if has_display_layouts else []) + (['--cfg', 'appearance'] if has_appearance else [])
+    subprocess.run(['rustc', '--edition=2024', '-Awarnings', *cfg, '--test', str(path), '-o', str(binary)], check=True)
     raise SystemExit(subprocess.run([str(binary), '--test-threads=1', *selector]).returncode)
