@@ -8,6 +8,7 @@
 //! valid drop sends a real window move. Windows of hidden workspaces are parked off-screen
 //! (see `park.rs`) where DWM keeps drawing them, so their thumbnails are live too.
 
+#[cfg(test)]
 use crate::DATA_DIR;
 use crate::core::DefaultLayout;
 use crate::core::Layout;
@@ -31,12 +32,10 @@ use lazy_static::lazy_static;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::io::Write;
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
-use uds_windows::UnixStream;
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::LPARAM;
@@ -100,7 +99,10 @@ use windows::Win32::UI::WindowsAndMessaging::WNDCLASSW;
 use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
 use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
 use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
-use windows::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE, WM_CAPTURECHANGED};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IDC_ARROW, LoadCursorW, SWP_NOACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE,
+};
 use windows::core::BOOL;
 use windows::core::w;
 
@@ -117,6 +119,7 @@ const HIGHLIGHT: u32 = 0x00FF_FFFF;
 pub struct WindowView {
     pub hwnd: isize,
     pub rect: Rect,
+    owner: (u32, u32),
     move_owner: Option<(u32, u32)>,
 }
 
@@ -125,7 +128,7 @@ pub struct WorkspaceView {
     pub windows: Vec<WindowView>,
     pub focused: Option<isize>,
     route: Option<WorkspaceRoute>,
-    numbered_selection: Option<WorkspaceRoute>,
+    selection: Option<WorkspaceRoute>,
 }
 
 #[derive(Clone, Debug)]
@@ -140,7 +143,7 @@ pub struct MonitorView {
 }
 
 enum Job {
-    Toggle(Vec<MonitorView>),
+    Toggle(Vec<MonitorView>, Option<(isize, (u32, u32))>),
 }
 
 enum Input {
@@ -405,22 +408,200 @@ impl WorkspaceRoute {
     }
 }
 
-fn select_numbered_workspace(route: WorkspaceRoute, window: Option<isize>) -> bool {
-    crate::hypr::ipc::with_overview_wm(|wm| {
-        let Some((m, slot)) = route.resolve_live(wm, false) else { return false };
-        if wm.process_command(SocketMessage::FocusMonitorWorkspaceNumber(m, slot), std::io::sink()).is_err() {
+fn select_workspace(
+    wm: &Mutex<WindowManager>,
+    screens: &[Screen],
+    route: WorkspaceRoute,
+    numbered: bool,
+    clicked: Option<(isize, (u32, u32))>,
+    original_card: bool,
+) -> bool {
+    // The HWNDs and their posted close/display messages belong to this thread. Do not
+    // block its pump behind a WM operation (which can itself be waiting on an HWND).
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut wm = loop {
+        if selection_cancelled() || !owns_foreground(screens) || Instant::now() >= deadline {
             return false;
         }
-        if wm.focused_monitor_idx() != m || wm.monitors()[m].focused_workspace_idx() != slot {
-            return false;
+        if let Some(wm) = wm.try_lock_for(Duration::from_millis(8)) {
+            break wm;
         }
-        if let Some(hwnd) = window
-            && wm.monitors()[m].workspaces()[slot].contains_window(hwnd)
+    };
+    if wm.is_paused
+        || crate::quit::requested()
+        || numbered != crate::hypr::numbered_workspaces()
+        || wm
+            .virtual_desktop_id
+            .as_ref()
+            .is_some_and(|id| crate::current_virtual_desktop().as_ref() != Some(id))
+    {
+        return false;
+    }
+    let Some((m, w)) = route.resolve_live(&wm, false) else {
+        return false;
+    };
+    let workspace = &wm.monitors()[m].workspaces()[w];
+    if clicked.is_some_and(|(hwnd, owner)| {
+        owner.0 == 0
+            || owner.1 == 0
+            || WindowsApi::window_thread_process_id(hwnd) != owner
+            || !workspace.contains_window(hwnd)
+    }) {
+        return false;
+    }
+    let changed = wm.focused_monitor_idx() != m || wm.monitors()[m].focused_workspace_idx() != w;
+    if !changed && original_card && clicked.is_none() {
+        return false; // ordinary dismissal hands back the original foreground (possibly unmanaged)
+    }
+    let target = clicked.or_else(|| {
+        workspace
+            .restore_focus_candidate()
+            .map(|win| (win.hwnd, WindowsApi::window_thread_process_id(win.hwnd)))
+    });
+    let empty = workspace.is_empty();
+    // No producer-side foreground sample authorizes a later WM mutation.
+    if selection_cancelled() || !owns_foreground(screens) {
+        return false;
+    }
+    if changed {
+        let offset = wm.work_area_offset;
+        if wm.monitors()[m].focused_workspace_idx() != w
+            && !switch_overview_workspace(&mut wm, m, w, screens)
         {
-            unsafe { let _ = SetForegroundWindow(HWND(hwnd as _)); }
+            return false;
+        }
+        // Both indices are live under this lock. A refused switch must never leave
+        // the monitor ring (or the focus notification) pointing at the refused route.
+        wm.focus_existing_monitor(m);
+        let monitor = &mut wm.monitors_mut()[m];
+        let hmonitor = monitor.id;
+        let wallpaper = monitor.wallpaper.clone();
+        monitor.update_workspace_globals(w, offset);
+        let workspace = &mut monitor.workspaces_mut()[w];
+        let loaded = workspace.apply_wallpaper(hmonitor, &wallpaper).and_then(|()| {
+            // Scrolling layout may itself park an offscreen tile. Do not lay out over
+            // an app that took foreground during restore or wallpaper application.
+            if !selection_cancelled() && owns_foreground(screens) {
+                workspace.update_after_overview_selection()?;
+            }
+            Ok(())
+        });
+        wm.tidy_dynamic_workspaces();
+        wm.update_known_hwnds();
+        wm.publish_selected_workspace();
+        crate::border_manager::send_notification(None);
+        crate::transparency_manager::send_notification();
+        crate::stackbar_manager::send_notification();
+        if let Err(error) = loaded {
+            tracing::warn!(%error, "could not finish loading overview selection");
+            return true; // selection already changed; never hand back the old workspace's HWND
+        }
+    }
+    // One best-effort handoff. No default activation first, no queued raise or retry.
+    let can_activate = || {
+        if selection_cancelled() || !owns_foreground(screens) {
+            return false;
+        }
+        crate::hypr::special::ordinary_focus_requested();
+        true
+    };
+    if empty && target.is_none() {
+        if let Ok(hwnd) = WindowsApi::desktop_window() && can_activate() {
+            let _ = unsafe { SetForegroundWindow(HWND(hwnd as _)) };
+        }
+    } else if let Some((hwnd, owner)) = target
+        && wm.monitors()[m].workspaces()[w].contains_window(hwnd)
+    {
+        let handed_off = handoff_if(Some((hwnd, owner)), can_activate);
+        // Retain keyboard mouse-follows-focus only for a confirmed handoff, never for
+        // an explicitly clicked thumbnail or a foreground attempt Windows refused.
+        if handed_off
+            && changed
+            && clicked.is_none()
+            && wm.mouse_follows_focus
+            && let Ok(rect) = WindowsApi::window_rect(hwnd)
+            && !selection_cancelled()
+            && WindowsApi::foreground_window().ok() == Some(hwnd)
+        {
+            let _ = WindowsApi::center_cursor_in_rect(&rect);
+        }
+    }
+    changed || !selection_cancelled()
+}
+
+fn selection_cancelled() -> bool {
+    pump();
+    INPUT.lock().iter().any(|input| matches!(input, Input::Cancel)) || crate::quit::requested()
+}
+
+/// Show the destination first; keep the old route until the outgoing hides are admitted.
+/// The overview owns the transition, so there is no second slide to finish later.
+fn switch_overview_workspace(
+    wm: &mut WindowManager,
+    m: usize,
+    to: usize,
+    screens: &[Screen],
+) -> bool {
+    let from = wm.monitors()[m].focused_workspace_idx();
+    // The WM lock keeps membership stable. An app on any already-shown workspace
+    // wins over the click; an unrelated unmanaged foreground is never activated over.
+    let incumbents: std::collections::HashSet<_> = wm.monitors().iter()
+        .filter_map(|monitor| monitor.focused_workspace())
+        .flat_map(Workspace::member_windows)
+        .map(|window| window.hwnd)
+        .collect();
+    let can_finish = || !selection_cancelled()
+        && WindowsApi::foreground_window().is_ok_and(|fg| fg != 0 && !incumbents.contains(&fg));
+    if !owns_foreground(screens) {
+        return false;
+    }
+    let mut preparing = true;
+    let mut exposed = Vec::new();
+    wm.monitors_mut()[m].workspaces_mut()[to].restore_visibility_with(|window| {
+        preparing = preparing && can_finish();
+        if preparing {
+            if window.visible_workspace_owner().is_none() {
+                exposed.push((window, WindowsApi::window_thread_process_id(window.hwnd)));
+            }
+            window.restore();
+        }
+    });
+    let mut hidden = Vec::new();
+    let finished = preparing && wm.monitors()[m].workspaces()[from].member_windows().all(|window| {
+        if let Some(owner) = window.visible_workspace_owner() {
+            // Native visibility is not a compare-and-swap with foreground. Sample
+            // immediately before admission, not once for the whole workspace.
+            if !can_finish() {
+                return false;
+            }
+            window.hide();
+            hidden.push((window, owner));
         }
         true
-    })
+    });
+    if finished && can_finish() {
+        let monitor = &mut wm.monitors_mut()[m];
+        if monitor.focus_workspace(to).is_ok() {
+            crate::animation::workspace::workspace_shown_immediately(monitor.id, to);
+            return true;
+        }
+    }
+    // No monitor selection, wallpaper, launcher epoch or published route to undo.
+    // Invert only our visibility writes, not sleeping stack members.
+    for (window, owner) in exposed {
+        // A second user choice during compensation belongs to the ordinary native
+        // foreground receiver. Never park that HWND or publish the refused click for it.
+        if WindowsApi::window_thread_process_id(window.hwnd) == owner
+            && WindowsApi::foreground_window().ok() != Some(window.hwnd)
+        {
+            window.hide();
+        }
+    }
+    for (window, owner) in hidden {
+        window.restore_for_workspace_owner(owner);
+    }
+    crate::border_manager::send_notification(None);
+    false
 }
 
 /// Apply one release under the WM lock, after revalidating both live workspace incarnations.
@@ -526,16 +707,21 @@ lazy_static! {
 
 static OVERVIEW: OnceLock<Sender<Job>> = OnceLock::new();
 
-/// Opens the overview, or closes it when it is open
-pub fn toggle(wm: &mut WindowManager) {
-    EDIT_SURFACE.lock().ready = false;
-    let snapshot = snapshot(wm);
-    let sender = OVERVIEW.get_or_init(|| {
+pub(crate) fn start(wm: Arc<Mutex<WindowManager>>) {
+    OVERVIEW.get_or_init(|| {
         let (sender, receiver) = crossbeam_channel::unbounded();
-        std::thread::spawn(move || run(receiver));
+        std::thread::spawn(move || run(receiver, wm));
         sender
     });
-    let _ = sender.send(Job::Toggle(snapshot));
+}
+
+/// Opens the overview, or closes it when it is open
+pub fn toggle(wm: &mut WindowManager) {
+    let Some(sender) = OVERVIEW.get() else { return };
+    let return_to = foreground_identity();
+    EDIT_SURFACE.lock().ready = false;
+    let snapshot = snapshot(wm);
+    let _ = sender.send(Job::Toggle(snapshot, return_to));
 }
 
 fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
@@ -563,7 +749,7 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
                 monitor.update_workspace_globals(idx, offset);
             }
             let workspace = &mut monitor.workspaces_mut()[idx];
-            let selection = if !blocked && (numbered || drop_allowed) {
+            let selection = if !blocked {
                 let identity = if numbered {
                     &mut workspace.numbered_overview_identity
                 } else {
@@ -579,7 +765,7 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
             let route = selection.filter(|_| drop_allowed);
             let projection = (!shown && route.is_some()).then(|| workspace.project_tiles());
             let mut view = workspace_view(workspace, work_area, shown, route, projection.as_deref());
-            view.numbered_selection = selection.filter(|_| numbered);
+            view.selection = selection;
             workspaces.push(view);
         }
 
@@ -629,12 +815,14 @@ fn workspace_view(
             // its actual windows pickable thumbnails, without changing resize history.
             fallback_tile(work_area, c_idx, tiles)
         };
+        let owner = WindowsApi::window_thread_process_id(window.hwnd);
         let move_owner = (route.is_some() && !container.locked && container.windows().len() == 1)
-            .then(|| WindowsApi::window_thread_process_id(window.hwnd))
+            .then_some(owner)
             .filter(|owner| owner.0 != 0 && owner.1 != 0);
         windows.push(WindowView {
             hwnd: window.hwnd,
             rect,
+            owner,
             move_owner,
         });
     }
@@ -645,6 +833,7 @@ fn workspace_view(
         windows.push(WindowView {
             hwnd: window.hwnd,
             rect: work_area,
+            owner: WindowsApi::window_thread_process_id(window.hwnd),
             move_owner: None,
         });
     }
@@ -658,6 +847,7 @@ fn workspace_view(
         windows.push(WindowView {
             hwnd: window.hwnd,
             rect,
+            owner: WindowsApi::window_thread_process_id(window.hwnd),
             move_owner: None,
         });
     }
@@ -671,7 +861,7 @@ fn workspace_view(
         windows,
         focused,
         route,
-        numbered_selection: None,
+        selection: None,
     }
 }
 
@@ -775,14 +965,6 @@ fn raw_rect(hwnd: isize) -> Option<RECT> {
     Some(r)
 }
 
-fn send(message: &SocketMessage) {
-    if let Ok(bytes) = message.as_bytes()
-        && let Ok(mut stream) = UnixStream::connect(DATA_DIR.join("komorebi.sock"))
-    {
-        let _ = stream.write_all(&bytes);
-    }
-}
-
 fn point_of(lparam: LPARAM) -> POINT {
     POINT {
         x: (lparam.0 & 0xFFFF) as i16 as i32,
@@ -792,7 +974,18 @@ fn point_of(lparam: LPARAM) -> POINT {
 
 extern "system" fn callback(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
+        WM_DESTROY if !EDIT_SURFACE.lock().screens.iter().any(|(overlay, _)| *overlay == hwnd.0 as isize) => LRESULT(0),
+        WM_CLOSE | WM_DISPLAYCHANGE | WM_DESTROY => {
+            // One window per display, one session. Never let DefWindowProc close just one
+            // HWND, leaving its peers, routing and capture waiting for input.
+            EDIT_SURFACE.lock().ready = false;
+            INPUT.lock().push(Input::Cancel);
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
+            if !EDIT_SURFACE.lock().ready {
+                return LRESULT(0);
+            }
             let point = point_of(lparam);
             unsafe {
                 let _ = SetCapture(hwnd);
@@ -945,6 +1138,7 @@ fn create_overlay(size: Rect) -> Option<isize> {
     let class = WNDCLASSW {
         hInstance: h_module.into(),
         lpszClassName: class_name,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.ok()?,
         lpfnWndProc: Some(callback),
         ..Default::default()
     };
@@ -1009,7 +1203,7 @@ struct Thumb {
     /// the visible frame inside the window (crops the invisible resize borders)
     source: RECT,
     workspace: usize,
-    hwnd: Option<isize>,
+    window: Option<(isize, (u32, u32))>,
 }
 
 struct Ghost {
@@ -1032,8 +1226,9 @@ struct Press {
 
 impl Press {
     fn new(screen: usize, view: &Screen, point: POINT) -> Self {
-        let movable = view.hit(point).and_then(|(ws, hwnd)| {
-            let hwnd = hwnd?;
+        let movable = view.hit(point).and_then(|(ws, window)| {
+            let window = window?;
+            let hwnd = window.0;
             let workspace = &view.view.workspaces[ws];
             let owner = workspace
                 .windows
@@ -1043,7 +1238,7 @@ impl Press {
             let thumb = view
                 .thumbs
                 .iter()
-                .find(|t| t.hwnd == Some(hwnd) && t.workspace == ws)?;
+                .find(|t| t.window == Some(window) && t.workspace == ws)?;
             let mut rect = thumb.presented.get();
             rect.left -= point.x;
             rect.right -= point.x;
@@ -1136,7 +1331,7 @@ fn retire_capture(hwnd: HWND) -> bool {
 
 fn clear_capture() {
     let captured = CAPTURED.lock().take();
-    if captured.is_some() {
+    if captured.is_some_and(|(overlay, ..)| unsafe { GetCapture() }.0 as isize == overlay) {
         let _ = unsafe { ReleaseCapture() };
     }
 }
@@ -1179,9 +1374,9 @@ impl Screen {
         let mut thumbs = vec![];
         // the wallpaper behind everything, over the whole monitor (like niri): dims a little when zoomed out
         if let Some(wallpaper) = crate::animation::workspace::wallpaper_for(view.size)
+            && let Some(raw) = raw_rect(wallpaper)
             && let Ok(id) =
                 unsafe { DwmRegisterThumbnail(HWND(overlay as _), HWND(wallpaper as _)) }
-            && let Some(raw) = raw_rect(wallpaper)
         {
             thumbs.push(Thumb {
                 presented: Default::default(),
@@ -1199,15 +1394,15 @@ impl Screen {
                     bottom: view.size.top - raw.top + h,
                 },
                 workspace: BACKDROP,
-                hwnd: None,
+                window: None,
             });
         }
         for (ws_idx, workspace) in view.workspaces.iter().enumerate() {
             // the wallpaper behind each workspace
             if let Some(wallpaper) = crate::animation::workspace::wallpaper_for(wa)
+                && let Some(raw) = raw_rect(wallpaper)
                 && let Ok(id) =
                     unsafe { DwmRegisterThumbnail(HWND(overlay as _), HWND(wallpaper as _)) }
-                && let Some(raw) = raw_rect(wallpaper)
             {
                 thumbs.push(Thumb {
                     presented: Default::default(),
@@ -1225,7 +1420,7 @@ impl Screen {
                         bottom: wa.top - raw.top + wa.bottom,
                     },
                     workspace: ws_idx,
-                    hwnd: None,
+                    window: None,
                 });
             }
 
@@ -1282,15 +1477,15 @@ impl Screen {
                     bottom: f.top - raw.top + f.bottom,
                 },
                 workspace: ws_idx,
-                hwnd: Some(window.hwnd),
+                window: Some((window.hwnd, window.owner)),
             });
         }
     }
 
     fn refresh_card(&mut self, tile: usize, mut workspace: WorkspaceView) {
-        workspace.numbered_selection = self.view.workspaces[tile].numbered_selection;
+        workspace.selection = self.view.workspaces[tile].selection;
         self.thumbs.retain(|thumb| {
-            let keep = thumb.workspace != tile || thumb.hwnd.is_none();
+            let keep = thumb.workspace != tile || thumb.window.is_none();
             if !keep {
                 let _ = unsafe { DwmUnregisterThumbnail(thumb.id) };
             }
@@ -1454,17 +1649,17 @@ impl Screen {
     }
 
     /// (workspace, window) under a point of the overlay, when zoomed out
-    fn hit(&self, point: POINT) -> Option<(usize, Option<isize>)> {
+    fn hit(&self, point: POINT) -> Option<(usize, Option<(isize, (u32, u32))>)> {
         let ws = self.painted_tile_at(point)?;
         // Match the submitted rectangles and registration order, not a second
         // rounded inverse transform. An ineligible topmost window still occludes.
         let window = self.thumbs.iter().rev().find_map(|thumb| {
-            let hwnd = thumb.hwnd?;
+            let window = thumb.window?;
             let r = thumb.presented.get();
             (thumb.workspace == ws
                 && (r.left..r.right).contains(&point.x)
                 && (r.top..r.bottom).contains(&point.y))
-            .then_some(hwnd)
+            .then_some(window)
         });
         Some((ws, window))
     }
@@ -1474,13 +1669,11 @@ impl Screen {
             let _ = unsafe { DwmUnregisterThumbnail(thumb.id) };
         }
         PAINT.lock().remove(&self.overlay);
+        EDIT_SURFACE.lock().screens.retain(|(overlay, _)| *overlay != self.overlay);
+        // DestroyWindow synchronously re-enters the WndProc. The hook no longer owns this HWND.
         unsafe {
             let _ = DestroyWindow(HWND(self.overlay as _));
         }
-        EDIT_SURFACE
-            .lock()
-            .screens
-            .retain(|(overlay, _)| *overlay != self.overlay);
     }
 }
 
@@ -1563,12 +1756,50 @@ fn hand_off_foreground(screens: &[Screen], previous: Option<isize>, grabbed: isi
     false
 }
 
-fn run(receiver: Receiver<Job>) {
+fn foreground_identity() -> Option<(isize, (u32, u32))> {
+    let hwnd = WindowsApi::foreground_window().ok()?;
+    let owner = WindowsApi::window_thread_process_id(hwnd);
+    (owner.0 != 0 && owner.1 != 0).then_some((hwnd, owner))
+}
+
+fn owns_foreground(screens: &[Screen]) -> bool {
+    WindowsApi::foreground_window()
+        .ok()
+        .is_some_and(|hwnd| screens.iter().any(|s| s.overlay == hwnd))
+}
+
+// Activation is best-effort. Never retry after teardown or unlock/attach another input thread.
+fn restore_if_owned(screens: &[Screen], target: Option<(isize, (u32, u32))>) -> bool {
+    handoff_if(target, || owns_foreground(screens))
+}
+
+fn handoff_if(
+    target: Option<(isize, (u32, u32))>,
+    allowed: impl FnOnce() -> bool,
+) -> bool {
+    if let Some((hwnd, owner)) = target
+        && !crate::park::is_parked(hwnd)
+        && (crate::Window { hwnd }).visible_workspace_owner() == Some(owner)
+        && allowed()
+        && WindowsApi::window_thread_process_id(hwnd) == owner
+    {
+        return unsafe { SetForegroundWindow(HWND(hwnd as _)) }.as_bool();
+    }
+    false
+}
+
+fn run(receiver: Receiver<Job>, wm: Arc<Mutex<WindowManager>>) {
     while let Ok(job) = receiver.recv() {
-        let Job::Toggle(views) = job;
-        let previous = WindowsApi::foreground_window().ok();
+        let Job::Toggle(views, return_to) = job;
+        INPUT.lock().clear();
+        let expected_screens = views.len();
+        let previous = return_to.map(|(hwnd, _)| hwnd);
         let mut screens: Vec<Screen> = views.into_iter().filter_map(Screen::new).collect();
-        if screens.is_empty() {
+        if screens.is_empty() || screens.len() != expected_screens {
+            // Do not compact the snapshot: legacy card indices identify monitor slots.
+            for screen in screens {
+                screen.destroy();
+            }
             continue;
         }
 
@@ -1592,43 +1823,58 @@ fn run(receiver: Receiver<Job>) {
         }
 
         // show at e = 0 (identical to the screen), then zoom out
+        let mut shown = true;
         for screen in &screens {
             screen.place(0.0);
             unsafe {
-                let _ = SetWindowPos(
+                shown &= SetWindowPos(
                     HWND(screen.overlay as _),
                     Some(HWND_TOPMOST),
                     screen.view.size.left,
                     screen.view.size.top,
                     screen.view.size.right,
                     screen.view.size.bottom,
-                    SWP_SHOWWINDOW,
-                );
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                )
+                .is_ok();
             }
         }
         let keys = screens
             .iter()
             .find(|s| s.view.focused)
             .map_or(screens[0].overlay, |s| s.overlay);
-        unsafe {
-            let _ = SetForegroundWindow(HWND(keys as _));
+        // Showing the other topmost windows is presentation, not a request for keyboard focus.
+        // Do not open over a different app selected while thumbnails were being prepared.
+        if shown && return_to.is_some() && return_to == foreground_identity()
+            && !INPUT.lock().iter().any(|input| matches!(input, Input::Cancel))
+        {
+            let _ = unsafe { SetForegroundWindow(HWND(keys as _)) };
         }
-        animate(&screens, true);
-        clear_capture();
-        INPUT.lock().clear();
-        EDIT_SURFACE.lock().ready = true;
+        if shown && owns_foreground(&screens) {
+            animate(&screens, true);
+        }
+        // Preserve dismissal during the opening animation. Other input starts at rest.
+        INPUT.lock().retain(|event| matches!(event, Input::Cancel));
+        EDIT_SURFACE.lock().ready = shown && owns_foreground(&screens) && INPUT.lock().is_empty();
 
         // wait for a choice
-        let mut chosen: Option<(usize, usize, Option<isize>)> = None;
+        let mut chosen = None;
         let mut press: Option<Press> = None;
         let mut intent = None;
         let mut edits = VecDeque::<(Arc<Mutex<WindowManager>>, EditTarget, LayoutEdit)>::new();
         'wait: loop {
             pump();
-            if receiver.try_recv().is_ok() {
-                break 'wait; // the overview key again: back where we were
+            if !matches!(receiver.try_recv(), Err(crossbeam_channel::TryRecvError::Empty))
+                || !shown || !owns_foreground(&screens)
+            {
+                break 'wait;
             }
             let inputs = std::mem::take(&mut *INPUT.lock());
+            // A monitor change/close supersedes hit tests against the old surfaces,
+            // even when those input messages happened to arrive in the same pump.
+            if inputs.iter().any(|input| matches!(input, Input::Cancel)) {
+                break 'wait;
+            }
             for input in inputs {
                 match input {
                     Input::Cancel => break 'wait,
@@ -1786,31 +2032,46 @@ fn run(receiver: Receiver<Job>) {
             continue;
         }
 
-        // switch underneath the overlay, then zoom into the chosen workspace
-        if let Some((m, card, window)) = chosen {
-            if screens[m].view.numbered {
-                if screens[m].view.workspaces[card].numbered_selection.is_some_and(|route| select_numbered_workspace(route, window)) {
-                    screens[m].zoom_into = card;
-                }
-                chosen = None; // the validated route already handled foreground
-            } else if !crate::hypr::numbered_workspaces() {
-                send(&SocketMessage::FocusMonitorWorkspaceNumber(m, card));
-                screens[m].zoom_into = card;
-            } else {
-                chosen = None;
-            }
+        // A rejected selection is a dismissal. Keep the overlays alive through the actual
+        // WM decision; a queued command or a successful socket write is not a handoff.
+        let selection = chosen.and_then(|(m, card, window)| {
+            let screen = screens.get_mut(m)?;
+            let route = screen.view.workspaces.get(card)?.selection?;
+            let original_card = screen.view.focused && screen.view.focused_workspace == card;
+            screen.zoom_into = card;
+            Some((route, screen.view.numbered, window, original_card))
+        });
+        if owns_foreground(&screens) {
+            animate(&screens, false);
         }
-        animate(&screens, false);
-        if let Some((_, _, Some(hwnd))) = chosen {
-            unsafe {
-                let _ = SetForegroundWindow(HWND(hwnd as _));
-            }
+        if !selection.is_some_and(|(route, numbered, clicked, original_card)| {
+            !selection_cancelled()
+                && select_workspace(&wm, &screens, route, numbered, clicked, original_card)
+        }) {
+            restore_if_owned(&screens, return_to);
         }
         for screen in screens.drain(..) {
             screen.destroy();
         }
         // toggles which came in while it was closing
         while receiver.try_recv().is_ok() {}
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod cursor_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{GCLP_HCURSOR, GetClassLongPtrW};
+
+    #[test]
+    fn hidden_overview_class_owns_the_shared_system_arrow() {
+        let hwnd = HWND(create_overlay(Rect { left: 0, top: 0, right: 32, bottom: 32 })
+            .expect("create hidden overview") as _);
+        unsafe {
+            let actual = GetClassLongPtrW(hwnd, GCLP_HCURSOR);
+            DestroyWindow(hwnd).expect("retire hidden overview");
+            assert_eq!(actual, LoadCursorW(None, IDC_ARROW).unwrap().0 as usize);
+        }
     }
 }
 
@@ -2420,7 +2681,7 @@ mod drop_tests {
             windows: vec![],
             focused: None,
             route: Some(route),
-            numbered_selection: None,
+            selection: None,
         };
         let screen = Screen {
             overlay: -7,

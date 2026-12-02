@@ -36,7 +36,7 @@ native_tests = ov[ov.index('mod edit_tests {'):]
 parts = {
     'OVERVIEW': cut(ov, '#[derive(Clone, Debug)]\npub struct WindowView', 'enum Job')
     + cut(ov, '/// Only resolved keyboard bindings', '#[derive(Clone, Copy, Debug)]\nstruct DragSource')
-    + cut(ov, 'fn accepts_drop(', 'fn select_numbered_workspace(')
+    + cut(ov, 'fn accepts_drop(', 'fn select_workspace(')
     + cut(ov, 'fn snapshot(', '/// frame (no invisible resize borders)'),
     'KEY_ADMISSION': cut(binds, 'fn route_overview_layout(', 'fn inject_mask('),
     'KEY_HOOK': cut(binds, 'fn modifier_bit(', '/// Hyprland key name')

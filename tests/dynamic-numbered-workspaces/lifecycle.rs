@@ -279,7 +279,7 @@ fn alt_pick_omits_holes_and_uses_an_exact_monitor_and_workspace_incarnation() {
     let views = snapshot(&mut wm);
     assert_eq!(views[1].workspaces.len(), 1);
     assert_eq!(views[1].focused_workspace, 0); // card position is not workspace number
-    let route = views[1].workspaces[0].numbered_selection.unwrap();
+    let route = views[1].workspaces[0].selection.unwrap();
     assert_eq!(route.resolve_live(&wm, false), Some((1, 8)));
     assert_eq!(route.resolve(&wm), Some((1, 8)));
     let old = ipc_model::project(&wm);
@@ -298,7 +298,7 @@ fn alt_pick_omits_holes_and_uses_an_exact_monitor_and_workspace_incarnation() {
     assert!(events.contains(&"createworkspacev2>>20,20".into()));
     focus(&mut wm, 0x39).unwrap();
     let new_views = snapshot(&mut wm);
-    let new_route = new_views[1].workspaces[0].numbered_selection.unwrap();
+    let new_route = new_views[1].workspaces[0].selection.unwrap();
     assert_ne!(route, new_route);
     assert_eq!(route.resolve_live(&wm, false), None);
     assert_eq!(route.resolve(&wm), None);
