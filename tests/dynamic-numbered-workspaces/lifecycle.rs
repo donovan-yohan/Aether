@@ -24,30 +24,61 @@ impl<T> Ring<T> {
 #[derive(Clone, Default)]
 struct Container { windows: Ring<Window>, locked: bool }
 impl Container {
-    fn focused_window(&self) -> Option<&Window> { self.windows.entries.front() }
+    fn focused_window(&self) -> Option<&Window> { self.windows.entries.get(self.focused_window_idx()) }
     fn windows(&self) -> &VecDeque<Window> { &self.windows.entries }
+    fn windows_mut(&mut self) -> &mut VecDeque<Window> { &mut self.windows.entries }
+    fn focused_window_idx(&self) -> usize { self.windows.focused }
+    fn focus_window(&mut self, slot: usize) { self.windows.focus(slot); }
     fn restore(&mut self) { unreachable!("not a native restoration fixture") }
 }
 #[derive(Clone, Copy, Default)]
 struct Window { hwnd: isize }
-impl Window { fn restore(&mut self) { unreachable!("not a native restoration fixture") } }
+impl Window {
+    fn restore(&mut self) { unreachable!("not a native restoration fixture") }
+    fn exe(&self) -> Result<()> {
+        if self.hwnd < 0 { Err("unreadable synthetic HWND".into()) } else { Ok(()) }
+    }
+    fn is_focused(&self) -> bool { false }
+    fn minimize(&self) { unreachable!("fixture has no native foreground window") }
+}
 #[derive(Clone, Default)]
 enum WorkspaceLayer { #[default] Tiling, Floating }
 #[derive(Clone, Default)]
+struct WorkspaceConfig { workspace_rules: Option<Vec<()>>, initial_workspace_rules: Option<Vec<()>> }
+#[derive(Clone, Default)]
 struct Workspace {
-    name: Option<String>, workspace_config: Option<()>, numbered_persistent: bool,
+    name: Option<String>, workspace_config: Option<WorkspaceConfig>, numbered_persistent: bool,
     numbered_overview_identity: WorkspaceRouteIdentity, drag_route_identity: WorkspaceRouteIdentity,
+    placement_identity: WorkspaceRouteIdentity,
     containers: Ring<Container>, floating_windows: Ring<Window>,
     monocle_container: Option<Container>, maximized_window: Option<Window>,
     monocle_container_restore_idx: Option<usize>, maximized_window_restore_idx: Option<usize>,
     latest_layout: Vec<Rect>, resize_dimensions: Vec<Option<Rect>>, layer: WorkspaceLayer,
     preselected_container_idx: Option<usize>, promotion_swap_container_idx: Option<usize>,
     tile: bool, launcher_owned: bool,
-    layout: core::Layout, layout_options: Option<core::LayoutOptions>,
+    layout: core::Layout, layout_options: Option<core::LayoutOptions>, layout_rules: Vec<(usize, core::Layout)>,
+    #[cfg(display_layouts)]
+    layout_source: display_layout::WorkspaceLayoutSource,
+    layout_base: Option<core::Layout>,
+    layout_options_rules: Vec<(usize, core::LayoutOptions)>,
+    layout_defaults_cache: HashMap<DefaultLayout, core::LayoutOptions>,
+    layout_flip: Option<bool>,
+    preserve_layout_base: bool,
+    layout_retiles: usize, topology_updates: usize,
     workspace_padding: Option<i32>, container_padding: Option<i32>,
 }
 impl Workspace {
     WORKSPACE_METHODS
+    WORKSPACE_UPDATE_METHODS
+    fn update_inner(&mut self, _: bool, _: Option<&mut Vec<Option<Rect>>>, preserve_resize: bool) -> Result<()> {
+        self.apply_layout_rules();
+        if preserve_resize { self.layout_retiles += 1; fixture_display_placement(self)?; }
+        Ok(())
+    }
+    fn focused_container_idx(&self) -> usize { self.containers.focused }
+    fn focus_container(&mut self, slot: usize) { self.containers.focus(slot); }
+    fn remove_container(&mut self, slot: usize) { self.containers_mut().remove(slot); }
+    fn remove_container_by_idx(&mut self, slot: usize) { self.remove_container(slot); }
     // This fixture checks card membership and incarnation, not tile geometry.
     fn project_tiles(&self) -> Vec<Option<Rect>> {
         self.containers().iter().enumerate().map(|(index, _)| self.latest_layout.get(index).copied()).collect()
@@ -58,7 +89,7 @@ impl Workspace {
     fn floating_windows_mut(&mut self) -> &mut VecDeque<Window> { &mut self.floating_windows.entries }
     fn remove_focused_container(&mut self) -> Option<Container> { self.containers.entries.pop_front() }
     fn add_container_to_back(&mut self, container: Container) { self.containers.entries.push_back(container); }
-    fn focused_container(&self) -> Option<&Container> { self.containers.entries.front() }
+    fn focused_container(&self) -> Option<&Container> { self.containers.entries.get(self.focused_container_idx()) }
     fn reintegrate_monocle_container(&mut self) -> Result<()> { unreachable!() }
     fn cancel_preselect(&mut self) {
         if let Some(slot) = self.preselected_container_idx.take() { self.containers.entries.remove(slot); }
@@ -73,26 +104,72 @@ impl DesktopReveal {
 #[derive(Clone, Default)]
 struct Monitor {
     id: isize, workspaces: Ring<Workspace>, desktop_reveal: DesktopReveal,
+    name: String, device: String, device_id: String, serial_number_id: Option<String>,
+    display_layout_default: Option<DefaultLayout>,
+    #[cfg(display_layouts)]
+    startup_preference_serial: Option<String>,
+    work_area_offset: Option<Rect>, window_based_work_area_offset: Option<Rect>, window_based_work_area_offset_limit: usize,
     work_area_size: Rect, size: Rect,
     last_focused_workspace: Option<usize>, workspace_names: HashMap<usize, String>,
+    container_padding: Option<i32>, workspace_padding: Option<i32>, wallpaper: Option<()>, floating_layer_behaviour: (),
 }
 struct OperationDirection;
 impl Monitor {
     MONITOR_METHODS
+    fn placeholder() -> Self { Self { name: "PLACEHOLDER".into(), ..Self::default() } }
     fn update_workspace_globals(&mut self, _: usize, _: Option<Rect>) {}
+    fn update_workspaces_globals(&mut self, _: Option<Rect>) {}
+    fn update_focused_workspace(&mut self, _: Option<Rect>) -> Result<()> {
+        #[cfg(display_layouts)]
+        PLACE_ATTEMPTS.lock().push(self.id);
+        #[cfg(display_layouts)]
+        if FAIL_PLACE_ON.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return Err("synthetic native placement failure".into());
+        }
+        if let Some(workspace) = self.focused_workspace_mut() { workspace.topology_updates += 1; workspace.update()?; }
+        Ok(())
+    }
+    #[cfg(display_layouts)]
+    fn load_focused_workspace(&mut self, _: bool) -> Result<()> {
+        FOCUS_LOADS.lock().push((self.id, true));
+        if FAIL_FOCUS_LOAD_ON.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return Err("synthetic native load failure".into());
+        }
+        Ok(())
+    }
+    #[cfg(display_layouts)]
+    fn load_focused_workspace_passively(&mut self) -> Result<()> { FOCUS_LOADS.lock().push((self.id, false)); Ok(()) }
+
     fn workspaces(&self) -> &VecDeque<Workspace> { &self.workspaces.entries }
     fn workspaces_mut(&mut self) -> &mut VecDeque<Workspace> { &mut self.workspaces.entries }
     fn focused_workspace_idx(&self) -> usize { self.workspaces.focused }
     fn focused_workspace_mut(&mut self) -> Option<&mut Workspace> { self.workspaces.entries.get_mut(self.workspaces.focused) }
     fn add_container_with_direction(&mut self, _: Container, _: Option<usize>, _: OperationDirection) -> Result<()> { unreachable!() }
 }
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
-struct WindowManager { monitors: Ring<Monitor>, is_paused: bool, work_area_offset: Option<Rect> }
+struct WindowManager {
+    monitors: Ring<Monitor>, is_paused: bool, work_area_offset: Option<Rect>,
+    #[cfg(display_layouts)]
+    display_layout_rules: display_layout::Rules,
+    #[cfg(display_layouts)]
+    display_layout_inventory: Vec<display_layout::Identity>,
+    known_hwnds: HashMap<isize, (usize, usize)>, mouse_follows_focus: bool, monitor_usr_idx_map: HashMap<usize, usize>,
+}
 impl WindowManager { fn monitors(&self) -> &VecDeque<Monitor> { &self.monitors.entries } }
 impl WindowManager {
     TIDY_METHOD
+    MONITOR_LOOKUP
+    SWAP_METHOD
+    RESTORE_METHOD
+    SET_WORKSPACE_LAYOUT
     fn monitors_mut(&mut self) -> &mut VecDeque<Monitor> { &mut self.monitors.entries }
+    fn focused_monitor_idx(&self) -> usize { self.monitors.focused_idx() }
+    fn focused_workspace_idx(&self) -> Result<usize> { self.monitors().get(self.focused_monitor_idx()).map(Monitor::focused_workspace_idx).ok_or_eyre("no monitor") }
+    fn focus_monitor(&mut self, idx: usize) -> Result<()> { self.monitors.focus(idx); Ok(()) }
+    fn focus_workspace(&mut self, idx: usize) -> Result<()> { let m = self.focused_monitor_idx(); self.monitors_mut()[m].focus_workspace(idx) }
+    #[cfg(display_layouts)]
+    fn update_focused_workspace(&mut self, _: bool, _: bool) -> Result<()> { self.update_focused_workspace_by_monitor_idx(self.focused_monitor_idx()) }
 }
 static DYNAMIC_WORKSPACES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 mod desktop_reveal { pub fn note_app_input() {} pub fn route_changed() {} }
@@ -118,6 +195,7 @@ mod hypr {
 struct WindowsApi;
 impl WindowsApi {
     fn foreground_window() -> Result<isize> { unreachable!("fixture uses an exact selected HWND") }
+    #[cfg(not(display_layouts))]
     fn window_thread_process_id(_: isize) -> (u32, u32) { (1, 2) }
 }
 fn frame(_: isize) -> Option<Rect> { None }
@@ -127,7 +205,14 @@ OVERVIEW_METHODS
 OVERVIEW_FALLBACK
 
 fn fixture() -> WindowManager {
-    let mut wm = WindowManager { monitors: Ring::default(), is_paused: false, work_area_offset: None };
+    let mut wm = WindowManager {
+        monitors: Ring::default(), is_paused: false, work_area_offset: None,
+        #[cfg(display_layouts)]
+        display_layout_rules: Default::default(),
+        #[cfg(display_layouts)]
+        display_layout_inventory: vec![],
+        known_hwnds: HashMap::new(), mouse_follows_focus: false, monitor_usr_idx_map: HashMap::new(),
+    };
     for id in [11, 22] {
         let mut monitor = Monitor { id, ..Default::default() };
         monitor.ensure_workspace_count(1);
@@ -157,6 +242,8 @@ mod ipc_model {
             focused_workspace: monitor.focused_workspace_idx(),
             workspace_names: monitor.workspaces().iter().map(|w| w.name.clone()).collect(),
             numbered_slots: Some((0..monitor.workspaces().len()).filter(|&slot| monitor.shows_numbered_workspace(m, slot)).collect()),
+            #[cfg(appearance)]
+            appearance: None,
         }).collect();
         Model { monitors, focused_monitor: wm.monitors.focused_idx(), ..Default::default() }
     }
@@ -238,7 +325,7 @@ fn retention_distinguishes_configured_occupied_and_native_owned_slots() {
     ws[1].monocle_container = Some(tile);
     ws[2].maximized_window = Some(Window { hwnd: 1 });
     ws[3].name = Some("named".into());
-    ws[4].workspace_config = Some(());
+    ws[4].workspace_config = Some(WorkspaceConfig::default());
     ws[5].numbered_persistent = true;
     ws[7].launcher_owned = true;
     ws[7].latest_layout.push(Rect::default());

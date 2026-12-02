@@ -24,6 +24,7 @@ Item {
     }
 
     property string source: Wallpapers.current
+    readonly property bool ready: !source || live.ready
     property ShaderEffectSource currentCapture: capture1
     property real transitionProgress: 1
     property string pending: ""            // waits for the running transition to finish

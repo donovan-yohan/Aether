@@ -10,6 +10,17 @@ mod numbered_schedule {
     }
 
     #[test]
+    fn fresh_launcher_workspace_uses_target_monitor_constructor() {
+        let mut wm = schedule::setup();
+        wm.monitors_mut()[0].scoped_layout = Some("rows");
+        wm.monitors_mut()[1].scoped_layout = Some("scrolling");
+        let lease = prod::try_reserve(&mut wm, 1).expect("launcher rejected ample space");
+        assert_eq!(wm.monitors()[0].workspaces().len(), 1);
+        assert_eq!(wm.monitors()[1].workspaces()[1].scoped_layout, Some("scrolling"));
+        assert!(prod::decide_release(&Shared(RefCell::new(wm)), lease));
+    }
+
+    #[test]
     fn launcher_reuses_an_interior_hole_without_renumbering_or_stealing_previous() {
         let mut wm = ten_then_one();
         CONFIGURED.set(Some(workspace_id(0, 1)));

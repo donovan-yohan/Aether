@@ -20,6 +20,7 @@
 #include <qtimer.h>
 #include <qtmetamacros.h>
 #include <qtypes.h>
+#include <qvariant.h>
 
 #include "../../core/model.hpp"
 #include "../../core/qmlscreen.hpp"
@@ -95,6 +96,7 @@ public:
 	// active workspaces and the workspace of each window come from it (j/monitors, j/workspaces, j/clients,
 	// refreshed on its events) instead of this emulation - so every shell sees the WM's real state
 	[[nodiscard]] bool wmMode() const { return this->mWmMode; }
+	[[nodiscard]] QVariantList appearanceMonitors() const { return this->mAppearanceMonitors; }
 	[[nodiscard]] QBindable<quint32> bindableWmVersion() const { return &this->bWmVersion; }
 	// No client row is different from a known client whose workspace is not resolved yet.
 	[[nodiscard]] std::optional<HyprlandWorkspace*> wmWorkspaceForAddress(quint64 address) const;
@@ -131,6 +133,7 @@ signals:
 	void focusedMonitorChanged();
 	void focusedWorkspaceChanged();
 	void activeToplevelChanged();
+	void appearanceMonitorsChanged();
 
 	void dispatchGlobal(const QString& name);
 
@@ -181,14 +184,22 @@ private:
 	// Hyprland window manager link (see wmMode)
 	void wmConnect();
 	void wmReadEvents();
+	void scheduleWmRefresh();
 	void wmRefresh();
-	void wmApply(const QByteArray& monitors, const QByteArray& workspaces, const QByteArray& clients);
+	[[nodiscard]] bool wmApply(const QByteArray& monitors, const QByteArray& workspaces, const QByteArray& clients);
 	void wmLeave();
+	void publishAppearance(QVariantList rows);
+	void invalidateWmAppearance();
+	QVariantList mAppearanceMonitors;
+	quint64 wmConnectionEpoch = 0;
+	quint64 appearanceRevision = 0;
+	quint64 wmModelRevision = 0;
 	QLocalSocket* wmSocket = nullptr;
 	QString wmEventPath;
 	std::wstring wmRequestPipe;
 	QTimer wmReconnectTimer;
 	QTimer wmRefreshTimer;
+	int wmRefreshDelay = 25;
 	bool mWmMode = false;
 	bool wmRefreshing = false;
 	bool wmRefreshAgain = false;

@@ -1,0 +1,110 @@
+// Test facade for the exact wmRequest body extracted by wm_refresh_host.py.
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <utility>
+
+using qint64 = long long;
+using BOOL = int;
+using DWORD = unsigned long;
+using ULONG = unsigned long;
+using HANDLE = void*;
+struct QByteArray : std::string {
+    using std::string::string;
+    const char* constData() const { return data(); }
+};
+constexpr BOOL TRUE = 1, FALSE = 0;
+[[maybe_unused]] constexpr DWORD ERROR_SUCCESS = 0, ERROR_IO_PENDING = 997, ERROR_IO_INCOMPLETE = 996, WAIT_TIMEOUT = 258;
+[[maybe_unused]] constexpr DWORD ERROR_BROKEN_PIPE = 109, ERROR_PIPE_NOT_CONNECTED = 233;
+constexpr DWORD GENERIC_READ = 1, GENERIC_WRITE = 2, OPEN_EXISTING = 3;
+[[maybe_unused]] constexpr DWORD FILE_FLAG_OVERLAPPED = 4, SECURITY_SQOS_PRESENT = 8, SECURITY_IDENTIFICATION = 16;
+static HANDLE const INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(-1);
+struct OVERLAPPED { HANDLE hEvent = nullptr; };
+static int elapsed = 0;
+struct QElapsedTimer {
+    void start() {}
+    qint64 elapsed() const { return ::elapsed; }
+};
+template<class F> struct Guard { F close; ~Guard() { close(); } };
+[[maybe_unused]] constexpr auto qScopeGuard = []<class F>(F close) { return Guard<F>{close}; };
+static int pipeId, eventId;
+static bool available = true, timeout = false, pending = false, cancelled = false;
+static int reads, writes, reaps, closes;
+static DWORD lastError = ERROR_SUCCESS;
+static ULONG serverPid = 9;
+static BOOL WaitNamedPipeW(const wchar_t*, DWORD) { return available; }
+static HANDLE CreateFileW(const wchar_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE) { return &pipeId; }
+[[maybe_unused]] static HANDLE CreateEventW(void*, BOOL, BOOL, const wchar_t*) { return &eventId; }
+static BOOL GetNamedPipeServerProcessId(HANDLE handle, ULONG* pid) {
+    assert(handle == &pipeId);
+    *pid = serverPid;
+    return TRUE;
+}
+static BOOL CloseHandle(HANDLE handle) { assert(!pending && (handle == &pipeId || handle == &eventId)); ++closes; return TRUE; }
+static BOOL WriteFile(HANDLE, const void*, DWORD bytes, DWORD* done, OVERLAPPED* operation) {
+    if (operation) assert(operation->hEvent == &eventId);
+    *done = bytes; ++writes; return TRUE;
+}
+static BOOL ReadFile(HANDLE, void* buffer, DWORD size, DWORD* done, OVERLAPPED* operation) {
+    if (operation) assert(operation->hEvent == &eventId);
+    assert(size >= 2 && !pending);
+    if (++reads == 1) {
+        std::memcpy(buffer, "[]", 2); // recoverable complete bytes, but not a receipt until clean EOF
+        *done = 2;
+        return TRUE;
+    }
+    *done = 0;
+    if (timeout && operation) {
+        pending = true;
+        lastError = ERROR_IO_PENDING;
+    } else {
+        lastError = timeout ? WAIT_TIMEOUT : ERROR_BROKEN_PIPE;
+    }
+    return FALSE;
+}
+[[maybe_unused]] static DWORD GetLastError() { return lastError; }
+[[maybe_unused]] static BOOL GetOverlappedResultEx(HANDLE, OVERLAPPED*, DWORD*, DWORD wait, BOOL alertable) {
+    assert(pending && !cancelled && wait == 500 && !alertable);
+    elapsed = 500;
+    lastError = WAIT_TIMEOUT;
+    return FALSE;
+}
+[[maybe_unused]] static BOOL CancelIoEx(HANDLE, OVERLAPPED*) {
+    assert(pending && !cancelled);
+    cancelled = true;
+    return TRUE;
+}
+[[maybe_unused]] static BOOL GetOverlappedResult(HANDLE, OVERLAPPED*, DWORD*, BOOL wait) {
+    assert(pending && cancelled && wait);
+    pending = false;
+    ++reaps;
+    return FALSE;
+}
+
+// EXTRACT_WM_REQUEST_HERE
+
+int main() {
+    bool foreign = false;
+    const auto request = [&]() {
+#ifdef V1
+        ULONG pid = 0;
+        auto result = wmRequest(L"fixture", "j/monitors", &pid);
+        foreign = pid != 0 && pid != 9;
+        return result;
+#else
+        return wmRequest(L"fixture", "j/monitors", 9, &foreign);
+#endif
+    };
+    available = false;
+    assert(request().empty() && !foreign && writes == 0 && closes == 0);
+    available = true;
+    timeout = true;
+    assert(request().empty() && !foreign && writes == 1 && reaps == 1 && closes == 2);
+    timeout = false; reads = elapsed = 0;
+    assert(request() == "[]" && !foreign && writes == 2 && closes == 4);
+    serverPid = 11; reads = 0;
+    assert(request().empty() && foreign && writes == 2 && reads == 0 && closes == 5);
+    std::cout << "PASS transport: timeout discards partial bytes and reaps; next reply reads through EOF; wrong PID receives no write\n";
+}

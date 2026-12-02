@@ -35,6 +35,12 @@ pub struct Monitor {
     pub device: String,
     pub device_id: String,
     pub serial_number_id: Option<String>,
+    // Only a legacy configuration hint from an incomplete startup enumeration.
+    // Never serialize it or use it to prove ring, route or layout ownership.
+    #[serde(skip)]
+    pub(crate) startup_preference_serial: Option<String>,
+    #[serde(skip)]
+    pub(crate) display_layout_default: Option<DefaultLayout>,
     pub size: Rect,
     pub work_area_size: Rect,
     pub work_area_offset: Option<Rect>,
@@ -95,6 +101,8 @@ pub fn new(
         device,
         device_id,
         serial_number_id,
+        startup_preference_serial: None,
+        display_layout_default: None,
         size,
         work_area_size,
         work_area_offset: None,
@@ -108,6 +116,24 @@ pub fn new(
         workspace_padding: None,
         wallpaper: None,
         floating_layer_behaviour: None,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DisplayPreferenceMatch {
+    Observed,
+    StartupOnly,
+}
+
+impl Monitor {
+    pub(crate) fn display_preference_match(&self, id: &str) -> Option<DisplayPreferenceMatch> {
+        if self.device_id == id || self.serial_number_id.as_deref() == Some(id) {
+            Some(DisplayPreferenceMatch::Observed)
+        } else if self.startup_preference_serial.as_deref() == Some(id) {
+            Some(DisplayPreferenceMatch::StartupOnly)
+        } else {
+            None
+        }
     }
 }
 
@@ -139,6 +165,8 @@ impl Monitor {
             device: "".to_string(),
             device_id: "".to_string(),
             serial_number_id: None,
+            startup_preference_serial: None,
+            display_layout_default: None,
             size: Default::default(),
             work_area_size: Default::default(),
             work_area_offset: None,
@@ -172,6 +200,14 @@ impl Monitor {
     }
 
     pub fn load_focused_workspace(&mut self, mouse_follows_focus: bool) -> eyre::Result<()> {
+        self.load_workspace_visibility(Some(mouse_follows_focus))
+    }
+
+    pub(crate) fn load_focused_workspace_passively(&mut self) -> eyre::Result<()> {
+        self.load_workspace_visibility(None)
+    }
+
+    fn load_workspace_visibility(&mut self, activate: Option<bool>) -> eyre::Result<()> {
         crate::animation::suppress_movement_animations_after_workspace_switch();
 
         let focused_idx = self.focused_workspace_idx();
@@ -186,7 +222,12 @@ impl Monitor {
         let monitor_wp = self.wallpaper.clone();
         for (i, workspace) in self.workspaces_mut().iter_mut().enumerate() {
             if i == focused_idx {
-                workspace.restore(mouse_follows_focus, hmonitor, &monitor_wp)?;
+                if let Some(mouse_follows_focus) = activate {
+                    workspace.restore(mouse_follows_focus, hmonitor, &monitor_wp)?;
+                } else {
+                    workspace.restore_visibility();
+                    workspace.apply_wallpaper(hmonitor, &monitor_wp)?;
+                }
             } else {
                 workspace.hide(None);
             }
@@ -368,13 +409,33 @@ impl Monitor {
         Ok(())
     }
 
+    pub(crate) fn fresh_workspace(&self) -> Workspace {
+        let mut workspace = Workspace::default();
+        workspace.apply_display_layout_default(self.display_layout_default);
+        workspace
+    }
+
+    // A cached ring can contain defaults from the previous topology even if
+    // this new Monitor has never had a resolved default of its own.
+    pub(crate) fn install_display_layout_default(&mut self, layout: Option<DefaultLayout>) -> bool {
+        self.display_layout_default = layout;
+        let mut focused_changed = false;
+        let focused = self.focused_workspace_idx();
+        for (slot, workspace) in self.workspaces_mut().iter_mut().enumerate() {
+            if workspace.apply_display_layout_default(layout) && slot == focused {
+                focused_changed = true;
+            }
+        }
+        focused_changed
+    }
+
     pub fn remove_workspace_by_idx(&mut self, idx: usize) -> Option<Workspace> {
         if idx < self.workspaces().len() {
             return self.workspaces_mut().remove(idx);
         }
 
         if idx == 0 {
-            self.workspaces_mut().push_back(Workspace::default());
+            self.append_dynamic_workspace(self.fresh_workspace());
         } else {
             self.focus_workspace(idx.saturating_sub(1)).ok()?;
         };
@@ -384,8 +445,8 @@ impl Monitor {
 
     pub fn ensure_workspace_count(&mut self, ensure_count: usize) {
         if self.workspaces().len() < ensure_count {
-            self.workspaces_mut()
-                .resize(ensure_count, Workspace::default());
+            let workspace = self.fresh_workspace();
+            self.workspaces_mut().resize(ensure_count, workspace);
         }
     }
 
@@ -439,6 +500,7 @@ impl Monitor {
         let presentation_owned = self.desktop_reveal.is_active()
             || crate::hypr::special::overlays_monitor(monitor_index, self.id)
             || crate::animation::workspace::is_switching_workspace(self.id);
+        let display_default = self.display_layout_default;
         for slot in 0..self.workspaces().len().min(crate::hypr::ipc::IDS_PER_MONITOR) {
             if !self.shows_numbered_workspace(monitor_index, slot) {
                 let workspace = &mut self.workspaces_mut()[slot];
@@ -447,6 +509,7 @@ impl Monitor {
                     && !crate::hypr::launch_workspace::owns_numbered_workspace(workspace)
                 {
                     workspace.retire_numbered_workspace();
+                    workspace.retire_explicit_layout(display_default);
                 }
             }
         }
@@ -490,15 +553,8 @@ impl Monitor {
 
         if let Some(idx) = floating_window_index {
             if let Some(window) = workspace.floating_windows_mut().remove(idx) {
-                let workspaces = self.workspaces_mut();
-                #[allow(clippy::option_if_let_else)]
-                let target_workspace = match workspaces.get_mut(target_workspace_idx) {
-                    None => {
-                        workspaces.resize(target_workspace_idx + 1, Workspace::default());
-                        workspaces.get_mut(target_workspace_idx).unwrap()
-                    }
-                    Some(workspace) => workspace,
-                };
+                self.ensure_workspace_count(target_workspace_idx + 1);
+                let target_workspace = &mut self.workspaces_mut()[target_workspace_idx];
 
                 target_workspace.floating_windows_mut().push_back(window);
                 target_workspace.layer = WorkspaceLayer::Floating;
@@ -508,16 +564,8 @@ impl Monitor {
                 .remove_focused_container()
                 .ok_or_eyre("there is no container")?;
 
-            let workspaces = self.workspaces_mut();
-
-            #[allow(clippy::option_if_let_else)]
-            let target_workspace = match workspaces.get_mut(target_workspace_idx) {
-                None => {
-                    workspaces.resize(target_workspace_idx + 1, Workspace::default());
-                    workspaces.get_mut(target_workspace_idx).unwrap()
-                }
-                Some(workspace) => workspace,
-            };
+            self.ensure_workspace_count(target_workspace_idx + 1);
+            let target_workspace = &mut self.workspaces_mut()[target_workspace_idx];
 
             if target_workspace.monocle_container.is_some() {
                 for container in target_workspace.containers_mut() {

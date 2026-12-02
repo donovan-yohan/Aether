@@ -141,6 +141,7 @@ Item {
         id: search
 
         objectName: "launcherSearch"
+        workspaceAppearance: ShellState.componentsFor(root.screen)?.appearance ?? null
 
         anchors.left: parent.left
         anchors.right: parent.right

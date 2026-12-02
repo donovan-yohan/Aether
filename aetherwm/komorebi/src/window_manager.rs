@@ -85,6 +85,8 @@ pub fn workspace_focused_recently() -> bool {
 #[derive(Debug)]
 pub struct WindowManager {
     pub monitors: Ring<Monitor>,
+    pub(crate) display_layout_rules: crate::hypr::display_layout::Rules,
+    pub(crate) display_layout_inventory: Vec<crate::hypr::display_layout::Identity>,
     pub monitor_usr_idx_map: HashMap<usize, usize>,
     pub incoming_events: Receiver<WindowManagerEvent>,
     pub command_listener: UnixListener,
@@ -163,6 +165,8 @@ impl WindowManager {
 
         Ok(Self {
             monitors: Ring::default(),
+            display_layout_rules: Default::default(),
+            display_layout_inventory: Vec::new(),
             monitor_usr_idx_map: HashMap::new(),
             incoming_events: incoming,
             command_listener: listener,
@@ -255,25 +259,40 @@ impl WindowManager {
             for (monitor_idx, monitor) in self.monitors_mut().iter_mut().enumerate() {
                 let mut focused_workspace = 0;
                 if let Some(state_monitor) = state.monitors.elements().get(monitor_idx) {
+                    let display_scoped = monitor.display_layout_default.is_some();
+                    let fresh = monitor.fresh_workspace();
                     monitor
                         .workspaces_mut()
-                        .resize(state_monitor.workspaces().len(), Workspace::default());
+                        .resize(state_monitor.workspaces().len(), fresh);
 
                     for (workspace_idx, workspace) in
                         monitor.workspaces_mut().iter_mut().enumerate()
                     {
                         if let Some(state_workspace) = state_monitor.workspaces().get(workspace_idx)
                         {
-                            // to make sure padding and layout_options changes get applied for users after a quick restart
-                            let container_padding = workspace.container_padding;
-                            let workspace_padding = workspace.workspace_padding;
-                            let layout_options = workspace.layout_options;
-
-                            *workspace = state_workspace.clone();
-
-                            workspace.container_padding = container_padding;
-                            workspace.workspace_padding = workspace_padding;
-                            workspace.layout_options = layout_options;
+                            // Restore membership from the snapshot; padding and options
+                            // still come from the currently loaded configuration.
+                            let mut restored = state_workspace.clone();
+                            restored.container_padding = workspace.container_padding;
+                            restored.workspace_padding = workspace.workspace_padding;
+                            restored.layout_options = workspace.layout_options;
+                            // The serialized effective layout cannot reconstruct a
+                            // live explicit choice, threshold base or display default.
+                            if display_scoped || matches!(workspace.layout_source,
+                                crate::hypr::display_layout::WorkspaceLayoutSource::Explicit)
+                            {
+                                restored.layout = workspace.layout.clone();
+                                restored.layout_base = workspace.layout_base.take();
+                                restored.layout_source = workspace.layout_source.clone();
+                                restored.preserve_layout_base = workspace.preserve_layout_base;
+                                restored.layout_flip = workspace.layout_flip;
+                                restored.layout_rules = std::mem::take(&mut workspace.layout_rules);
+                                restored.layout_options_rules =
+                                    std::mem::take(&mut workspace.layout_options_rules);
+                                restored.layout_defaults_cache =
+                                    std::mem::take(&mut workspace.layout_defaults_cache);
+                            }
+                            *workspace = restored;
 
                             if state_monitor.focused_workspace_idx() == workspace_idx {
                                 focused_workspace = workspace_idx;
@@ -282,6 +301,9 @@ impl WindowManager {
                     }
                 }
 
+                if monitor.display_layout_default.is_some() {
+                    monitor.install_display_layout_default(monitor.display_layout_default);
+                }
                 if let Err(error) = monitor.focus_workspace(focused_workspace) {
                     tracing::warn!(
                         "cannot focus workspace '{focused_workspace}' on monitor '{monitor_idx}' from {}: {}",
@@ -1679,17 +1701,12 @@ impl WindowManager {
             .ok_or_eyre("There is no monitor")?
             .remove_workspaces();
 
-        self.monitors_mut()
-            .get_mut(first_idx)
-            .ok_or_eyre("There is no monitor")?
-            .workspaces_mut()
-            .extend(second_workspaces);
-
-        self.monitors_mut()
-            .get_mut(second_idx)
-            .ok_or_eyre("There is no monitor")?
-            .workspaces_mut()
-            .extend(first_workspaces);
+        // Bind both incoming rings before either native load can fail.
+        for (idx, incoming) in [(first_idx, second_workspaces), (second_idx, first_workspaces)] {
+            let monitor = self.monitors_mut().get_mut(idx).ok_or_eyre("There is no monitor")?;
+            monitor.workspaces_mut().extend(incoming);
+            monitor.install_display_layout_default(monitor.display_layout_default);
+        }
 
         // Set the focused workspaces for the first and second monitors
         if let Some(first_monitor) = self.monitors_mut().get_mut(first_idx) {
@@ -1939,7 +1956,7 @@ impl WindowManager {
             }
 
             if monitor.workspaces().back().is_none_or(|w| !w.is_empty()) {
-                monitor.append_dynamic_workspace(Workspace::default());
+                monitor.append_dynamic_workspace(monitor.fresh_workspace());
             }
         }
     }
@@ -1966,7 +1983,7 @@ impl WindowManager {
         }
         let mouse_follows_focus = self.mouse_follows_focus;
         let offset = self.work_area_offset;
-        let workspace = self
+        let mut workspace = self
             .remove_focused_workspace()
             .ok_or_eyre("there is no workspace")?;
 
@@ -1976,7 +1993,8 @@ impl WindowManager {
                 .get_mut(idx)
                 .ok_or_eyre("there is no monitor")?;
 
-            target_monitor.workspaces_mut().push_back(workspace);
+            workspace.apply_display_layout_default(target_monitor.display_layout_default);
+            target_monitor.append_dynamic_workspace(workspace);
             target_monitor.update_workspaces_globals(offset);
             target_monitor.focus_workspace(target_monitor.workspaces().len().saturating_sub(1))?;
             target_monitor.load_focused_workspace(mouse_follows_focus)?;
@@ -3439,7 +3457,7 @@ impl WindowManager {
             }
         }
 
-        workspace.layout = Layout::Default(layout);
+        workspace.set_explicit_layout(Layout::Default(layout));
         Ok(())
     }
 
@@ -3458,7 +3476,7 @@ impl WindowManager {
                 };
 
                 tracing::info!("next layout: {new_layout}");
-                workspace.layout = Layout::Default(new_layout);
+                workspace.set_explicit_layout(Layout::Default(new_layout));
             }
             Layout::Custom(_) => {}
         }
@@ -3492,7 +3510,7 @@ impl WindowManager {
             Layout::Custom(_) => {}
         }
 
-        workspace.layout = Layout::Custom(layout);
+        workspace.set_explicit_layout(Layout::Custom(layout));
         workspace.layout_flip = None;
         self.update_focused_workspace(self.mouse_follows_focus, false)
     }
@@ -3695,7 +3713,7 @@ impl WindowManager {
             .get_mut(workspace_idx)
             .ok_or_eyre("there is no monitor")?;
 
-        workspace.layout = Layout::Default(layout);
+        workspace.set_explicit_layout(Layout::Default(layout));
 
         // If this is the focused workspace on a non-focused screen, let's update it
         if focused_monitor_idx != monitor_idx && focused_workspace_idx == workspace_idx {
@@ -3732,7 +3750,7 @@ impl WindowManager {
             .get_mut(workspace_idx)
             .ok_or_eyre("there is no monitor")?;
 
-        workspace.layout = Layout::Custom(layout);
+        workspace.set_explicit_layout(Layout::Custom(layout));
         workspace.layout_flip = None;
 
         // If this is the focused workspace on a non-focused screen, let's update it
@@ -4086,7 +4104,7 @@ impl WindowManager {
                     index, append,
                 ))
             {
-                (append, Some(Workspace::default()))
+                (append, Some(monitor.fresh_workspace()))
             } else {
                 return Ok(false);
             };
@@ -4220,26 +4238,7 @@ impl WindowManager {
     }
 
     pub fn monitor_idx_from_window(&mut self, window: Window) -> Option<usize> {
-        let hmonitor = WindowsApi::monitor_from_window(window.hwnd);
-
-        for (i, monitor) in self.monitors().iter().enumerate() {
-            if monitor.id == hmonitor {
-                return Option::from(i);
-            }
-        }
-
-        // our hmonitor might be stale, so if we didn't return above, try querying via the latest
-        // info taken from win32_display_data and update our hmonitor while we're at it
-        if let Ok(latest) = WindowsApi::monitor(hmonitor) {
-            for (i, monitor) in self.monitors_mut().iter_mut().enumerate() {
-                if monitor.device_id == latest.device_id {
-                    monitor.id = latest.id;
-                    return Option::from(i);
-                }
-            }
-        }
-
-        None
+        self.monitor_idx_from_handle(WindowsApi::monitor_from_window(window.hwnd))
     }
 
     pub fn monitor_idx_from_current_pos(&mut self) -> Option<usize> {
@@ -4248,26 +4247,22 @@ impl WindowManager {
     }
 
     pub(crate) fn monitor_idx_from_point(&mut self, (x, y): (i32, i32)) -> Option<usize> {
-        let hmonitor = WindowsApi::monitor_from_point(windows::Win32::Foundation::POINT { x, y });
+        self.monitor_idx_from_handle(WindowsApi::monitor_from_point(
+            windows::Win32::Foundation::POINT { x, y },
+        ))
+    }
 
-        for (i, monitor) in self.monitors().iter().enumerate() {
-            if monitor.id == hmonitor {
-                return Option::from(i);
-            }
-        }
-
-        // our hmonitor might be stale, so if we didn't return above, try querying via the latest
-        // info taken from win32_display_data and update our hmonitor while we're at it
-        if let Ok(latest) = WindowsApi::monitor(hmonitor) {
-            for (i, monitor) in self.monitors_mut().iter_mut().enumerate() {
-                if monitor.device_id == latest.device_id {
-                    monitor.id = latest.id;
-                    return Option::from(i);
-                }
-            }
-        }
-
-        None
+    fn monitor_idx_from_handle(&self, handle: isize) -> Option<usize> {
+        self.monitors()
+            .iter()
+            .position(|monitor| monitor.id == handle)
+            .or_else(|| {
+                crate::monitor_reconciliator::monitor_index_for_observed_handle(
+                    self.monitors(),
+                    handle,
+                    win32_display_data::connected_displays_all(),
+                )
+            })
     }
 
     pub fn focused_workspace_idx(&self) -> eyre::Result<usize> {

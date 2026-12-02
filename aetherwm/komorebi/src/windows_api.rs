@@ -344,55 +344,67 @@ impl WindowsApi {
             .collect::<Vec<_>>())
     }
 
+    pub(crate) fn monitor_device_ids(path: &str) -> (String, String) {
+        let parts: Vec<_> = path.split('#').collect();
+        if parts.len() < 4 || parts[1].is_empty() || parts[2].is_empty() {
+            return ("UNKNOWN".into(), "UNKNOWN".into());
+        }
+        (parts[1].to_owned(), parts[1..parts.len() - 1].join("-"))
+    }
+
     pub fn load_monitor_information(wm: &mut WindowManager) -> eyre::Result<()> {
-        let monitors = &mut wm.monitors;
-        let monitor_usr_idx_map = &mut wm.monitor_usr_idx_map;
-
+        let mut complete = true;
         let all_displays = win32_display_data::connected_displays_all()
-            .flatten()
+            .filter_map(|display| match display {
+                Ok(display) => Some(display),
+                Err(_) => {
+                    complete = false;
+                    None
+                }
+            })
             .collect::<Vec<_>>();
+        wm.display_layout_inventory.clear();
 
-        let mut serial_id_map = HashMap::new();
-
-        for d in &all_displays {
-            if let Some(id) = &d.serial_number_id {
-                *serial_id_map.entry(id.clone()).or_insert(0) += 1;
-            }
+        if complete {
+            crate::monitor_reconciliator::record_duplicate_serials(&all_displays);
         }
 
-        for d in &all_displays {
-            if let Some(id) = &d.serial_number_id
-                && serial_id_map.get(id).copied().unwrap_or_default() > 1
-            {
-                let mut dupes = DUPLICATE_MONITOR_SERIAL_IDS.write();
-                if !dupes.contains(id) {
-                    (*dupes).push(id.clone());
+        // Main used a successful row to select legacy config even when another
+        // row failed. Count only for this read: partial collisions are not facts
+        // about the lifetime of a serial, and aliases cannot select a handle.
+        let mut startup_hints = HashMap::new();
+        if !complete {
+            let dupes = DUPLICATE_MONITOR_SERIAL_IDS.read();
+            for row in &all_displays {
+                if let Some(serial) = &row.serial_number_id
+                    && !dupes.contains(serial)
+                    && all_displays.iter().filter(|r| r.hmonitor == row.hmonitor).count() == 1
+                    && all_displays.iter().filter(|r| r.serial_number_id.as_ref() == Some(serial)).count() == 1
+                {
+                    startup_hints.insert(row.hmonitor, serial.clone());
                 }
             }
         }
-
-        'read: for mut display in all_displays {
-            let path = display.device_path.clone();
-
-            let (device, device_id) = if path.is_empty() {
-                (String::from("UNKNOWN"), String::from("UNKNOWN"))
+        let mut attached = Vec::with_capacity(all_displays.len());
+        for mut display in all_displays {
+            let (device, device_id) = Self::monitor_device_ids(&display.device_path);
+            if complete {
+                // Count raw aliases even if legacy monitor allocation deduplicates
+                // a device or suppresses a duplicate serial below.
+                wm.display_layout_inventory
+                    .push(crate::hypr::display_layout::Identity {
+                        handle: display.hmonitor,
+                        device: device_id.clone(),
+                        serial: display.serial_number_id.clone(),
+                    });
             } else {
-                let mut split: Vec<_> = path.split('#').collect();
-                split.remove(0);
-                split.remove(split.len() - 1);
-                let device = split[0].to_string();
-                let device_id = split.join("-");
-                (device, device_id)
-            };
+                // A partial enumeration can create logical slots, but cannot
+                // establish EDID ownership. Let a complete read bind the serial.
+                display.serial_number_id = None;
+            }
 
             let name = display.device_name.trim_start_matches(r"\\.\").to_string();
             let name = name.split('\\').collect::<Vec<_>>()[0].to_string();
-
-            for monitor in monitors.elements() {
-                if device_id.eq(&monitor.device_id) {
-                    continue 'read;
-                }
-            }
 
             if let Some(id) = &display.serial_number_id {
                 let dupes = DUPLICATE_MONITOR_SERIAL_IDS.read();
@@ -401,7 +413,7 @@ impl WindowsApi {
                 }
             }
 
-            let m = monitor::new(
+            let mut monitor = monitor::new(
                 display.hmonitor,
                 display.size.into(),
                 display.work_area_size.into(),
@@ -410,6 +422,37 @@ impl WindowsApi {
                 device_id,
                 display.serial_number_id,
             );
+            monitor.startup_preference_serial = startup_hints.remove(&monitor.id);
+            attached.push(monitor);
+        }
+        let _ = Self::append_attached_monitors(wm, attached, &[]);
+        Ok(())
+    }
+
+    pub(crate) fn append_attached_monitors(
+        wm: &mut WindowManager,
+        attached: impl IntoIterator<Item = Monitor>,
+        replaced_slots: &[usize],
+    ) -> Vec<isize> {
+        let monitors = &mut wm.monitors;
+        let mut vacancies = replaced_slots.iter().copied();
+        let mut added = Vec::new();
+        for m in attached {
+            if monitors.elements().iter().any(|live| {
+                live.id == m.id
+                    || (crate::hypr::display_layout::stable_id(&m.device_id)
+                        && live.device_id == m.device_id)
+            }) {
+                continue;
+            }
+            added.push(m.id);
+            // A count-neutral replacement fills the retired slots, so an
+            // unaffected panel keeps its index as well as its workspace ring.
+            if let Some(slot) = vacancies.next() {
+                let slot = slot.min(monitors.elements().len());
+                monitors.elements_mut().insert(slot, m);
+                continue;
+            }
 
             let mut index_preference = None;
             let monitor_index_preferences = MONITOR_INDEX_PREFERENCES.lock();
@@ -421,7 +464,7 @@ impl WindowsApi {
 
             let display_index_preferences = DISPLAY_INDEX_PREFERENCES.read();
             for (index, id) in &*display_index_preferences {
-                if m.serial_number_id.as_ref().is_some_and(|sn| sn == id) || id.eq(&m.device_id) {
+                if m.display_preference_match(id).is_some() {
                     index_preference = Option::from(index);
                 }
             }
@@ -448,12 +491,18 @@ impl WindowsApi {
 
         monitors.elements_mut().retain(|m| m.name.ne("PLACEHOLDER"));
 
-        // Rebuild monitor index map
+        Self::rebuild_monitor_index_map(wm);
+        added
+    }
+
+    pub(crate) fn rebuild_monitor_index_map(wm: &mut WindowManager) {
+        let monitors = &wm.monitors;
+        let monitor_usr_idx_map = &mut wm.monitor_usr_idx_map;
         *monitor_usr_idx_map = HashMap::new();
         let mut added_monitor_idxs = Vec::new();
         for (index, id) in &*DISPLAY_INDEX_PREFERENCES.read() {
             if let Some(m_idx) = monitors.elements().iter().position(|m| {
-                m.serial_number_id.as_ref().is_some_and(|sn| sn == id) || m.device_id.eq(id)
+                m.display_preference_match(id).is_some()
             }) {
                 monitor_usr_idx_map.insert(*index, m_idx);
                 added_monitor_idxs.push(m_idx);
@@ -481,8 +530,6 @@ impl WindowsApi {
                 monitor_usr_idx_map.insert(*idx, i);
             }
         }
-
-        Ok(())
     }
 
     pub fn enum_windows(callback: WNDENUMPROC, callback_data_address: isize) -> eyre::Result<()> {

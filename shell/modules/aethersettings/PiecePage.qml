@@ -56,6 +56,18 @@ PageScroll {
         sourceComponent: WindowsBackgroundsSection {}
     }
 
+    SectionTitle {
+        visible: Qt.platform.os === "windows" && page.pieceId === "wallpaper"
+        text: "Workspace appearance"
+        sub: "Optional wallpapers and accents for AetherWM workspace groups. Configure workspace-appearance.json in your Aether settings folder."
+    }
+    Btn {
+        visible: Qt.platform.os === "windows" && page.pieceId === "wallpaper"
+        text: "Open Aether settings folder"
+        sym: "folder_open"
+        onClicked: Qt.openUrlExternally("file:///" + page.cae.replace(/\\/g, "/").split("/").map((v, i) => i === 0 ? v : encodeURIComponent(v)).join("/"))
+    }
+
     Item {
         width: parent.width
         height: optTitle.height
