@@ -1004,6 +1004,8 @@ struct Thumb {
     id: isize,
     /// rect inside its workspace tile, relative to the work area, at full size
     rect: Rect,
+    /// Last destination submitted to DWM, in signed overlay-client pixels.
+    presented: std::cell::Cell<RECT>,
     /// the visible frame inside the window (crops the invisible resize borders)
     source: RECT,
     workspace: usize,
@@ -1042,21 +1044,11 @@ impl Press {
                 .thumbs
                 .iter()
                 .find(|t| t.hwnd == Some(hwnd) && t.workspace == ws)?;
-            let tile = view.tiles[ws];
-            let (x, y) = view.camera(
-                tile.left as f64 + thumb.rect.left as f64 * view.scale,
-                tile.top as f64 + thumb.rect.top as f64 * view.scale,
-                1.0,
-            );
-            let scale = view.scale * view.zoom;
-            let left = x.round() as i32 - point.x;
-            let top = y.round() as i32 - point.y;
-            let rect = RECT {
-                left,
-                top,
-                right: left + (thumb.rect.right as f64 * scale).round().max(1.0) as i32,
-                bottom: top + (thumb.rect.bottom as f64 * scale).round().max(1.0) as i32,
-            };
+            let mut rect = thumb.presented.get();
+            rect.left -= point.x;
+            rect.right -= point.x;
+            rect.top -= point.y;
+            rect.bottom -= point.y;
             Some((
                 DragSource {
                     hwnd,
@@ -1192,6 +1184,7 @@ impl Screen {
             && let Some(raw) = raw_rect(wallpaper)
         {
             thumbs.push(Thumb {
+                presented: Default::default(),
                 id,
                 rect: Rect {
                     left: 0,
@@ -1217,6 +1210,7 @@ impl Screen {
                 && let Some(raw) = raw_rect(wallpaper)
             {
                 thumbs.push(Thumb {
+                    presented: Default::default(),
                     id,
                     rect: Rect {
                         left: 0,
@@ -1273,6 +1267,7 @@ impl Screen {
                 bottom: raw.bottom - raw.top,
             });
             thumbs.push(Thumb {
+                presented: Default::default(),
                 id,
                 rect: Rect {
                     left: window.rect.left - wa.left,
@@ -1416,7 +1411,9 @@ impl Screen {
             let t = tile.top as f64 + thumb.rect.top as f64 * self.scale;
             let r = l + thumb.rect.right as f64 * self.scale;
             let b = t + thumb.rect.bottom as f64 * self.scale;
-            update(thumb.id, to_rect(l, t, r, b), thumb.source);
+            let destination = to_rect(l, t, r, b);
+            update(thumb.id, destination, thumb.source);
+            thumb.presented.set(destination);
         }
 
         if e == 1.0
@@ -1441,21 +1438,14 @@ impl Screen {
         }
     }
 
-    fn tile_at_canvas(&self, point: POINT) -> Option<usize> {
-        self.tiles.iter().position(|t| {
-            point.x >= t.left && point.x < t.right && point.y >= t.top && point.y < t.bottom
+    fn painted_tile_at(&self, point: POINT) -> Option<usize> {
+        PAINT.lock().get(&self.overlay)?.0.iter().position(|rect| {
+            (rect.left..rect.right).contains(&point.x) && (rect.top..rect.bottom).contains(&point.y)
         })
     }
 
     fn drop_target(&self, point: POINT, source: DragSource) -> Option<(usize, WorkspaceRoute)> {
-        // Use the exact rounded rectangles last published by place(), not a
-        // rounded inverse camera transform. They differ at high zoom.
-        let index = PAINT.lock().get(&self.overlay)?.0.iter().position(|rect| {
-            point.x >= rect.left
-                && point.x < rect.right
-                && point.y >= rect.top
-                && point.y < rect.bottom
-        })?;
+        let index = self.painted_tile_at(point)?;
         if index == self.view.focused_workspace {
             return None;
         }
@@ -1465,20 +1455,16 @@ impl Screen {
 
     /// (workspace, window) under a point of the overlay, when zoomed out
     fn hit(&self, point: POINT) -> Option<(usize, Option<isize>)> {
-        let point = self.uncamera(point);
-        let ws = self.tile_at_canvas(point)?;
-        let tile = self.tiles[ws];
-        // topmost window first
+        let ws = self.painted_tile_at(point)?;
+        // Match the submitted rectangles and registration order, not a second
+        // rounded inverse transform. An ineligible topmost window still occludes.
         let window = self.thumbs.iter().rev().find_map(|thumb| {
             let hwnd = thumb.hwnd?;
-            if thumb.workspace != ws {
-                return None;
-            }
-            let l = tile.left + (thumb.rect.left as f64 * self.scale) as i32;
-            let t = tile.top + (thumb.rect.top as f64 * self.scale) as i32;
-            let r = l + (thumb.rect.right as f64 * self.scale) as i32;
-            let b = t + (thumb.rect.bottom as f64 * self.scale) as i32;
-            (point.x >= l && point.x < r && point.y >= t && point.y < b).then_some(hwnd)
+            let r = thumb.presented.get();
+            (thumb.workspace == ws
+                && (r.left..r.right).contains(&point.x)
+                && (r.top..r.bottom).contains(&point.y))
+            .then_some(hwnd)
         });
         Some((ws, window))
     }
