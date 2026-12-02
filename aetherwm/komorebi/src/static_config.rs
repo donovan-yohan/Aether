@@ -1420,16 +1420,14 @@ impl StaticConfig {
 
         let offset = wm.work_area_offset;
         for (i, monitor) in wm.monitors_mut().iter_mut().enumerate() {
-            let preferred_config_idx = {
+            let preference = {
                 let display_index_preferences = DISPLAY_INDEX_PREFERENCES.read();
 
                 display_index_preferences.iter().find_map(|(c_idx, id)| {
-                    (monitor.serial_number_id.as_ref().is_some_and(|sn| sn == id)
-                        || monitor.device_id.eq(id))
-                    .then_some(*c_idx)
+                    monitor.display_preference_match(id).map(|source| (*c_idx, source))
                 })
             };
-            let idx = preferred_config_idx.or({
+            let idx = preference.map(|(idx, _)| idx).or({
                 // Monitor without preferred config idx.
                 // Get index of first config that is not a preferred config of some other monitor
                 // and that has not been used yet. This might return `None` as well, in that case
@@ -1483,7 +1481,8 @@ impl StaticConfig {
 
                 // Check if this monitor config is the preferred config for this monitor and store
                 // a copy of the monitor itself on the monitor cache if it is.
-                if idx == preferred_config_idx {
+                // A startup-only match can apply config, not publish a captured owner.
+                if let Some((_, monitor::DisplayPreferenceMatch::Observed)) = preference {
                     let id = monitor
                         .serial_number_id
                         .as_ref()
@@ -1608,16 +1607,14 @@ impl StaticConfig {
 
         let offset = wm.work_area_offset;
         for (i, monitor) in wm.monitors_mut().iter_mut().enumerate() {
-            let preferred_config_idx = {
+            let preference = {
                 let display_index_preferences = DISPLAY_INDEX_PREFERENCES.read();
 
                 display_index_preferences.iter().find_map(|(c_idx, id)| {
-                    (monitor.serial_number_id.as_ref().is_some_and(|sn| sn == id)
-                        || monitor.device_id.eq(id))
-                    .then_some(*c_idx)
+                    monitor.display_preference_match(id).map(|source| (*c_idx, source))
                 })
             };
-            let idx = preferred_config_idx.or({
+            let idx = preference.map(|(idx, _)| idx).or({
                 // Monitor without preferred config idx.
                 // Get index of first config that is not a preferred config of some other monitor
                 // and that has not been used yet. This might return `None` as well, in that case
@@ -1663,7 +1660,8 @@ impl StaticConfig {
 
                 // Check if this monitor config is the preferred config for this monitor and store
                 // a copy of the monitor itself on the monitor cache if it is.
-                if idx == preferred_config_idx {
+                // A startup-only match can apply config, not publish a captured owner.
+                if let Some((_, monitor::DisplayPreferenceMatch::Observed)) = preference {
                     let id = monitor
                         .serial_number_id
                         .as_ref()

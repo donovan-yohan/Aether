@@ -35,6 +35,10 @@ pub struct Monitor {
     pub device: String,
     pub device_id: String,
     pub serial_number_id: Option<String>,
+    // Only a legacy configuration hint from an incomplete startup enumeration.
+    // Never serialize it or use it to prove ring, route or layout ownership.
+    #[serde(skip)]
+    pub(crate) startup_preference_serial: Option<String>,
     #[serde(skip)]
     pub(crate) display_layout_default: Option<DefaultLayout>,
     pub size: Rect,
@@ -97,6 +101,7 @@ pub fn new(
         device,
         device_id,
         serial_number_id,
+        startup_preference_serial: None,
         display_layout_default: None,
         size,
         work_area_size,
@@ -111,6 +116,24 @@ pub fn new(
         workspace_padding: None,
         wallpaper: None,
         floating_layer_behaviour: None,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DisplayPreferenceMatch {
+    Observed,
+    StartupOnly,
+}
+
+impl Monitor {
+    pub(crate) fn display_preference_match(&self, id: &str) -> Option<DisplayPreferenceMatch> {
+        if self.device_id == id || self.serial_number_id.as_deref() == Some(id) {
+            Some(DisplayPreferenceMatch::Observed)
+        } else if self.startup_preference_serial.as_deref() == Some(id) {
+            Some(DisplayPreferenceMatch::StartupOnly)
+        } else {
+            None
+        }
     }
 }
 
@@ -142,6 +165,7 @@ impl Monitor {
             device: "".to_string(),
             device_id: "".to_string(),
             serial_number_id: None,
+            startup_preference_serial: None,
             display_layout_default: None,
             size: Default::default(),
             work_area_size: Default::default(),

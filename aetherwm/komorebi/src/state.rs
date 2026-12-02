@@ -232,6 +232,7 @@ impl From<&WindowManager> for State {
                 device: monitor.device.clone(),
                 device_id: monitor.device_id.clone(),
                 serial_number_id: monitor.serial_number_id.clone(),
+                startup_preference_serial: None,
                 display_layout_default: None,
                 size: monitor.size,
                 work_area_size: monitor.work_area_size,

@@ -100,6 +100,8 @@ struct Monitor {
     id: isize, workspaces: Ring<Workspace>, desktop_reveal: DesktopReveal,
     name: String, device: String, device_id: String, serial_number_id: Option<String>,
     display_layout_default: Option<DefaultLayout>,
+    #[cfg(display_layouts)]
+    startup_preference_serial: Option<String>,
     work_area_offset: Option<Rect>, window_based_work_area_offset: Option<Rect>, window_based_work_area_offset_limit: usize,
     work_area_size: Rect, size: Rect,
     last_focused_workspace: Option<usize>, workspace_names: HashMap<usize, String>,

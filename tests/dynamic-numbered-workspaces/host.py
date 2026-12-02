@@ -191,6 +191,8 @@ else:
     source = source.replace('CACHED_CAPACITY_BODY', '')
 if has_display_layouts:
     source += '\n' + cut(cache, 'fn cached_ring_for_display<', 'pub fn insert_in_monitor_cache(')
+    if 'pub(crate) enum DisplayPreferenceMatch' in (src / monitor).read_text():
+        source += '\n' + cut(monitor, '#[derive(Clone, Copy)]\npub(crate) enum DisplayPreferenceMatch', 'impl Monitor {\n    pub fn new(')
     # Include the real startup producer as well as its notification consumer.
     source += '\nimpl WindowsApi {\n' + cut('windows_api.rs', '    pub(crate) fn monitor_device_ids(', '    pub fn enum_windows(') + '\n}\n'
     if 'fn refresh_live_display(' in (src / cache).read_text():

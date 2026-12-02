@@ -291,7 +291,8 @@ fn restore_returned_stack(container: &mut Container) {
     }
 }
 
-pub fn insert_in_monitor_cache(serial_or_device_id: &str, monitor: Monitor) {
+pub fn insert_in_monitor_cache(serial_or_device_id: &str, mut monitor: Monitor) {
+    monitor.startup_preference_serial = None;
     let dip = DISPLAY_INDEX_PREFERENCES.read();
     let mut dip_ids = dip.values();
     let preferred_id = if dip_ids.any(|id| id.eq(&monitor.device_id)) {
@@ -603,6 +604,15 @@ where
 
                 let (mut attached_devices, mut inventory) =
                     attached_display_devices(display_provider)?;
+                // Retire the legacy selector at the first complete notification,
+                // even if this topology is empty, ambiguous or needs verification.
+                let mut retired_hint = false;
+                for monitor in wm.monitors_mut() {
+                    retired_hint |= monitor.startup_preference_serial.take().is_some();
+                }
+                if retired_hint {
+                    WindowsApi::rebuild_monitor_index_map(&mut wm);
+                }
                 if attached_devices.is_empty() {
                     tracing::debug!(
                         "no devices found, skipping reconciliation to avoid breaking state"

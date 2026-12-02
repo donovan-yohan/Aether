@@ -1400,3 +1400,101 @@ fn ownership_complete_startup_collision_is_not_provisional() {
     }
     DUPLICATE_MONITOR_SERIAL_IDS.write().clear();
 }
+#[test]
+fn ownership_startup_preference_expires_without_proving_a_ring_or_a_scoped_layout() {
+    let serial = Some("Maker:Portrait:007");
+    for ambiguous_first in [false, true] {
+        let wm = physical_displays();
+        cache().lock().clear();
+        DUPLICATE_MONITOR_SERIAL_IDS.write().clear();
+        DISPLAY_INDEX_PREFERENCES
+            .write()
+            .insert(9, serial.unwrap().into());
+        {
+            let mut manager = wm.lock();
+            manager.monitors_mut().clear();
+            *OBSERVED.lock() = vec![
+                device(11, "PANEL-PATH-A", None),
+                device(22, "PANEL-PATH-B", serial),
+            ];
+            STARTUP_INCOMPLETE.store(true, Ordering::SeqCst);
+            WindowsApi::load_monitor_information(&mut manager).unwrap();
+            let b = manager.monitor_usr_idx_map[&9];
+            assert_eq!(manager.monitors()[b].id, 22);
+            assert!(
+                manager
+                    .monitors()
+                    .iter()
+                    .all(|m| m.serial_number_id.is_none())
+            );
+            named_slot(&mut manager.monitors_mut()[b], "B ring");
+        }
+        load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
+        assert!(
+            wm.lock()
+                .monitors()
+                .iter()
+                .all(|m| m.display_layout_default.is_none())
+        );
+        // A different handle and different port cannot route on the hint.
+        *OBSERVED.lock() = vec![
+            device(11, "PANEL-PATH-A", None),
+            device(33, "OTHER-PORT", serial),
+        ];
+        assert_eq!(wm.lock().monitor_idx_from_window(Window { hwnd: 33 }), None);
+        if ambiguous_first {
+            for _ in 0..2 {
+                connect(
+                    &wm,
+                    vec![
+                        device(11, "PANEL-PATH-A", None),
+                        device(22, "PANEL-PATH-B", serial),
+                        device(22, "ALIAS-PORT", None),
+                    ],
+                );
+                let manager = wm.lock();
+                assert!(manager.display_layout_inventory.is_empty());
+                assert!(!manager.monitor_usr_idx_map.contains_key(&9));
+                assert!(
+                    manager
+                        .monitors()
+                        .iter()
+                        .all(|m| m.startup_preference_serial.is_none())
+                );
+            }
+        }
+        // The complete sample gives the serial to A, not B. Rebuild the legacy
+        // map and scope from it, retaining B's ring by its unique path only.
+        for _ in 0..2 {
+            connect(
+                &wm,
+                vec![
+                    device(11, "PANEL-PATH-A", serial),
+                    device(22, "PANEL-PATH-B", None),
+                ],
+            );
+            let manager = wm.lock();
+            assert_eq!(manager.display_layout_inventory.len(), 2);
+            let a = &manager.monitors()[manager.monitor_usr_idx_map[&9]];
+            assert_eq!(
+                (
+                    a.id,
+                    a.serial_number_id.as_deref(),
+                    a.display_layout_default
+                ),
+                (11, serial, Some(DefaultLayout::Rows))
+            );
+            let b = manager.monitors().iter().find(|m| m.id == 22).unwrap();
+            assert_eq!(b.workspaces()[1].name.as_deref(), Some("B ring"));
+            assert!(b.serial_number_id.is_none() && b.display_layout_default.is_none());
+            assert!(
+                manager
+                    .monitors()
+                    .iter()
+                    .all(|m| m.startup_preference_serial.is_none())
+            );
+            assert!(cache().lock().is_empty());
+        }
+        DISPLAY_INDEX_PREFERENCES.write().clear();
+    }
+}

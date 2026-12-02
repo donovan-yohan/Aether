@@ -369,6 +369,22 @@ impl WindowsApi {
             crate::monitor_reconciliator::record_duplicate_serials(&all_displays);
         }
 
+        // Main used a successful row to select legacy config even when another
+        // row failed. Count only for this read: partial collisions are not facts
+        // about the lifetime of a serial, and aliases cannot select a handle.
+        let mut startup_hints = HashMap::new();
+        if !complete {
+            let dupes = DUPLICATE_MONITOR_SERIAL_IDS.read();
+            for row in &all_displays {
+                if let Some(serial) = &row.serial_number_id
+                    && !dupes.contains(serial)
+                    && all_displays.iter().filter(|r| r.hmonitor == row.hmonitor).count() == 1
+                    && all_displays.iter().filter(|r| r.serial_number_id.as_ref() == Some(serial)).count() == 1
+                {
+                    startup_hints.insert(row.hmonitor, serial.clone());
+                }
+            }
+        }
         let mut attached = Vec::with_capacity(all_displays.len());
         for mut display in all_displays {
             let (device, device_id) = Self::monitor_device_ids(&display.device_path);
@@ -397,7 +413,7 @@ impl WindowsApi {
                 }
             }
 
-            attached.push(monitor::new(
+            let mut monitor = monitor::new(
                 display.hmonitor,
                 display.size.into(),
                 display.work_area_size.into(),
@@ -405,7 +421,9 @@ impl WindowsApi {
                 device,
                 device_id,
                 display.serial_number_id,
-            ));
+            );
+            monitor.startup_preference_serial = startup_hints.remove(&monitor.id);
+            attached.push(monitor);
         }
         let _ = Self::append_attached_monitors(wm, attached, &[]);
         Ok(())
@@ -446,7 +464,7 @@ impl WindowsApi {
 
             let display_index_preferences = DISPLAY_INDEX_PREFERENCES.read();
             for (index, id) in &*display_index_preferences {
-                if m.serial_number_id.as_ref().is_some_and(|sn| sn == id) || id.eq(&m.device_id) {
+                if m.display_preference_match(id).is_some() {
                     index_preference = Option::from(index);
                 }
             }
@@ -484,7 +502,7 @@ impl WindowsApi {
         let mut added_monitor_idxs = Vec::new();
         for (index, id) in &*DISPLAY_INDEX_PREFERENCES.read() {
             if let Some(m_idx) = monitors.elements().iter().position(|m| {
-                m.serial_number_id.as_ref().is_some_and(|sn| sn == id) || m.device_id.eq(id)
+                m.display_preference_match(id).is_some()
             }) {
                 monitor_usr_idx_map.insert(*index, m_idx);
                 added_monitor_idxs.push(m_idx);
