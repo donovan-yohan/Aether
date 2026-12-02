@@ -105,7 +105,7 @@ for token, body in {
     'TIDY_METHOD': cut('window_manager.rs', '    pub fn tidy_dynamic_workspaces(', '    pub fn remove_focused_workspace('),
     'OVERVIEW_METHODS': cut(overview, '#[derive(Clone, Debug)]\npub struct WindowView', 'enum Job {')
         + cut(overview, '#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct WorkspaceRoute', '#[derive(Clone, Copy, Debug)]\nstruct DragSource')
-        + cut(overview, 'fn accepts_drop(', 'fn select_numbered_workspace(')
+        + cut(overview, 'fn accepts_drop(', 'fn select_workspace(')
         # The layout-edit consumer has its own fixture; retain the real snapshot
         # and card projection declarations in this selection/retirement oracle.
         + cut(overview, 'fn snapshot(', 'fn commit_layout_edit('

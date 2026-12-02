@@ -58,6 +58,8 @@ mod park {
         super::STATE.lock().parked
     }
 }
+trait NativeBool { fn as_bool(self) -> bool; }
+impl NativeBool for bool { fn as_bool(self) -> bool { self } }
 unsafe fn SetForegroundWindow(h: HWND) -> bool {
     let mut s = STATE.lock();
     assert!(s.destroyed.is_empty(), "late focus after teardown");
@@ -138,6 +140,15 @@ impl Screen {
 fn highlight_target(_: Option<(isize, usize)>) {}
 fn select_numbered_workspace(_: u32, _: Option<isize> /*SELECT_ARGS*/) -> bool {
     !STATE.lock().refused
+}
+// Consumer behavior is exercised separately by selection-host.py. This fixture isolates
+// the close transaction, including its rejected-selection and teardown continuations.
+#[cfg(guarded_selection)]
+fn select_workspace(_: &(), screens: &[Screen], _: u32, numbered: bool,
+                    clicked: Option<(isize,(u32,u32))>, original_card: bool) -> bool {
+    if (numbered && STATE.lock().refused) || (original_card && clicked.is_none()) { return false; }
+    restore_if_owned(screens, clicked);
+    true
 }
 mod hypr {
     pub fn numbered_workspaces() -> bool {
@@ -274,6 +285,7 @@ fn session(
     };
     *CAPTURED.lock() = None;
     INPUT.lock().clear();
+    let wm = ();
     /*ENTRY*/
     let mut screens: Vec<_> = [31, 32]
         .map(|overlay| Screen {

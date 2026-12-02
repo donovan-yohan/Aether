@@ -583,14 +583,8 @@ impl Workspace {
             return Some(*window);
         }
 
-        let idx = self.focused_container_idx();
-        let mut to_focus = None;
-
-        for (i, container) in self.containers_mut().iter_mut().enumerate() {
+        for container in self.containers() {
             if let Some(&window) = container.focused_window() {
-                if idx == i {
-                    to_focus = Some(window);
-                }
                 restore(window);
             }
         }
@@ -608,11 +602,22 @@ impl Workspace {
         // when switching to a workspace
         if let Some(maximized_window) = self.maximized_window {
             restore(maximized_window);
-            return Some(maximized_window);
         }
-        to_focus
-            .filter(|_| matches!(self.layer, WorkspaceLayer::Tiling))
-            .or_else(|| self.focused_floating_window().copied())
+        self.restore_focus_candidate()
+    }
+
+    /// The normal target for keyboard selection, without restoring or activating it.
+    pub(crate) fn restore_focus_candidate(&self) -> Option<Window> {
+        self.presented_monocle()
+            .copied()
+            .or(self.maximized_window)
+            .or_else(|| {
+                self.containers()
+                    .get(self.focused_container_idx())
+                    .and_then(|container| container.focused_window().copied())
+                    .filter(|_| matches!(self.layer, WorkspaceLayer::Tiling))
+                    .or_else(|| self.focused_floating_window().copied())
+            })
     }
 
     // A populated monocle is the only window group restored on selection.

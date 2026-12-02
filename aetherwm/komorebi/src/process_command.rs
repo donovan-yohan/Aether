@@ -103,6 +103,7 @@ use stackbar_manager::STACKBAR_UNFOCUSED_TEXT_COLOUR;
 
 #[tracing::instrument]
 pub fn listen_for_commands(wm: Arc<Mutex<WindowManager>>) {
+    crate::overview::start(Arc::clone(&wm));
     std::thread::spawn(move || {
         loop {
             let wm = wm.clone();

@@ -172,6 +172,14 @@ impl Monitor {
     }
 
     pub fn load_focused_workspace(&mut self, mouse_follows_focus: bool) -> eyre::Result<()> {
+        self.load_workspace_visibility(Some(mouse_follows_focus))
+    }
+
+    pub(crate) fn load_focused_workspace_passively(&mut self) -> eyre::Result<()> {
+        self.load_workspace_visibility(None)
+    }
+
+    fn load_workspace_visibility(&mut self, activate: Option<bool>) -> eyre::Result<()> {
         crate::animation::suppress_movement_animations_after_workspace_switch();
 
         let focused_idx = self.focused_workspace_idx();
@@ -186,7 +194,12 @@ impl Monitor {
         let monitor_wp = self.wallpaper.clone();
         for (i, workspace) in self.workspaces_mut().iter_mut().enumerate() {
             if i == focused_idx {
-                workspace.restore(mouse_follows_focus, hmonitor, &monitor_wp)?;
+                if let Some(mouse_follows_focus) = activate {
+                    workspace.restore(mouse_follows_focus, hmonitor, &monitor_wp)?;
+                } else {
+                    workspace.restore_visibility();
+                    workspace.apply_wallpaper(hmonitor, &monitor_wp)?;
+                }
             } else {
                 workspace.hide(None);
             }

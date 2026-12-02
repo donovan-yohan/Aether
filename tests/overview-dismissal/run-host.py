@@ -3,6 +3,7 @@
 import argparse
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -41,8 +42,10 @@ cb += '        _ => LRESULT(0),\n    }\n}'
 helpers = '\n'.join(function(n) for n in ('retire_capture', 'clear_capture', 'foreground_identity', 'owns_foreground', 'restore_if_owned')
                     if f'fn {n}(' in native)
 program = Path(__file__).with_name('fixture.rs').read_text(encoding='utf-8')
+if 'fn select_workspace(' in native:
+    program = program.replace('numbered_selection:', 'selection:')
 for name, value in [('ENTRY', entry), ('OPEN', opening), ('CLOSE', close), ('CB', cb), ('HELPERS', helpers),
-                    ('SELECT_ARGS', ', _: &[Screen]' if 'screens: &[Screen]' in function('select_numbered_workspace') else '')]:
+                    ('SELECT_ARGS', ', _: &[Screen]' if 'fn select_numbered_workspace(' in native and 'screens: &[Screen]' in function('select_numbered_workspace') else '')]:
     token = f'/*{name}*/'
     assert program.count(token) == 1, token
     program = program.replace(token, value)
@@ -51,5 +54,9 @@ with tempfile.TemporaryDirectory(prefix='overview-dismissal-') as d:
     source = Path(d) / 'host.rs'
     exe = source.with_suffix('')
     source.write_text(program, encoding='utf-8')
-    subprocess.run(['rustc', '--edition=2024', '--test', str(source), '-o', str(exe)], check=True)
+    subprocess.run(['rustc', '--edition=2024', '--test', *(['--cfg', 'guarded_selection'] if 'fn select_workspace(' in native else []), str(source), '-o', str(exe)], check=True)
     subprocess.run([str(exe), '--test-threads=1'], check=True)
+
+if not args.baseline or 'fn select_workspace(' in native:
+    subprocess.run([sys.executable, str(Path(__file__).with_name('selection-host.py')),
+                    *(['--baseline', args.baseline] if args.baseline else [])], check=True)

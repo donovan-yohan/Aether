@@ -230,7 +230,7 @@ mod overview_edit {
         assert_eq!(views[1].workspaces.len(), 2, "dense slot one is not a painted card");
         let keyboard = views[0].workspaces[0].route.unwrap();
         let pointer = views[1].workspaces[1].route.unwrap();
-        assert_eq!(views[1].workspaces[1].numbered_selection, Some(pointer));
+        assert_eq!(views[1].workspaces[1].selection, Some(pointer));
         let before = views[1].workspaces[1].windows.iter().map(|w| w.rect).collect::<Vec<_>>();
         assert_eq!(before.len(), 2);
         assert_ne!(before[0].left, before[1].left);

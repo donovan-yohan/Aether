@@ -8,6 +8,7 @@
 //! valid drop sends a real window move. Windows of hidden workspaces are parked off-screen
 //! (see `park.rs`) where DWM keeps drawing them, so their thumbnails are live too.
 
+#[cfg(test)]
 use crate::DATA_DIR;
 use crate::core::DefaultLayout;
 use crate::core::Layout;
@@ -31,12 +32,10 @@ use lazy_static::lazy_static;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::io::Write;
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
-use uds_windows::UnixStream;
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::LPARAM;
@@ -128,7 +127,7 @@ pub struct WorkspaceView {
     pub windows: Vec<WindowView>,
     pub focused: Option<isize>,
     route: Option<WorkspaceRoute>,
-    numbered_selection: Option<WorkspaceRoute>,
+    selection: Option<WorkspaceRoute>,
 }
 
 #[derive(Clone, Debug)]
@@ -408,25 +407,107 @@ impl WorkspaceRoute {
     }
 }
 
-fn select_numbered_workspace(route: WorkspaceRoute, window: Option<isize>, screens: &[Screen]) -> bool {
-    crate::hypr::ipc::with_overview_wm(|wm| {
-        let Some((m, slot)) = route.resolve_live(wm, false) else { return false };
-        // The WM acquisition can wait. Do not apply a choice after another app took focus.
-        if !owns_foreground(screens) { return false; }
-        if wm.process_command(SocketMessage::FocusMonitorWorkspaceNumber(m, slot), std::io::sink()).is_err() {
+fn select_workspace(
+    wm: &Mutex<WindowManager>,
+    screens: &[Screen],
+    route: WorkspaceRoute,
+    numbered: bool,
+    clicked: Option<(isize, (u32, u32))>,
+    original_card: bool,
+) -> bool {
+    let Some(mut wm) = wm.try_lock_for(Duration::from_secs(1)) else {
+        return false;
+    };
+    if wm.is_paused
+        || crate::quit::requested()
+        || numbered != crate::hypr::numbered_workspaces()
+        || wm
+            .virtual_desktop_id
+            .as_ref()
+            .is_some_and(|id| crate::current_virtual_desktop().as_ref() != Some(id))
+    {
+        return false;
+    }
+    let Some((m, w)) = route.resolve_live(&wm, false) else {
+        return false;
+    };
+    let workspace = &wm.monitors()[m].workspaces()[w];
+    if clicked.is_some_and(|(hwnd, owner)| {
+        owner.0 == 0
+            || owner.1 == 0
+            || WindowsApi::window_thread_process_id(hwnd) != owner
+            || !workspace.contains_window(hwnd)
+    }) {
+        return false;
+    }
+    let changed = wm.focused_monitor_idx() != m || wm.monitors()[m].focused_workspace_idx() != w;
+    if !changed && original_card && clicked.is_none() {
+        return false; // ordinary dismissal hands back the original foreground (possibly unmanaged)
+    }
+    let target = clicked.or_else(|| {
+        workspace
+            .restore_focus_candidate()
+            .map(|win| (win.hwnd, WindowsApi::window_thread_process_id(win.hwnd)))
+    });
+    let empty = workspace.is_empty();
+    // No producer-side foreground sample authorizes a later WM mutation.
+    if !owns_foreground(screens) {
+        return false;
+    }
+    crate::hypr::special::ordinary_focus_requested();
+    if changed {
+        // Route was resolved under this lock. Do not route through the ordinary activating
+        // load: restore, layout and wallpaper may all take time before the chosen HWND is ready.
+        if wm.focus_monitor(m).is_err() || wm.monitors_mut()[m].focus_workspace(w).is_err() {
             return false;
         }
-        if wm.focused_monitor_idx() != m || wm.monitors()[m].focused_workspace_idx() != slot {
-            return false;
+        let offset = wm.work_area_offset;
+        let monitor = &mut wm.monitors_mut()[m];
+        let loaded = monitor.load_focused_workspace_passively().and_then(|()| {
+            // A managed maximized window has no tiles to place. The normal layout path
+            // issues SW_MAXIMIZE (an activating show), even after an external switch.
+            if monitor.workspaces()[w].maximized_window.is_none() {
+                monitor.update_focused_workspace(offset)?;
+            }
+            Ok(())
+        });
+        wm.tidy_dynamic_workspaces();
+        wm.update_known_hwnds();
+        wm.publish_selected_workspace();
+        crate::border_manager::send_notification(None);
+        crate::transparency_manager::send_notification();
+        crate::stackbar_manager::send_notification();
+        if let Err(error) = loaded {
+            tracing::warn!(%error, "could not finish loading overview selection");
+            return true; // selection already changed; never hand back the old workspace's HWND
         }
-        if let Some(hwnd) = window
-            && wm.monitors()[m].workspaces()[slot].contains_window(hwnd)
+    }
+    // One best-effort handoff. No default activation first, no queued raise or retry.
+    if empty && target.is_none() {
+        if let Ok(hwnd) = WindowsApi::desktop_window()
             && owns_foreground(screens)
         {
-            unsafe { let _ = SetForegroundWindow(HWND(hwnd as _)); }
+            unsafe {
+                let _ = SetForegroundWindow(HWND(hwnd as _));
+            }
         }
-        true
-    })
+    } else if let Some((hwnd, owner)) = target
+        && wm.monitors()[m].workspaces()[w].contains_window(hwnd)
+    {
+        let handed_off = restore_if_owned(screens, Some((hwnd, owner)));
+        // Retain keyboard mouse-follows-focus only for a confirmed handoff, never for
+        // an explicitly clicked thumbnail or a foreground attempt Windows refused.
+        if handed_off
+            && changed
+            && clicked.is_none()
+            && wm.mouse_follows_focus
+            && let Ok(rect) = WindowsApi::window_rect(hwnd)
+            && WindowsApi::foreground_window().ok() == Some(hwnd)
+        {
+            let _ = WindowsApi::center_cursor_in_rect(&rect);
+        }
+    }
+    true
 }
 
 /// Apply one release under the WM lock, after revalidating both live workspace incarnations.
@@ -532,16 +613,20 @@ lazy_static! {
 
 static OVERVIEW: OnceLock<Sender<Job>> = OnceLock::new();
 
+pub(crate) fn start(wm: Arc<Mutex<WindowManager>>) {
+    OVERVIEW.get_or_init(|| {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        std::thread::spawn(move || run(receiver, wm));
+        sender
+    });
+}
+
 /// Opens the overview, or closes it when it is open
 pub fn toggle(wm: &mut WindowManager) {
+    let Some(sender) = OVERVIEW.get() else { return };
     let return_to = foreground_identity();
     EDIT_SURFACE.lock().ready = false;
     let snapshot = snapshot(wm);
-    let sender = OVERVIEW.get_or_init(|| {
-        let (sender, receiver) = crossbeam_channel::unbounded();
-        std::thread::spawn(move || run(receiver));
-        sender
-    });
     let _ = sender.send(Job::Toggle(snapshot, return_to));
 }
 
@@ -570,7 +655,7 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
                 monitor.update_workspace_globals(idx, offset);
             }
             let workspace = &mut monitor.workspaces_mut()[idx];
-            let selection = if !blocked && (numbered || drop_allowed) {
+            let selection = if !blocked {
                 let identity = if numbered {
                     &mut workspace.numbered_overview_identity
                 } else {
@@ -586,7 +671,7 @@ fn snapshot(wm: &mut WindowManager) -> Vec<MonitorView> {
             let route = selection.filter(|_| drop_allowed);
             let projection = (!shown && route.is_some()).then(|| workspace.project_tiles());
             let mut view = workspace_view(workspace, work_area, shown, route, projection.as_deref());
-            view.numbered_selection = selection.filter(|_| numbered);
+            view.selection = selection;
             workspaces.push(view);
         }
 
@@ -678,7 +763,7 @@ fn workspace_view(
         windows,
         focused,
         route,
-        numbered_selection: None,
+        selection: None,
     }
 }
 
@@ -780,15 +865,6 @@ fn raw_rect(hwnd: isize) -> Option<RECT> {
     let mut r = RECT::default();
     unsafe { GetWindowRect(HWND(hwnd as _), &mut r) }.ok()?;
     Some(r)
-}
-
-fn send(message: &SocketMessage) -> bool {
-    if let Ok(bytes) = message.as_bytes()
-        && let Ok(mut stream) = UnixStream::connect(DATA_DIR.join("komorebi.sock"))
-    {
-        return stream.write_all(&bytes).is_ok();
-    }
-    false
 }
 
 fn point_of(lparam: LPARAM) -> POINT {
@@ -1313,7 +1389,7 @@ impl Screen {
     }
 
     fn refresh_card(&mut self, tile: usize, mut workspace: WorkspaceView) {
-        workspace.numbered_selection = self.view.workspaces[tile].numbered_selection;
+        workspace.selection = self.view.workspaces[tile].selection;
         self.thumbs.retain(|thumb| {
             let keep = thumb.workspace != tile || thumb.hwnd.is_none();
             if !keep {
@@ -1608,17 +1684,18 @@ fn owns_foreground(screens: &[Screen]) -> bool {
 }
 
 // Activation is best-effort. Never retry after teardown or unlock/attach another input thread.
-fn restore_if_owned(screens: &[Screen], target: Option<(isize, (u32, u32))>) {
+fn restore_if_owned(screens: &[Screen], target: Option<(isize, (u32, u32))>) -> bool {
     if let Some((hwnd, owner)) = target
         && !crate::park::is_parked(hwnd)
         && (crate::Window { hwnd }).visible_workspace_owner() == Some(owner)
         && owns_foreground(screens)
     {
-        let _ = unsafe { SetForegroundWindow(HWND(hwnd as _)) };
+        return unsafe { SetForegroundWindow(HWND(hwnd as _)) }.as_bool();
     }
+    false
 }
 
-fn run(receiver: Receiver<Job>) {
+fn run(receiver: Receiver<Job>, wm: Arc<Mutex<WindowManager>>) {
     while let Ok(job) = receiver.recv() {
         let Job::Toggle(views, return_to) = job;
         INPUT.lock().clear();
@@ -1862,34 +1939,24 @@ fn run(receiver: Receiver<Job>) {
             continue;
         }
 
-        // A rejected selection is a dismissal, not a successful handoff. Never restore
-        // the old workspace's window after an accepted selection or an accepted drop.
-        let mut return_target = return_to;
-        if let Some((m, card, window)) = chosen
-            && let Some(view) = screens.get(m).map(|s| &s.view)
-            && let Some(workspace) = view.workspaces.get(card)
-            && owns_foreground(&screens)
-        {
-            // An empty view still paints a placeholder tile; it is not a real workspace.
-            let same_card = view.focused && card == view.focused_workspace;
-            let target = window.or(workspace.focused)
-                .map(|hwnd| (hwnd, WindowsApi::window_thread_process_id(hwnd)));
-            if view.numbered {
-                if workspace.numbered_selection.is_some_and(|route| select_numbered_workspace(route, window, &screens)) {
-                    screens[m].zoom_into = card;
-                    return_target = if same_card && window.is_none() { return_to } else { None };
-                }
-            } else if !crate::hypr::numbered_workspaces() {
-                if send(&SocketMessage::FocusMonitorWorkspaceNumber(m, card)) {
-                    return_target = if same_card && window.is_none() { return_to } else { target };
-                    screens[m].zoom_into = card;
-                }
-            }
-        }
+        // A rejected selection is a dismissal. Keep the overlays alive through the actual
+        // WM decision; a queued command or a successful socket write is not a handoff.
+        let selection = chosen.and_then(|(m, card, window)| {
+            let screen = screens.get_mut(m)?;
+            let route = screen.view.workspaces.get(card)?.selection?;
+            let original_card = screen.view.focused && screen.view.focused_workspace == card;
+            let clicked = window.map(|hwnd| (hwnd, WindowsApi::window_thread_process_id(hwnd)));
+            screen.zoom_into = card;
+            Some((route, screen.view.numbered, clicked, original_card))
+        });
         if owns_foreground(&screens) {
             animate(&screens, false);
         }
-        restore_if_owned(&screens, return_target);
+        if !selection.is_some_and(|(route, numbered, clicked, original_card)| {
+            select_workspace(&wm, &screens, route, numbered, clicked, original_card)
+        }) {
+            restore_if_owned(&screens, return_to);
+        }
         for screen in screens.drain(..) {
             screen.destroy();
         }
@@ -2521,7 +2588,7 @@ mod drop_tests {
             windows: vec![],
             focused: None,
             route: Some(route),
-            numbered_selection: None,
+            selection: None,
         };
         let screen = Screen {
             overlay: -7,

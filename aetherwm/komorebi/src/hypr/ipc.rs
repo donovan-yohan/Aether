@@ -640,12 +640,6 @@ pub fn on_state(state: &State) {
     broadcast(&events);
 }
 
-pub(crate) fn with_overview_wm(apply: impl FnOnce(&mut WindowManager) -> bool) -> bool {
-    let Some(wm) = WM.lock().clone() else { return false };
-    let Some(mut wm) = wm.try_lock_for(std::time::Duration::from_secs(1)) else { return false };
-    !wm.is_paused && super::numbered_workspaces() && apply(&mut wm)
-}
-
 pub fn start(wm: Arc<Mutex<WindowManager>>) {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
