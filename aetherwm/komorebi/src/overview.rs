@@ -415,8 +415,16 @@ fn select_workspace(
     clicked: Option<(isize, (u32, u32))>,
     original_card: bool,
 ) -> bool {
-    let Some(mut wm) = wm.try_lock_for(Duration::from_secs(1)) else {
-        return false;
+    // The HWNDs and their posted close/display messages belong to this thread. Do not
+    // block its pump behind a WM operation (which can itself be waiting on an HWND).
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut wm = loop {
+        if selection_cancelled() || !owns_foreground(screens) || Instant::now() >= deadline {
+            return false;
+        }
+        if let Some(wm) = wm.try_lock_for(Duration::from_millis(8)) {
+            break wm;
+        }
     };
     if wm.is_paused
         || crate::quit::requested()
@@ -451,23 +459,29 @@ fn select_workspace(
     });
     let empty = workspace.is_empty();
     // No producer-side foreground sample authorizes a later WM mutation.
-    if !owns_foreground(screens) {
+    if selection_cancelled() || !owns_foreground(screens) {
         return false;
     }
-    crate::hypr::special::ordinary_focus_requested();
     if changed {
-        // Route was resolved under this lock. Do not route through the ordinary activating
-        // load: restore, layout and wallpaper may all take time before the chosen HWND is ready.
-        if wm.focus_monitor(m).is_err() || wm.monitors_mut()[m].focus_workspace(w).is_err() {
+        let offset = wm.work_area_offset;
+        if wm.monitors()[m].focused_workspace_idx() != w
+            && !switch_overview_workspace(&mut wm, m, w, screens)
+        {
             return false;
         }
-        let offset = wm.work_area_offset;
+        // Both indices are live under this lock. A refused switch must never leave
+        // the monitor ring (or the focus notification) pointing at the refused route.
+        wm.focus_existing_monitor(m);
         let monitor = &mut wm.monitors_mut()[m];
-        let loaded = monitor.load_focused_workspace_passively().and_then(|()| {
-            // A managed maximized window has no tiles to place. The normal layout path
-            // issues SW_MAXIMIZE (an activating show), even after an external switch.
-            if monitor.workspaces()[w].maximized_window.is_none() {
-                monitor.update_focused_workspace(offset)?;
+        let hmonitor = monitor.id;
+        let wallpaper = monitor.wallpaper.clone();
+        monitor.update_workspace_globals(w, offset);
+        let workspace = &mut monitor.workspaces_mut()[w];
+        let loaded = workspace.apply_wallpaper(hmonitor, &wallpaper).and_then(|()| {
+            // Scrolling layout may itself park an offscreen tile. Do not lay out over
+            // an app that took foreground during restore or wallpaper application.
+            if !selection_cancelled() && owns_foreground(screens) {
+                workspace.update_after_overview_selection()?;
             }
             Ok(())
         });
@@ -483,18 +497,21 @@ fn select_workspace(
         }
     }
     // One best-effort handoff. No default activation first, no queued raise or retry.
+    let can_activate = || {
+        if selection_cancelled() || !owns_foreground(screens) {
+            return false;
+        }
+        crate::hypr::special::ordinary_focus_requested();
+        true
+    };
     if empty && target.is_none() {
-        if let Ok(hwnd) = WindowsApi::desktop_window()
-            && owns_foreground(screens)
-        {
-            unsafe {
-                let _ = SetForegroundWindow(HWND(hwnd as _));
-            }
+        if let Ok(hwnd) = WindowsApi::desktop_window() && can_activate() {
+            let _ = unsafe { SetForegroundWindow(HWND(hwnd as _)) };
         }
     } else if let Some((hwnd, owner)) = target
         && wm.monitors()[m].workspaces()[w].contains_window(hwnd)
     {
-        let handed_off = restore_if_owned(screens, Some((hwnd, owner)));
+        let handed_off = handoff_if(Some((hwnd, owner)), can_activate);
         // Retain keyboard mouse-follows-focus only for a confirmed handoff, never for
         // an explicitly clicked thumbnail or a foreground attempt Windows refused.
         if handed_off
@@ -502,12 +519,88 @@ fn select_workspace(
             && clicked.is_none()
             && wm.mouse_follows_focus
             && let Ok(rect) = WindowsApi::window_rect(hwnd)
+            && !selection_cancelled()
             && WindowsApi::foreground_window().ok() == Some(hwnd)
         {
             let _ = WindowsApi::center_cursor_in_rect(&rect);
         }
     }
-    true
+    changed || !selection_cancelled()
+}
+
+fn selection_cancelled() -> bool {
+    pump();
+    INPUT.lock().iter().any(|input| matches!(input, Input::Cancel)) || crate::quit::requested()
+}
+
+/// Show the destination first; keep the old route until the outgoing hides are admitted.
+/// The overview owns the transition, so there is no second slide to finish later.
+fn switch_overview_workspace(
+    wm: &mut WindowManager,
+    m: usize,
+    to: usize,
+    screens: &[Screen],
+) -> bool {
+    let from = wm.monitors()[m].focused_workspace_idx();
+    // The WM lock keeps membership stable. An app on any already-shown workspace
+    // wins over the click; an unrelated unmanaged foreground is never activated over.
+    let incumbents: std::collections::HashSet<_> = wm.monitors().iter()
+        .filter_map(|monitor| monitor.focused_workspace())
+        .flat_map(Workspace::member_windows)
+        .map(|window| window.hwnd)
+        .collect();
+    let can_finish = || !selection_cancelled()
+        && WindowsApi::foreground_window().is_ok_and(|fg| fg != 0 && !incumbents.contains(&fg));
+    if !owns_foreground(screens) {
+        return false;
+    }
+    let mut preparing = true;
+    let mut exposed = Vec::new();
+    wm.monitors_mut()[m].workspaces_mut()[to].restore_visibility_with(|window| {
+        preparing = preparing && can_finish();
+        if preparing {
+            if window.visible_workspace_owner().is_none() {
+                exposed.push((window, WindowsApi::window_thread_process_id(window.hwnd)));
+            }
+            window.restore();
+        }
+    });
+    let mut hidden = Vec::new();
+    let finished = preparing && wm.monitors()[m].workspaces()[from].member_windows().all(|window| {
+        if let Some(owner) = window.visible_workspace_owner() {
+            // Native visibility is not a compare-and-swap with foreground. Sample
+            // immediately before admission, not once for the whole workspace.
+            if !can_finish() {
+                return false;
+            }
+            window.hide();
+            hidden.push((window, owner));
+        }
+        true
+    });
+    if finished && can_finish() {
+        let monitor = &mut wm.monitors_mut()[m];
+        if monitor.focus_workspace(to).is_ok() {
+            crate::animation::workspace::workspace_shown_immediately(monitor.id, to);
+            return true;
+        }
+    }
+    // No monitor selection, wallpaper, launcher epoch or published route to undo.
+    // Invert only our visibility writes, not sleeping stack members.
+    for (window, owner) in exposed {
+        // A second user choice during compensation belongs to the ordinary native
+        // foreground receiver. Never park that HWND or publish the refused click for it.
+        if WindowsApi::window_thread_process_id(window.hwnd) == owner
+            && WindowsApi::foreground_window().ok() != Some(window.hwnd)
+        {
+            window.hide();
+        }
+    }
+    for (window, owner) in hidden {
+        window.restore_for_workspace_owner(owner);
+    }
+    crate::border_manager::send_notification(None);
+    false
 }
 
 /// Apply one release under the WM lock, after revalidating both live workspace incarnations.
@@ -1671,10 +1764,18 @@ fn owns_foreground(screens: &[Screen]) -> bool {
 
 // Activation is best-effort. Never retry after teardown or unlock/attach another input thread.
 fn restore_if_owned(screens: &[Screen], target: Option<(isize, (u32, u32))>) -> bool {
+    handoff_if(target, || owns_foreground(screens))
+}
+
+fn handoff_if(
+    target: Option<(isize, (u32, u32))>,
+    allowed: impl FnOnce() -> bool,
+) -> bool {
     if let Some((hwnd, owner)) = target
         && !crate::park::is_parked(hwnd)
         && (crate::Window { hwnd }).visible_workspace_owner() == Some(owner)
-        && owns_foreground(screens)
+        && allowed()
+        && WindowsApi::window_thread_process_id(hwnd) == owner
     {
         return unsafe { SetForegroundWindow(HWND(hwnd as _)) }.as_bool();
     }
@@ -1939,7 +2040,8 @@ fn run(receiver: Receiver<Job>, wm: Arc<Mutex<WindowManager>>) {
             animate(&screens, false);
         }
         if !selection.is_some_and(|(route, numbered, clicked, original_card)| {
-            select_workspace(&wm, &screens, route, numbered, clicked, original_card)
+            !selection_cancelled()
+                && select_workspace(&wm, &screens, route, numbered, clicked, original_card)
         }) {
             restore_if_owned(&screens, return_to);
         }

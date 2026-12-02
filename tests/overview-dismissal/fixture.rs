@@ -95,6 +95,8 @@ enum Input {
     LostCapture,
     Cancel,
 }
+fn pump() {}
+mod quit { pub fn requested() -> bool { false } }
 fn point_of(_: LPARAM) -> POINT {
     POINT
 }
@@ -134,8 +136,13 @@ struct Ws {
 impl Screen {
     fn place(&self, _: f64) {}
     fn destroy(self) {
-        STATE.lock().destroyed.push(self.overlay)
+        /*RETIRE*/
     }
+}
+unsafe fn DestroyWindow(h: HWND) -> Result<(), ()> {
+    STATE.lock().destroyed.push(h.0);
+    callback(h, WM_DESTROY, WPARAM(0), LPARAM(0));
+    Ok(())
 }
 fn highlight_target(_: Option<(isize, usize)>) {}
 fn select_numbered_workspace(_: u32, _: Option<isize> /*SELECT_ARGS*/) -> bool {
@@ -151,6 +158,7 @@ fn select_workspace(_: &(), screens: &[Screen], _: u32, numbered: bool,
     true
 }
 mod hypr {
+    pub mod special { pub fn ordinary_focus_requested() {} }
     pub fn numbered_workspaces() -> bool {
         false
     }
@@ -196,6 +204,9 @@ unsafe fn SetWindowPos(
 }
 fn animate(s: &[Screen], opening: bool) {
     let late = STATE.lock().late;
+    if !opening && (late == 6 || late == 7) {
+        callback(HWND(s[0].overlay), if late == 6 { WM_CLOSE } else { WM_DISPLAYCHANGE }, WPARAM(0), LPARAM(0));
+    }
     if late == 3 && opening {
         callback(HWND(s[1].overlay), WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
     }
@@ -317,12 +328,14 @@ fn session(
         s.cap = 32;
     }
     *CAPTURED.lock() = Some((32, POINT, false));
+    EDIT_SURFACE.lock().screens = vec![(31, ()), (32, ())];
     EDIT_SURFACE.lock().ready = true;
     for _ in 0..1 {
         let press = Some(String::new());
         /*CLOSE*/
     }
     assert_eq!(STATE.lock().destroyed, [31, 32]);
+    assert!(EDIT_SURFACE.lock().screens.is_empty());
     assert!(!EDIT_SURFACE.lock().ready);
 }
 #[test]
@@ -330,6 +343,13 @@ fn cancel_transfers_to_original_before_removing_both_overlays() {
     session(None, None, 32, 0, false, false, false);
     assert_eq!(STATE.lock().attempts, [11]);
     assert_eq!(STATE.lock().releases, 1);
+}
+#[test]
+fn close_or_display_change_after_click_refuses_selection_and_retires_both_surfaces() {
+    for late in [6, 7] {
+        session(Some((0, 0, Some(22))), None, 31, late, false, false, false);
+        assert_eq!(STATE.lock().attempts, [11]);
+    }
 }
 #[test]
 fn closing_pump_cannot_recapture() {

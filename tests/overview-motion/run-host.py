@@ -32,6 +32,12 @@ with tempfile.TemporaryDirectory(prefix='aether-overview-motion-') as scratch:
     (stage / 'hypr').mkdir()
     (stage / 'conf.rs').rename(stage / 'hypr/conf.rs')
     program = (Path(__file__).with_name('loop-fixture.rs')).read_text(encoding='utf-8')
+    # The shared parser also recognizes per-display layouts; only its prefix is needed here.
+    layout = SRC / 'hypr/display_layout.rs'
+    if layout.exists():
+        prefix = re.search(r'(?m)^pub\(super\) const PREFIX: .*?;$', layout.read_text())
+        assert prefix
+        program = program.replace('mod hypr {', 'mod hypr {\n    mod display_layout { ' + prefix[0] + ' }', 1)
     functions = '\n'.join(function(looks, name) for name in ('builtin_bezier', 'bezier', 'leaf', 'duration', 'resolve_overview_motion')
                           if re.search(rf'(?m)^fn {name}\b', looks))
     functions = functions.replace('super::conf::Animation', 'conf::Animation')

@@ -912,6 +912,16 @@ impl Workspace {
         Ok(projection)
     }
 
+    /// The overview already supplied the transition. Never schedule a movement/slide
+    /// cleanup, or issue an activating SW_MAXIMIZE for a managed maximized window.
+    pub(crate) fn update_after_overview_selection(&mut self) -> eyre::Result<()> {
+        if self.maximized_window.is_none() {
+            self.update_inner(false, None, false)?;
+            self.placement_identity = Default::default();
+        }
+        Ok(())
+    }
+
     pub(crate) fn layout_rule(&self) -> Option<&Layout> {
         self.layout_rules
             .iter()

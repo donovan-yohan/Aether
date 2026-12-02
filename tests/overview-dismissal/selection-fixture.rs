@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicIsize, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 type Result<T> = std::result::Result<T, ()>;
 macro_rules! quiet {
@@ -31,6 +31,22 @@ thread_local! {
     static ATTEMPTS: RefCell<Vec<isize>> = const { RefCell::new(vec![]) };
     static RESTORES: RefCell<Vec<isize>> = const { RefCell::new(vec![]) };
     static NUMBERED: Cell<bool> = const { Cell::new(false) };
+    static ZOOM_MESSAGE: Cell<isize> = const { Cell::new(0) };
+    static START_MONITOR: Cell<usize> = const { Cell::new(0) };
+    static PUBLISHED: RefCell<Vec<(usize,usize)>> = const { RefCell::new(vec![]) };
+    static LAYOUTS: Cell<usize> = const { Cell::new(0) };
+    static DURING_WALLPAPER: Cell<isize> = const { Cell::new(0) };
+    static WALLPAPER: Cell<usize> = const { Cell::new(0) };
+    static PUMP_ACK: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    static POSTED: Arc<AtomicIsize> = Arc::new(AtomicIsize::new(0));
+    static CANCEL_AT_LOCK: Cell<bool> = const { Cell::new(false) };
+    static AFTER_FIRST_HIDE: Cell<isize> = const { Cell::new(0) };
+    static CANCEL_ON_RESTORE: Cell<bool> = const { Cell::new(false) };
+    static REFUSE_SLOT: Cell<bool> = const { Cell::new(false) };
+    static REVERSE: Cell<bool> = const { Cell::new(false) };
+    static POSITIONS: RefCell<std::collections::BTreeMap<isize, (i32,i32)>> = Default::default();
+    static SHOWN: Cell<(isize,usize)> = const { Cell::new((1,0)) };
+    static SLIDES: Cell<usize> = const { Cell::new(0) };
     static EMPTY: Cell<bool> = const { Cell::new(false) };
     static CENTERED: Cell<usize> = const { Cell::new(0) };
     static EXTERNAL: Cell<isize> = const { Cell::new(88) };
@@ -40,14 +56,40 @@ thread_local! {
     static QUEUED: Cell<Option<SocketMessage>> = const { Cell::new(None) };
     static WAITING: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
 }
+enum Input { Cancel }
+static INPUT: Mutex<Vec<Input>> = Mutex(StdMutex::new(vec![]));
+struct Surface { ready: bool }
+static EDIT_SURFACE: Mutex<Surface> = Mutex(StdMutex::new(Surface { ready: false }));
+const WM_CLOSE: isize = 1;
+const WM_DISPLAYCHANGE: isize = 2;
+const WM_DESTROY: isize = 3;
+struct LRESULT(isize);
+fn pump() {
+    let message = POSTED.with(|p| p.swap(0, Ordering::SeqCst));
+    if message == 0 { return; }
+    match message {
+        /*CANCEL_MESSAGE*/
+        _ => LRESULT(0),
+    };
+    if let Some(ack) = PUMP_ACK.take() { ack.send(()).unwrap(); }
+}
+#[derive(Default)]
 struct Mutex<T>(StdMutex<T>);
 impl<T> Mutex<T> {
-    fn try_lock_for(&self, _: Duration) -> Option<MutexGuard<'_, T>> {
+    fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
+    fn try_lock_for(&self, timeout: Duration) -> Option<MutexGuard<'_, T>> {
         if let Some(signal) = WAITING.take() {
             assert!(self.0.try_lock().is_err(), "the consumer must encounter the held lock");
             signal.send(()).unwrap();
         }
-        self.0.lock().ok()
+        // Simulate parking_lot's bounded wait: the overview thread, not the WM
+        // holder, has to pump a message posted while this mutex is held.
+        let end = Instant::now() + timeout;
+        loop {
+            if let Ok(guard) = self.0.try_lock() { return Some(guard); }
+            if Instant::now() >= end { return None; }
+            std::thread::yield_now();
+        }
     }
 }
 fn fg() -> isize {
@@ -72,6 +114,17 @@ unsafe fn SetForegroundWindow(h: HWND) -> bool {
 }
 struct WindowsApi;
 impl WindowsApi {
+    fn reserve_park_placement(
+        h: isize, owner: (u32,u32), _: bool, _: bool,
+        write: impl FnOnce(&dyn Fn(i32,i32) -> Result<()>) -> Result<()>, fail: impl FnOnce(),
+    ) -> impl FnOnce() {
+        move || {
+            if Self::window_thread_process_id(h) != owner || write(&|x,y| {
+                POSITIONS.with_borrow_mut(|p| p.insert(h,(x,y)));
+                Ok(())
+            }).is_err() { fail(); }
+        }
+    }
     fn foreground_window() -> Result<isize> {
         Ok(fg())
     }
@@ -96,9 +149,28 @@ impl WindowsApi {
 mod border_manager { pub fn send_notification(_: Option<isize>) {} }
 mod transparency_manager { pub fn send_notification() {} }
 mod stackbar_manager { pub fn send_notification() {} }
+// Execute the real park/unpark ledger and origin callbacks. The native placement
+// leaf writes an observable rectangle; it cannot activate and it never invents an inverse.
 mod park {
-    pub(super) fn is_parked(_: isize) -> bool {
-        false
+    use super::{HWND, Mutex, WindowsApi, POSITIONS};
+    use std::{collections::HashMap, sync::{Arc, LazyLock}};
+    /*PARK_TYPES*/
+    static PARKED: LazyLock<Mutex<HashMap<isize, ParkState>>> = LazyLock::new(Default::default);
+    pub(super) fn reset() { PARKED.lock().clear(); }
+    fn save(_: &HashMap<isize, ParkState>) {} // no crash-recovery file in this fixture
+    #[derive(Default)] struct RECT { left: i32, top: i32 }
+    unsafe fn GetWindowRect(h: HWND, r: &mut RECT) -> super::Result<()> {
+        (r.left, r.top) = POSITIONS.with_borrow(|p| p[&h.0]);
+        Ok(())
+    }
+    /*PARK*/
+}
+fn origin(h: isize) -> (i32, i32) { (h as i32 * 10, h as i32) }
+fn assert_parked(hidden: &[isize]) {
+    for h in [11,12,13,21,22,41] {
+        let parked = h == 13 || hidden.contains(&h);
+        assert_eq!(park::is_parked(h), parked, "park ticket for {h}");
+        assert_eq!(POSITIONS.with_borrow(|p| p[&h]), if parked { (-24000,-24000) } else { origin(h) }, "window origin for {h}");
     }
 }
 mod quit {
@@ -132,7 +204,7 @@ mod hypr {
 struct Route;
 impl Route {
     fn resolve_live(&self, _: &WindowManager, _: bool) -> Option<(usize, usize)> {
-        Some((0, 1))
+        Some((0, usize::from(!REVERSE.get())))
     }
 }
 type WorkspaceRoute = Route;
@@ -143,21 +215,40 @@ struct Window {
 impl From<isize> for Window { fn from(hwnd: isize) -> Self { Self { hwnd } } }
 impl Window {
     /*WINDOW_FOCUS*/
+    fn restore_for_workspace_owner(self, owner: (u32, u32)) {
+        if let Some(run) = park::reserve_unpark_for_owner(self.hwnd, true, Some(owner)).unwrap() {
+            run();
+        }
+    }
     fn maximize(self) {
         activate(self.hwnd);
     }
+    fn hide(self) {
+        park::park(self.hwnd);
+        if self.hwnd == 11 {
+            match AFTER_FIRST_HIDE.get() {
+                -1 => POSTED.with(|p| p.store(1, Ordering::SeqCst)),
+                12 => FG.with(|v| v.store(12, Ordering::SeqCst)),
+                _ => {}
+            }
+        }
+    }
     fn restore(self) {
+        park::unpark(self.hwnd);
         RESTORES.with_borrow_mut(|v| v.push(self.hwnd));
+        if CANCEL_ON_RESTORE.get() { POSTED.with(|p| p.store(1, Ordering::SeqCst)); }
         if DURING_RESTORE.get() {
             FG.with(|v| v.store(EXTERNAL.get(), Ordering::SeqCst));
         }
     }
     fn visible_workspace_owner(self) -> Option<(u32, u32)> {
-        Some(WindowsApi::window_thread_process_id(self.hwnd))
+        (!park::is_parked(self.hwnd)).then(|| WindowsApi::window_thread_process_id(self.hwnd))
     }
 }
 struct Container(Window);
 impl Container {
+    /*CONTAINER_HIDE*/
+    fn windows(&self) -> &[Window] { std::slice::from_ref(&self.0) }
     fn focused_window(&self) -> Option<&Window> {
         Some(&self.0)
     }
@@ -175,6 +266,7 @@ struct Workspace {
     monocle_container: Option<Container>,
     maximized_window: Option<Window>,
     layer: WorkspaceLayer,
+    placement_identity: (),
 }
 impl Workspace {
     fn tiles(ids: &[isize]) -> Self {
@@ -183,6 +275,7 @@ impl Workspace {
             monocle_container: None,
             maximized_window: None,
             layer: WorkspaceLayer::Tiling,
+            placement_identity: (),
         }
     }
     fn contains_window(&self, h: isize) -> bool {
@@ -209,16 +302,32 @@ impl Workspace {
     fn is_empty(&self) -> bool {
         self.tiles.is_empty()
     }
-    fn hide(&mut self, _: Option<isize>) {}
+    fn floating_windows_mut(&mut self) -> &mut [Window] { &mut [] }
+    /*WS_HIDE*/
+    /*MEMBERS*/
     fn apply_wallpaper(&self, _: isize, _: &Option<Wallpaper>) -> Result<()> {
+        WALLPAPER.update(|v| v+1);
+        match DURING_WALLPAPER.get() {
+            -1 => POSTED.with(|p| p.store(WM_CLOSE, Ordering::SeqCst)),
+            21 => FG.with(|v| v.store(21, Ordering::SeqCst)),
+            _ => {}
+        }
         Ok(())
     }
+    fn update_inner(&mut self, animate: bool, _: Option<()>, _: bool) -> Result<()> {
+        LAYOUTS.update(|v| v+1);
+        if animate { SLIDES.update(|v| v + 1); }
+        if let Some(w) = self.maximized_window { w.maximize(); }
+        Ok(())
+    }
+    /*DIRECT_LAYOUT*/
     /*RESTORE*/
 }
 mod animation {
     pub fn suppress_movement_animations_after_workspace_switch() {}
     pub mod workspace {
-        pub(crate) fn workspace_shown(_: isize, _: (), _: &[crate::Workspace], _: usize) {}
+        pub(crate) fn workspace_shown_immediately(m: isize, w: usize) { crate::SHOWN.set((m,w)); }
+        pub(crate) fn workspace_shown(_: isize, _: (), _: &[crate::Workspace], _: usize) { crate::SLIDES.update(|v| v + 1); }
     }
 }
 struct Monitor {
@@ -232,6 +341,8 @@ impl Monitor {
     fn focused_workspace_idx(&self) -> usize {
         self.selected
     }
+    fn focused_workspace(&self) -> Option<&Workspace> { self.spaces.get(self.selected) }
+    fn update_workspace_globals(&mut self, _: usize, _: ()) {}
     fn workspaces(&self) -> &[Workspace] {
         &self.spaces
     }
@@ -239,6 +350,7 @@ impl Monitor {
         &mut self.spaces
     }
     fn focus_workspace(&mut self, w: usize) -> Result<()> {
+        if REFUSE_SLOT.get() { return Err(()); }
         self.selected = w;
         Ok(())
     }
@@ -254,7 +366,8 @@ struct WindowManager {
     virtual_desktop_id: Option<u64>,
     work_area_offset: (),
     mouse_follows_focus: bool,
-    monitors: [Monitor; 1],
+    monitors: [Monitor; 2],
+    focused_monitor: usize,
 }
 impl WindowManager {
     fn monitors(&self) -> &[Monitor] {
@@ -264,20 +377,24 @@ impl WindowManager {
         &mut self.monitors
     }
     fn focused_monitor_idx(&self) -> usize {
-        0
+        self.focused_monitor
     }
     fn focused_monitor_mut(&mut self) -> Option<&mut Monitor> {
-        self.monitors.first_mut()
+        self.monitors.get_mut(self.focused_monitor)
     }
     fn focused_workspace_idx(&self) -> Result<usize> {
         Ok(self.monitors[0].selected)
     }
+    fn focus_existing_monitor(&mut self, m: usize) { self.focus_monitor(m).unwrap(); }
     fn focus_monitor(&mut self, m: usize) -> Result<()> {
-        assert_eq!(m, 0);
+        assert!(m < self.monitors.len());
+        self.focused_monitor = m;
         Ok(())
     }
     fn tidy_dynamic_workspaces(&mut self) {}
-    fn publish_selected_workspace(&self) {}
+    fn publish_selected_workspace(&self) {
+        PUBLISHED.with_borrow_mut(|v| v.push((self.focused_monitor, self.monitors[self.focused_monitor].selected)));
+    }
     fn update_known_hwnds(&mut self) {}
     fn focused_workspace(&self) -> Result<&Workspace> {
         Ok(&self.monitors[0].spaces[self.monitors[0].selected])
@@ -335,7 +452,12 @@ struct Screen {
     zoom_into: usize,
     view: View,
 }
-fn animate(_: &[Screen], _: bool) {}
+fn animate(_: &[Screen], opening: bool) {
+    if !opening && ZOOM_MESSAGE.get() != 0 {
+        POSTED.with(|p| p.store(ZOOM_MESSAGE.get(), Ordering::SeqCst));
+        pump(); // closing animation dispatches onto the overview thread
+    }
+}
 /*GUARDS*/
 /*SELECT*/
 fn choose(wm: &Mutex<WindowManager>, numbered: bool, window: Option<isize>) {
@@ -353,7 +475,8 @@ fn choose(wm: &Mutex<WindowManager>, numbered: bool, window: Option<isize>) {
         },
     }];
     let chosen = Some((0usize, 1usize, window));
-    let return_to = Some((11, WindowsApi::window_thread_process_id(11)));
+    let previous = if START_MONITOR.get() == 1 { 41 } else { 11 };
+    let return_to = Some((previous, WindowsApi::window_thread_process_id(previous)));
     /*CLOSE*/
 }
 fn scenario(
@@ -369,13 +492,14 @@ fn scenario(
         virtual_desktop_id: None,
         mouse_follows_focus: true,
         work_area_offset: (),
+        focused_monitor: START_MONITOR.get(),
         monitors: [Monitor {
             id: 1,
             work_area_size: (),
             wallpaper: None,
             selected: 0,
-            spaces: vec![Workspace::tiles(&[11]), Workspace::tiles(&[21, 22])],
-        }],
+            spaces: vec![Workspace::tiles(&[11, 12, 13]), Workspace::tiles(&[21, 22])],
+        }, Monitor { id: 2, work_area_size: (), wallpaper: None, selected: 0, spaces: vec![Workspace::tiles(&[41])] }],
     })));
     if MAXIMIZED.get() {
         wm.0.lock().unwrap().monitors[0].spaces[1].maximized_window = Some(Window { hwnd: 22 });
@@ -383,6 +507,22 @@ fn scenario(
     if EMPTY.get() {
         wm.0.lock().unwrap().monitors[0].spaces[1] = Workspace::tiles(&[]);
     }
+    if REVERSE.get() {
+        let mut model = wm.0.lock().unwrap();
+        model.monitors[0].spaces.reverse();
+        model.monitors[0].selected = 1;
+    }
+    park::reset();
+    POSITIONS.with_borrow_mut(|p| *p = [11,12,13,21,22,41].map(|h| (h, origin(h))).into());
+    for h in [13,21,22] { park::park(h); } // 13 was already offscreen on the outgoing route
+    assert_parked(&[21,22]);
+    POSTED.with(|p| p.store(0, Ordering::SeqCst));
+    INPUT.lock().clear();
+    WALLPAPER.set(0);
+    LAYOUTS.set(0);
+    PUBLISHED.take();
+    SLIDES.set(0);
+    SHOWN.set((1,usize::from(REVERSE.get())));
     WM.set(Some(wm.clone()));
     FG.with(|f| f.store(31, Ordering::SeqCst));
     ATTEMPTS.take();
@@ -395,11 +535,19 @@ fn scenario(
             WAITING.set(Some(waiting));
             let wm = &wm;
             let fg = FG.with(Clone::clone);
+            let posted = POSTED.with(Clone::clone);
+            let cancel = CANCEL_AT_LOCK.get();
+            let (ack, pumped) = mpsc::channel();
+            if cancel { PUMP_ACK.set(Some(ack)); }
             scope.spawn(move || {
                 let _guard = wm.0.lock().unwrap();
                 locked.send(()).unwrap();
                 apply.recv_timeout(Duration::from_secs(3)).unwrap();
-                fg.store(88, Ordering::SeqCst);
+                if cancel {
+                    posted.store(WM_DISPLAYCHANGE, Ordering::SeqCst);
+                    pumped.recv_timeout(Duration::from_millis(500))
+                        .expect("owner must pump the display message before obtaining the WM lock");
+                } else { fg.store(88, Ordering::SeqCst); }
             });
             ready.recv_timeout(Duration::from_secs(3)).unwrap();
         }
@@ -423,6 +571,7 @@ fn explicit_thumbnail_is_the_only_activation_not_workspace_default() {
     for numbered in [true, false] {
         assert_eq!(scenario(numbered, Some(22), false, false), (1, 22, vec![22], vec![21, 22]));
         assert_eq!(CENTERED.get(), 0);
+        assert_parked(&[11,12]);
     }
 }
 #[test]
@@ -443,6 +592,103 @@ fn maximized_target_does_not_activate_via_layout_after_external_switch() {
     for numbered in [true, false] {
         let (slot, fg, attempts, _) = scenario(numbered, None, false, true);
         assert_eq!((slot, fg, attempts), (1, 88, vec![]));
+    }
+}
+#[test]
+fn outgoing_foreground_survives_restore_of_higher_workspace() { outgoing_wins(false); }
+#[test]
+fn outgoing_foreground_survives_restore_of_lower_workspace() { outgoing_wins(true); }
+fn outgoing_wins(reverse: bool) {
+    EXTERNAL.set(11);
+    REVERSE.set(reverse);
+    for numbered in [false, true] {
+        let (slot, foreground, attempts, _) = scenario(numbered, Some(22), false, true);
+        assert_eq!(foreground, 11);
+        assert!(attempts.is_empty());
+        assert_eq!(POSITIONS.with_borrow(|p| p[&11]), origin(11), "foreground app parked");
+        assert_parked(&[21,22]);
+        assert_eq!(slot, usize::from(reverse));
+        assert_eq!(SHOWN.get(), (1,slot));
+        assert_eq!(SLIDES.get(), 0);
+    }
+}
+#[test]
+fn lifecycle_message_queued_while_waiting_for_wm_refuses_route() {
+    CANCEL_AT_LOCK.set(true);
+    assert_eq!(scenario(true, Some(22), true, false), (0, 11, vec![11], vec![]));
+    assert_parked(&[21,22]);
+}
+#[test]
+fn both_lifecycle_messages_after_click_refuse_the_actual_selection_consumer() {
+    for msg in [WM_CLOSE, WM_DISPLAYCHANGE] {
+        ZOOM_MESSAGE.set(msg);
+        assert_eq!(scenario(false, Some(22), false, false), (0, 11, vec![11], vec![]));
+        assert_parked(&[21,22]);
+        assert!(PUBLISHED.take().is_empty());
+        assert_eq!(WALLPAPER.get(), 0);
+    }
+}
+#[test]
+fn refused_workspace_never_publishes_or_selects_its_monitor() {
+    START_MONITOR.set(1);
+    REFUSE_SLOT.set(true);
+    let (slot,foreground,attempts,_) = scenario(true, Some(22), false, false);
+    assert_eq!((slot,foreground,attempts),(0,41,vec![41]));
+    assert_eq!(WM.with_borrow(|wm| wm.as_ref().unwrap().lock().focused_monitor), 1);
+    assert!(PUBLISHED.take().is_empty());
+    assert_eq!(WALLPAPER.get(), 0);
+    assert_parked(&[21,22]);
+}
+#[test]
+fn other_monitor_winner_keeps_both_rings_unlike_an_accepted_click() {
+    START_MONITOR.set(1);
+    EXTERNAL.set(41);
+    let (slot, foreground, attempts, _) = scenario(true, Some(22), false, true);
+    assert_eq!((slot,foreground,attempts), (0,41,vec![]));
+    assert_eq!(WM.with_borrow(|wm| wm.as_ref().unwrap().lock().focused_monitor), 1);
+    assert!(PUBLISHED.take().is_empty());
+    assert_eq!(WALLPAPER.get(), 0);
+    assert_parked(&[21,22]);
+    assert_eq!(scenario(true, Some(22), false, false).1, 22);
+    assert_eq!(PUBLISHED.take(), [(0,1)]);
+    assert_eq!(WALLPAPER.get(), 1);
+    assert_parked(&[11,12]);
+}
+#[test]
+fn refusal_after_partial_visibility_restores_only_the_previous_presentation() {
+    for switch in [-1, 12] {
+        AFTER_FIRST_HIDE.set(switch);
+        let (slot, foreground, attempts, _) = scenario(true, Some(22), false, false);
+        assert_eq!(slot, 0);
+        assert_eq!(foreground, if switch == 12 { 12 } else { 11 });
+        assert_eq!(attempts, if switch == 12 { vec![] } else { vec![11] });
+        assert_parked(&[21,22]);
+    }
+}
+#[test]
+fn cancel_during_restore_retires_destination_before_handoff() {
+    CANCEL_ON_RESTORE.set(true);
+    let (slot, foreground, attempts, _) = scenario(true, Some(22), false, false);
+    assert_eq!((slot, foreground, attempts), (0, 11, vec![11]));
+    assert_parked(&[21,22]);
+}
+#[test]
+fn overview_zoom_does_not_start_another_workspace_slide() {
+    assert_eq!(scenario(false, Some(22), false, false).1, 22);
+    assert_eq!(SLIDES.get(), 0);
+    assert_eq!(LAYOUTS.get(), 1);
+    assert_eq!(SHOWN.get(), (1,1));
+}
+#[test]
+fn late_wallpaper_switch_or_close_cannot_start_layout_or_activation_after_route_commit() {
+    for winner in [-1,21] {
+        DURING_WALLPAPER.set(winner);
+        let (slot, fg, attempts, _) = scenario(false, Some(22), false, false);
+        assert_eq!((slot, fg), (1, if winner == 21 { 21 } else { 31 }));
+        assert!(attempts.is_empty());
+        assert_eq!(LAYOUTS.get(),0);
+        assert_eq!(PUBLISHED.take(), [(0,1)]);
+        assert_parked(&[11,12]);
     }
 }
 #[test]

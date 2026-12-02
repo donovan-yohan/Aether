@@ -39,12 +39,16 @@ close = run[run.rindex('EDIT_SURFACE.lock().ready = false;'):run.index('// toggl
 cb = native[native.index('extern "system" fn callback('):native.index('        WM_MOUSEMOVE =>')]
 cb += native[native.index('        WM_LBUTTONUP =>'):native.index('        WM_MOUSEWHEEL =>')]
 cb += '        _ => LRESULT(0),\n    }\n}'
-helpers = '\n'.join(function(n) for n in ('retire_capture', 'clear_capture', 'foreground_identity', 'owns_foreground', 'restore_if_owned')
+helpers = '\n'.join(function(n) for n in ('retire_capture', 'clear_capture', 'foreground_identity', 'owns_foreground', 'restore_if_owned', 'handoff_if', 'selection_cancelled')
                     if f'fn {n}(' in native)
+destroy = native[native.index('    fn destroy(self) {'):].split('\n    }', 1)[0]
+start = destroy.find('        EDIT_SURFACE.lock()')
+retire = destroy[start if start >= 0 else destroy.rindex('        unsafe {'):]
+assert 'DestroyWindow(' in retire
 program = Path(__file__).with_name('fixture.rs').read_text(encoding='utf-8')
 if 'fn select_workspace(' in native:
     program = program.replace('numbered_selection:', 'selection:')
-for name, value in [('ENTRY', entry), ('OPEN', opening), ('CLOSE', close), ('CB', cb), ('HELPERS', helpers),
+for name, value in [('ENTRY', entry), ('OPEN', opening), ('CLOSE', close), ('CB', cb), ('HELPERS', helpers), ('RETIRE', retire),
                     ('SELECT_ARGS', ', _: &[Screen]' if 'fn select_numbered_workspace(' in native and 'screens: &[Screen]' in function('select_numbered_workspace') else '')]:
     token = f'/*{name}*/'
     assert program.count(token) == 1, token

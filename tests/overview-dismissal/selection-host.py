@@ -32,14 +32,23 @@ def span(text, left, right):
 
 
 ov, cmd, manager, monitor, ws = map(source, ('overview', 'process_command', 'window_manager', 'monitor', 'workspace'))
+park = source('park')
 old = 'fn select_numbered_workspace(' in ov
 run = item(ov, 'run')
 parts = {
+    'CANCEL_MESSAGE': (span(ov, '        WM_CLOSE | WM_DISPLAYCHANGE | WM_DESTROY =>', '        WM_LBUTTONDOWN =>')
+                       if 'WM_CLOSE | WM_DISPLAYCHANGE | WM_DESTROY =>' in ov else ''),
     'CLOSE': span(run, '// A rejected selection', '        for screen in screens.drain(..)'),
-    'GUARDS': item(ov, 'owns_foreground') + item(ov, 'restore_if_owned'),
+    'GUARDS': ''.join(item(ov, n) for n in ('owns_foreground', 'restore_if_owned', 'handoff_if', 'selection_cancelled', 'switch_overview_workspace') if f'fn {n}(' in ov),
+    'DIRECT_LAYOUT': item(ws, 'update_after_overview_selection', '    ') if 'fn update_after_overview_selection(' in ws else '',
     'SELECT': item(ov, 'select_numbered_workspace' if old else 'select_workspace'),
     'MONITOR_LOAD': span(monitor, '    pub fn load_focused_workspace(', '    /// Updates the `globals`'),
     'MAXIMIZED_LAYOUT': span(ws, 'else if let Some(window) = &mut self.maximized_window {\n                window.maximize();', ' else if !self.containers().is_empty()').replace('self.maximized_window', 'space.maximized_window'),
+    'PARK_TYPES': span(park, 'const PARK_X:', 'lazy_static!'),
+    'PARK': ''.join(item(park, n) for n in ('is_parked', 'park', 'reserve_park_owned', 'reserve_park_for_current', 'unpark', 'unpark_with_mode', 'reserve_unpark_for_owner', 'prepare_restore', 'finish_restore', 'offscreen')),
+    'WS_HIDE': item(ws, 'hide', '    '),
+    'CONTAINER_HIDE': item(source('container'), 'hide', '    '),
+    'MEMBERS': item(ws, 'member_windows', '    '),
     'RESTORE': span(ws, '    pub fn restore(', '    pub(crate) fn layout_area('),
     'WINDOW_FOCUS': item(source('window'), 'focus', '    '),
     'OLD_COMMAND': span(cmd, '            SocketMessage::FocusMonitorWorkspaceNumber(monitor_idx, workspace_idx) =>', '            SocketMessage::FocusNamedWorkspace'),
@@ -61,4 +70,4 @@ with tempfile.TemporaryDirectory(prefix='overview-selection-') as td:
     exe = Path(td) / 'selection'
     src.write_text(fixture, encoding='utf-8')
     subprocess.run(['rustc', '--edition=2024', '--test', *(['--cfg', 'old_selection'] if old else []), str(src), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True, timeout=20)
+    subprocess.run([str(exe), '--test-threads=1'], check=True, timeout=20)
