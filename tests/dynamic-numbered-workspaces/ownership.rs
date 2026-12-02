@@ -501,8 +501,8 @@ fn ownership_ambiguity_weak_live_path_does_not_choose_over_prior_cache() {
     ))).unwrap();
     assert_eq!(
         wm.lock().monitors()[0].display_layout_default,
-        Some(DefaultLayout::Rows),
-        "reload must not turn held path evidence into a new selector"
+        None,
+        "reload revokes the previous rule without granting its replacement on held evidence"
     );
 
     // Positive readoption after uncertainty, then a verified real disconnect.
@@ -1650,7 +1650,8 @@ fn ownership_review_empty_fences_and_accepted_no_slot_publication() {
         .unwrap();
         assert_eq!(
             wm.lock().monitors()[0].display_layout_default,
-            Some(DefaultLayout::Rows)
+            None,
+            "empty inventory cannot authorize the replacement after the old rule is revoked"
         );
         assert_eq!(MONITOR_NOTICES.load(Ordering::SeqCst), before);
         DELIVERED_AREAS.lock().clear();
