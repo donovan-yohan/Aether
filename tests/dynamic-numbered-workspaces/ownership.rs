@@ -14,6 +14,7 @@ mod win32_display_data {
     pub struct Error;
     pub fn connected_displays_all() -> impl Iterator<Item = Result<Device, Error>> {
         super::OBSERVED.lock().clone().into_iter().map(Ok)
+            .chain(super::STARTUP_INCOMPLETE.swap(false, super::Ordering::SeqCst).then_some(Err(Error)))
     }
 }
 mod monitor {
@@ -49,10 +50,14 @@ use monitor_reconciliator::MONITOR_CACHE;
 mod border_manager {
     pub fn send_notification(_: Option<isize>) {}
 }
+fn target_path(device_id: &str) -> String {
+    let (model, port) = device_id.split_once('-').expect("synthetic model-port device ID");
+    format!("DISPLAY#{model}#{port}#fixture")
+}
 fn device(hmonitor: isize, path: &str, serial: Option<&str>) -> win32_display_data::Device {
     win32_display_data::Device {
         hmonitor,
-        device_path: path.into(),
+        device_path: target_path(path),
         device_name: format!("synthetic-{hmonitor}"),
         serial_number_id: serial.map(str::to_owned),
         size: Rect::default(),
@@ -62,13 +67,11 @@ fn device(hmonitor: isize, path: &str, serial: Option<&str>) -> win32_display_da
 fn cache() -> &'static Mutex<HashMap<String, Monitor>> {
     monitor_reconciliator::MONITOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
+static STARTUP_INCOMPLETE: AtomicBool = AtomicBool::new(false);
 static OBSERVED: Mutex<Vec<win32_display_data::Device>> = Mutex::new(Vec::new());
 static FOCUS_LOADS: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
 static FAIL_FOCUS_LOAD_ON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 impl WindowsApi {
-    fn monitor_device_ids(path: &str) -> (String, String) {
-        (path.into(), path.into())
-    }
     fn monitor_from_window(hwnd: isize) -> isize {
         hwnd
     }
@@ -85,23 +88,7 @@ impl WindowsApi {
     fn restore_window(_: isize) {
         unreachable!("no native HWND exists")
     }
-    fn load_monitor_information(wm: &mut WindowManager) -> Result<()> {
-        // Predecessor re-enumeration only; the successor admits the same input
-        // snapshot it used to prove which live owners survived.
-        let (observed, inventory) =
-            attached_display_devices(|| OBSERVED.lock().clone().into_iter().map(Ok))?;
-        wm.display_layout_inventory = inventory;
-        for display in observed {
-            if !wm
-                .monitors()
-                .iter()
-                .any(|m| m.device_id == display.device_id)
-            {
-                wm.monitors_mut().push_back(display);
-            }
-        }
-        Ok(())
-    }
+
 }
 fn connect(wm: &Mutex<WindowManager>, devices: Vec<win32_display_data::Device>) {
     connect_after_probe(wm, None, devices);
@@ -220,7 +207,7 @@ fn ownership_geometry_retiles_only_changed_survivors_including_replacement() {
         )),
     )
     .unwrap();
-    a.device_path = "NEW-A".into();
+    a.device_path = target_path("NEW-A");
     a.size.right = 2400;
     connect(&wm, vec![a, device(55, "NEW-PORT", Some("replacement"))]);
     assert_eq!(updates()[0], before[0] + 2);
@@ -1171,4 +1158,245 @@ fn ownership_swap_installs_both_destinations_before_a_failing_native_load() {
         manager.monitors()[1].workspaces()[1].layout,
         Layout::Default(DefaultLayout::Scrolling)
     );
+}
+
+fn cached_members_container(handles: &[isize]) -> Container {
+    let mut container = Container::default();
+    container
+        .windows_mut()
+        .extend(handles.iter().map(|&hwnd| Window { hwnd }));
+    container
+}
+
+fn multi_return(fail_first: bool) {
+    let wm = physical_displays();
+    cache().lock().clear();
+    let original = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+    let peer = device(22, "PANEL-PATH-B", None);
+    let first = device(44, "RETURN-A", Some("returning-a"));
+    let second = device(55, "RETURN-C", Some("returning-c"));
+    connect(
+        &wm,
+        vec![
+            original.clone(),
+            peer.clone(),
+            first.clone(),
+            second.clone(),
+        ],
+    );
+    {
+        let mut manager = wm.lock();
+        named_slot(&mut manager.monitors_mut()[0], "outgoing");
+        named_slot(&mut manager.monitors_mut()[2], "first");
+        named_slot(&mut manager.monitors_mut()[3], "second");
+        let a = &mut manager.monitors_mut()[2].workspaces_mut()[1];
+        a.maximized_window = Some(Window { hwnd: 711 });
+        let c = &mut manager.monitors_mut()[3].workspaces_mut()[1];
+        c.add_container_to_back(cached_members_container(&[712]));
+        c.add_container_to_back(cached_members_container(&[713]));
+        c.add_container_to_back(cached_members_container(&[-719, 717]));
+        c.floating_windows_mut().push_back(Window { hwnd: 714 });
+        c.maximized_window = Some(Window { hwnd: 716 });
+        c.monocle_container = Some(cached_members_container(&[715, 718]));
+    }
+    // C disconnects first. The same window is then managed by A before A
+    // disconnects, so both legitimate captures remember it on return.
+    connect(&wm, vec![original.clone(), peer.clone(), first.clone()]);
+    wm.lock().monitors_mut()[2].workspaces_mut()[1]
+        .floating_windows_mut()
+        .push_back(Window { hwnd: 715 });
+    connect(&wm, vec![original, peer.clone()]);
+    {
+        // While both are away, surviving/model-only and indexed owners override
+        // their stale captures. A window may also have visited both cached rings.
+        let mut manager = wm.lock();
+        let p = &mut manager.monitors_mut()[1].workspaces_mut()[0];
+        p.add_container_to_back(cached_members_container(&[712]));
+        p.floating_windows_mut().push_back(Window { hwnd: 714 });
+        p.maximized_window = Some(Window { hwnd: 716 });
+        manager.known_hwnds.insert(712, (1, 0));
+        manager.known_hwnds.insert(713, (1, 0)); // reserved without a visible member
+    }
+    let provider = || {
+        vec![
+            Ok(device(33, "RETURN-A", Some("returning-a"))),
+            Ok(peer.clone()),
+            Ok(device(66, "RETURN-C", Some("returning-c"))),
+        ]
+        .into_iter()
+    };
+    FOCUS_LOADS.lock().clear();
+    if fail_first {
+        FAIL_FOCUS_LOAD_ON.store(33, Ordering::SeqCst);
+        assert_eq!(
+            reconcile_fixture(&wm, provider),
+            Err("synthetic native load failure".into())
+        );
+        assert_eq!(&*FOCUS_LOADS.lock(), &[(33, true)]);
+    } else {
+        reconcile_fixture(&wm, provider).unwrap();
+        assert_eq!(&*FOCUS_LOADS.lock(), &[(33, true), (66, true)]);
+    }
+    for replay in [false, true] {
+        if replay {
+            reconcile_fixture(&wm, provider).unwrap();
+        }
+        let manager = wm.lock();
+        let members = |hwnd| {
+            manager
+                .monitors()
+                .iter()
+                .flat_map(|m| {
+                    m.workspaces().iter().flat_map(move |w| {
+                        w.member_windows()
+                            .filter(move |win| win.hwnd == hwnd)
+                            .map(move |_| m.id)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(members(712), [22]);
+        assert!(members(713).is_empty());
+        assert!(manager.known_hwnds.contains_key(&713));
+        assert_eq!(members(714), [22]);
+        assert_eq!(members(715), [33]);
+        assert_eq!(members(716), [22]);
+        assert!(members(-719).is_empty());
+        for (hwnd, owner) in [(711, 33), (717, 66), (718, 66)] {
+            assert_eq!(members(hwnd), [owner]);
+        }
+        for (handle, name) in [(33, "first"), (66, "second")] {
+            let m = manager.monitors().iter().find(|m| m.id == handle).unwrap();
+            assert_eq!(
+                m.workspaces()[m.focused_workspace_idx()].name.as_deref(),
+                Some(name)
+            );
+        }
+        let entries = cache().lock();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries["Maker:Portrait:007"].workspaces()[1]
+                .name
+                .as_deref(),
+            Some("outgoing")
+        );
+    }
+    cache().lock().clear();
+}
+#[test]
+fn ownership_multi_return_native_failure_and_repeat() {
+    multi_return(true);
+}
+#[test]
+fn ownership_multi_return_success_and_repeat() {
+    multi_return(false);
+}
+
+fn startup_with_shared_serial(partial: bool) -> Arc<Mutex<WindowManager>> {
+    let wm = physical_displays();
+    let serial = Some("Maker:Portrait:007");
+    cache().lock().clear();
+    DUPLICATE_MONITOR_SERIAL_IDS.write().clear();
+    *OBSERVED.lock() = vec![
+        device(11, "PANEL-PATH-A", serial),
+        device(22, "PANEL-PATH-B", serial),
+    ];
+    {
+        let mut manager = wm.lock();
+        manager.monitors_mut().clear();
+        STARTUP_INCOMPLETE.store(partial, Ordering::SeqCst);
+        WindowsApi::load_monitor_information(&mut manager).unwrap();
+        assert_eq!(manager.monitors().len(), 2);
+        assert_eq!(manager.display_layout_inventory.is_empty(), partial);
+        assert_eq!(
+            (
+                &*manager.monitors()[0].device_id,
+                &*manager.monitors()[1].device_id
+            ),
+            ("PANEL-PATH-A", "PANEL-PATH-B")
+        );
+        assert_eq!(DUPLICATE_MONITOR_SERIAL_IDS.read().is_empty(), partial);
+        named_slot(&mut manager.monitors_mut()[0], "startup-a");
+        named_slot(&mut manager.monitors_mut()[1], "startup-b");
+    }
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
+    wm
+}
+#[test]
+fn ownership_partial_startup_then_complete_read_and_established_conflict() {
+    let wm = startup_with_shared_serial(true);
+    let serial = Some("Maker:Portrait:007");
+    for _ in 0..2 {
+        connect(
+            &wm,
+            vec![
+                device(11, "PANEL-PATH-A", serial),
+                device(22, "PANEL-PATH-B", None),
+            ],
+        );
+        let manager = wm.lock();
+        assert_eq!(
+            manager.display_layout_inventory.len(),
+            2,
+            "a complete read must recover both rings"
+        );
+        let (a, b) = (&manager.monitors()[0], &manager.monitors()[1]);
+        assert_eq!(
+            (a.serial_number_id.as_deref(), b.serial_number_id.as_deref()),
+            (serial, None)
+        );
+        assert_eq!(
+            (a.display_layout_default, b.display_layout_default),
+            (Some(DefaultLayout::Rows), None)
+        );
+        assert_eq!(
+            (
+                a.workspaces()[1].name.as_deref(),
+                b.workspaces()[1].name.as_deref()
+            ),
+            (Some("startup-a"), Some("startup-b"))
+        );
+    }
+    // Now A's serial *is* established. B's path and A's serial both claim B;
+    // unlike the partial startup observation this genuinely ambiguous move must wait.
+    for _ in 0..2 {
+        connect(
+            &wm,
+            vec![
+                device(11, "PANEL-PATH-A", None),
+                device(22, "PANEL-PATH-B", serial),
+            ],
+        );
+        let manager = wm.lock();
+        assert!(manager.display_layout_inventory.is_empty());
+        assert_eq!(manager.monitors()[0].serial_number_id.as_deref(), serial);
+        assert_eq!(manager.monitors()[1].serial_number_id, None);
+        assert!(cache().lock().is_empty());
+    }
+}
+#[test]
+fn ownership_complete_startup_collision_is_not_provisional() {
+    let wm = startup_with_shared_serial(false);
+    for _ in 0..2 {
+        connect(
+            &wm,
+            vec![
+                device(11, "PANEL-PATH-A", Some("Maker:Portrait:007")),
+                device(22, "PANEL-PATH-B", None),
+            ],
+        );
+        let manager = wm.lock();
+        assert_eq!(manager.display_layout_inventory.len(), 2);
+        assert!(
+            manager
+                .monitors()
+                .iter()
+                .all(|m| m.serial_number_id.is_none() && m.display_layout_default.is_none())
+        );
+        assert_eq!(
+            &*DUPLICATE_MONITOR_SERIAL_IDS.read(),
+            &["Maker:Portrait:007"]
+        );
+    }
+    DUPLICATE_MONITOR_SERIAL_IDS.write().clear();
 }

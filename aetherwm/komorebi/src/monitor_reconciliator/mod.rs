@@ -9,12 +9,14 @@ use crate::WindowManager;
 use crate::WindowsApi;
 use crate::border_manager;
 use crate::config_generation::WorkspaceMatchingRule;
+use crate::container::Container;
 use crate::core::Rect;
 use crate::monitor;
 use crate::monitor::Monitor;
 use crate::monitor_reconciliator::hidden::Hidden;
 use crate::notify_subscribers;
 use crate::state::State;
+use crate::window::Window;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_utils::atomic::AtomicConsume;
@@ -237,6 +239,56 @@ fn refresh_live_display(monitor: &mut Monitor, attached: &Monitor) {
     monitor.name.clone_from(&attached.name);
     monitor.size = attached.size;
     monitor.work_area_size = attached.work_area_size;
+}
+
+/// Validate a captured ring while it is still private. Live membership and
+/// existing reservations win; each accepted return reserves its HWNDs for
+/// the rest of this topology, including other workspaces of the same ring.
+fn admit_returned_windows(monitor: &mut Monitor, claimed: &mut std::collections::HashSet<isize>) {
+    let mut admit = |w: &Window| {
+        !claimed.contains(&w.hwnd) && w.exe().is_ok() && claimed.insert(w.hwnd)
+    };
+    for workspace in monitor.workspaces_mut() {
+        for container in workspace.containers_mut() {
+            container.windows_mut().retain(&mut admit);
+        }
+        // Remove from the back so an earlier removal cannot shift a later
+        // index onto a nonempty stack and discard its just-reserved members.
+        for idx in (0..workspace.containers().len()).rev() {
+            if workspace.containers()[idx].windows().is_empty() {
+                if idx == workspace.focused_container_idx() {
+                    workspace.remove_container(idx);
+                } else {
+                    workspace.remove_container_by_idx(idx);
+                }
+            }
+        }
+        if workspace.maximized_window.as_ref().is_some_and(|w| !admit(w)) {
+            workspace.maximized_window = None;
+        }
+        if let Some(container) = &mut workspace.monocle_container {
+            container.windows_mut().retain(&mut admit);
+            if container.windows().is_empty() {
+                workspace.monocle_container = None;
+            }
+        }
+        workspace.floating_windows_mut().retain(&mut admit);
+    }
+}
+
+fn restore_returned_stack(container: &mut Container) {
+    if let Some(window) = container.focused_window()
+        && WindowsApi::is_window(window.hwnd)
+    {
+        WindowsApi::restore_window(window.hwnd);
+        return;
+    }
+    container.focus_window(0);
+    if let Some(window) = container.focused_window()
+        && WindowsApi::is_window(window.hwnd)
+    {
+        WindowsApi::restore_window(window.hwnd);
+    }
 }
 
 pub fn insert_in_monitor_cache(serial_or_device_id: &str, monitor: Monitor) {
@@ -822,6 +874,16 @@ where
                 let mut readopted = Vec::new();
                 {
                     let manager = &mut *wm;
+                    let mut claimed = std::collections::HashSet::new();
+                    if !adoptions.is_empty() {
+                        claimed.extend(manager.known_hwnds.keys().copied());
+                        for survivor in manager.monitors().iter().filter(|m| !new_handles.contains(&m.id))
+                        {
+                            for workspace in survivor.workspaces() {
+                                claimed.extend(workspace.member_windows().map(|w| w.hwnd));
+                            }
+                        }
+                    }
                     for m in manager.monitors.elements_mut() {
                         if !new_handles.contains(&m.id) {
                             continue;
@@ -837,6 +899,7 @@ where
                             && let Some(mut returned) = monitor_cache.remove(key)
                         {
                             tracing::info!("readopting cached workspace ring for {key}");
+                            admit_returned_windows(&mut returned, &mut claimed);
                             refresh_live_display(&mut returned, m);
                             returned.desktop_reveal = Default::default();
                             *m = returned;
@@ -886,7 +949,6 @@ where
                         "applying connected monitors ({post_removal_monitor_count} to {post_addition_monitor_count} slots)",
                     );
 
-                    let known_hwnds = wm.known_hwnds.clone();
                     let offset = wm.work_area_offset;
                     let mouse_follows_focus = wm.mouse_follows_focus;
                     // Look in the updated state for new monitors
@@ -900,101 +962,18 @@ where
                                     // If this is the focused workspace we need to show (restore) all
                                     // windows that were visible since they were probably minimized by
                                     // Windows.
-                                    let is_focused_workspace = j == focused_workspace_idx;
-                                    let focused_container_idx = workspace.focused_container_idx();
-
-                                    let mut empty_containers = Vec::new();
-                                    for (idx, container) in
-                                        workspace.containers_mut().iter_mut().enumerate()
-                                    {
-                                        container.windows_mut().retain(|window| {
-                                            window.exe().is_ok()
-                                                && !known_hwnds.contains_key(&window.hwnd)
-                                        });
-
-                                        if container.windows().is_empty() {
-                                            empty_containers.push(idx);
+                                    if j == focused_workspace_idx {
+                                        for container in workspace.containers_mut() {
+                                            restore_returned_stack(container);
                                         }
-
-                                        if is_focused_workspace {
-                                            if let Some(window) = container.focused_window()
-                                                && WindowsApi::is_window(window.hwnd)
-                                            {
-                                                tracing::debug!(
-                                                    "restoring window: {}",
-                                                    window.hwnd
-                                                );
-                                                WindowsApi::restore_window(window.hwnd);
-                                            } else {
-                                                // If the focused window was moved or removed by
-                                                // the user after the disconnect then focus the
-                                                // first window and show that one
-                                                container.focus_window(0);
-
-                                                if let Some(window) = container.focused_window()
-                                                    && WindowsApi::is_window(window.hwnd)
-                                                {
-                                                    WindowsApi::restore_window(window.hwnd);
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Remove empty containers
-                                    for empty_idx in empty_containers {
-                                        if empty_idx == focused_container_idx {
-                                            workspace.remove_container(empty_idx);
-                                        } else {
-                                            workspace.remove_container_by_idx(empty_idx);
-                                        }
-                                    }
-
-                                    if let Some(window) = &workspace.maximized_window {
-                                        if window.exe().is_err()
-                                            || known_hwnds.contains_key(&window.hwnd)
-                                        {
-                                            workspace.maximized_window = None;
-                                        } else if is_focused_workspace
+                                        if let Some(window) = &workspace.maximized_window
                                             && WindowsApi::is_window(window.hwnd)
                                         {
                                             WindowsApi::restore_window(window.hwnd);
                                         }
-                                    }
-
-                                    if let Some(container) = &mut workspace.monocle_container {
-                                        container.windows_mut().retain(|window| {
-                                            window.exe().is_ok()
-                                                && !known_hwnds.contains_key(&window.hwnd)
-                                        });
-
-                                        if container.windows().is_empty() {
-                                            workspace.monocle_container = None;
-                                        } else if is_focused_workspace {
-                                            if let Some(window) = container.focused_window()
-                                                && WindowsApi::is_window(window.hwnd)
-                                            {
-                                                WindowsApi::restore_window(window.hwnd);
-                                            } else {
-                                                // If the focused window was moved or removed by
-                                                // the user after the disconnect then focus the
-                                                // first window and show that one
-                                                container.focus_window(0);
-
-                                                if let Some(window) = container.focused_window()
-                                                    && WindowsApi::is_window(window.hwnd)
-                                                {
-                                                    WindowsApi::restore_window(window.hwnd);
-                                                }
-                                            }
+                                        if let Some(container) = &mut workspace.monocle_container {
+                                            restore_returned_stack(container);
                                         }
-                                    }
-
-                                    workspace.floating_windows_mut().retain(|window| {
-                                        window.exe().is_ok()
-                                            && !known_hwnds.contains_key(&window.hwnd)
-                                    });
-
-                                    if is_focused_workspace {
                                         for window in workspace.floating_windows() {
                                             if WindowsApi::is_window(window.hwnd) {
                                                 WindowsApi::restore_window(window.hwnd);

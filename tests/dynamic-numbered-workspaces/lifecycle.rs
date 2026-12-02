@@ -35,7 +35,9 @@ impl Container {
 struct Window { hwnd: isize }
 impl Window {
     fn restore(&mut self) { unreachable!("not a native restoration fixture") }
-    fn exe(&self) -> Result<()> { Ok(()) }
+    fn exe(&self) -> Result<()> {
+        if self.hwnd < 0 { Err("unreadable synthetic HWND".into()) } else { Ok(()) }
+    }
     fn is_focused(&self) -> bool { false }
     fn minimize(&self) { unreachable!("fixture has no native foreground window") }
 }

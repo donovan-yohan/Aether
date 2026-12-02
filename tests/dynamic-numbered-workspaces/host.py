@@ -191,10 +191,11 @@ else:
     source = source.replace('CACHED_CAPACITY_BODY', '')
 if has_display_layouts:
     source += '\n' + cut(cache, 'fn cached_ring_for_display<', 'pub fn insert_in_monitor_cache(')
+    # Include the real startup producer as well as its notification consumer.
+    source += '\nimpl WindowsApi {\n' + cut('windows_api.rs', '    pub(crate) fn monitor_device_ids(', '    pub fn enum_windows(') + '\n}\n'
     if 'fn refresh_live_display(' in (src / cache).read_text():
         source = source.replace('cached_ring_for_display(&cache, &manager.display_layout_inventory, &returned, scope)',
                                 'cached_ring_for_display(&cache, &manager.display_layout_inventory, &returned)')
-        source += '\nimpl WindowsApi {\n' + cut('windows_api.rs', '    pub(crate) fn append_attached_monitors(', '    pub fn enum_windows(') + '\n}\n'
     source += '\n' + cut(cache, 'fn attached_display_devices<', 'pub fn listen_for_notifications(')
     # Run the complete production connection-change arm. Only enumerate/position
     # and window-side effects are adapted; all branching and cache adoption run.
@@ -220,6 +221,7 @@ for original, adapter in {
     'crate::hypr::refresh_cached_display_layout': 'refresh_cached_display_layout',
     'crate::monitor_reconciliator::monitor_index_for_observed_handle': 'monitor_index_for_observed_handle',
 
+    'crate::monitor_reconciliator::record_duplicate_serials': 'record_duplicate_serials',
     'Result::is_ok': 'std::result::Result::is_ok', 'map(Result::unwrap)': 'map(std::result::Result::unwrap)',
     'Item = Result<win32_display_data': 'Item = std::result::Result<win32_display_data',
     'collect::<Result<Vec<_>, _>>()': 'collect::<std::result::Result<Vec<_>, _>>()',

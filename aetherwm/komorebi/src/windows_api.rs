@@ -381,6 +381,10 @@ impl WindowsApi {
                         device: device_id.clone(),
                         serial: display.serial_number_id.clone(),
                     });
+            } else {
+                // A partial enumeration can create logical slots, but cannot
+                // establish EDID ownership. Let a complete read bind the serial.
+                display.serial_number_id = None;
             }
 
             let name = display.device_name.trim_start_matches(r"\\.\").to_string();
