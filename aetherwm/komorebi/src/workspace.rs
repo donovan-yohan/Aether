@@ -939,8 +939,11 @@ impl Workspace {
     /// cleanup, or issue an activating SW_MAXIMIZE for a managed maximized window.
     pub(crate) fn update_after_overview_selection(&mut self) -> eyre::Result<()> {
         if self.maximized_window.is_none() {
-            self.update_inner(false, None, false, None)?;
-            self.placement_identity = Default::default();
+            if self.update_inner(false, None, false, None)? {
+                self.placement_identity = Default::default();
+            } else if self.placement_identity.get().is_some() {
+                eyre::bail!("workspace placement deferred until configuration loads");
+            }
         }
         Ok(())
     }

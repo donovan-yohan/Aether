@@ -15,6 +15,8 @@ type Result<T> = std::result::Result<T, ()>;
 macro_rules! quiet {
     ($($t:tt)*) => {};
 }
+macro_rules! bail { ($($t:tt)*) => { return Err(()) }; }
+pub(crate) use bail;
 pub(crate) use quiet as info;
 pub(crate) use quiet as trace;
 pub(crate) use quiet as warn;
@@ -30,6 +32,9 @@ thread_local! {
     static FG: Arc<AtomicIsize> = Arc::new(AtomicIsize::new(31));
     static ATTEMPTS: RefCell<Vec<isize>> = const { RefCell::new(vec![]) };
     static RESTORES: RefCell<Vec<isize>> = const { RefCell::new(vec![]) };
+    static REPLACE_ON_CLICK: Cell<bool> = const { Cell::new(false) };
+    static REPLACED: Cell<bool> = const { Cell::new(false) };
+    static DEFER_LAYOUT: Cell<bool> = const { Cell::new(false) };
     static NUMBERED: Cell<bool> = const { Cell::new(false) };
     static ZOOM_MESSAGE: Cell<isize> = const { Cell::new(0) };
     static START_MONITOR: Cell<usize> = const { Cell::new(0) };
@@ -129,7 +134,7 @@ impl WindowsApi {
         Ok(fg())
     }
     fn window_thread_process_id(h: isize) -> (u32, u32) {
-        (1, h as u32)
+        (if h == 22 && REPLACED.get() { 2 } else { 1 }, h as u32)
     }
     fn window_rect(_: isize) -> Result<()> {
         Ok(())
@@ -266,7 +271,7 @@ struct Workspace {
     monocle_container: Option<Container>,
     maximized_window: Option<Window>,
     layer: WorkspaceLayer,
-    placement_identity: (),
+    placement_identity: Cell<Option<u64>>,
 }
 impl Workspace {
     fn tiles(ids: &[isize]) -> Self {
@@ -275,7 +280,7 @@ impl Workspace {
             monocle_container: None,
             maximized_window: None,
             layer: WorkspaceLayer::Tiling,
-            placement_identity: (),
+            placement_identity: Cell::default(),
         }
     }
     fn contains_window(&self, h: isize) -> bool {
@@ -314,12 +319,13 @@ impl Workspace {
         }
         Ok(())
     }
-    fn update_inner(&mut self, animate: bool, _: Option<()>, _: bool, launcher: Option<()>) -> Result<()> {
+    fn update_inner(&mut self, animate: bool, _: Option<()>, _: bool, launcher: Option<()>) -> Result<bool> {
         assert!(launcher.is_none(), "overview selection must not request launcher placement");
+        if DEFER_LAYOUT.get() { return Ok(false); }
         LAYOUTS.update(|v| v+1);
         if animate { SLIDES.update(|v| v + 1); }
         if let Some(w) = self.maximized_window { w.maximize(); }
-        Ok(())
+        Ok(true)
     }
     /*DIRECT_LAYOUT*/
     /*RESTORE*/
@@ -475,7 +481,10 @@ fn choose(wm: &Mutex<WindowManager>, numbered: bool, window: Option<isize>) {
             ],
         },
     }];
-    let chosen = Some((0usize, 1usize, window));
+    #[cfg(snapshot_owner)]
+    let window = window.map(|h| (h, WindowsApi::window_thread_process_id(h)));
+    let mut chosen = Some((0usize, 1usize, window));
+    REPLACED.set(REPLACE_ON_CLICK.get());
     let previous = if START_MONITOR.get() == 1 { 41 } else { 11 };
     let return_to = Some((previous, WindowsApi::window_thread_process_id(previous)));
     /*CLOSE*/
@@ -486,6 +495,7 @@ fn scenario(
     switch_at_lock: bool,
     switch_at_restore: bool,
 ) -> (usize, isize, Vec<isize>, Vec<isize>) {
+    REPLACED.set(false);
     NUMBERED.set(numbered);
     DURING_RESTORE.set(switch_at_restore);
     let wm = Arc::new(Mutex(StdMutex::new(WindowManager {
@@ -566,6 +576,33 @@ fn delayed_legacy_consumer_does_not_switch_after_external_focus() {
 fn delayed_numbered_consumer_does_not_switch_after_external_focus() {
     let (slot, fg, _, restores) = scenario(true, None, true, false);
     assert_eq!((slot, fg, restores), (0, 88, vec![]));
+}
+#[test]
+fn recycled_thumbnail_on_same_workspace_cannot_select_replacement() {
+    REPLACE_ON_CLICK.set(true);
+    for numbered in [false, true] {
+        assert_eq!(scenario(numbered, Some(22), false, false), (0, 11, vec![11], vec![]));
+    }
+}
+#[cfg(direct_layout)]
+#[test]
+fn only_completed_overview_placement_retires_pending_receipt() {
+    let mut ws = Workspace::tiles(&[22]);
+    DEFER_LAYOUT.set(true);
+    ws.update_after_overview_selection().unwrap(); // no receipt is owed
+    ws.placement_identity.set(Some(73));
+    let result = ws.update_after_overview_selection();
+    assert_eq!(ws.placement_identity.get(), Some(73));
+    assert!(result.is_err());
+    DEFER_LAYOUT.set(false);
+    ws.maximized_window = Some(Window { hwnd: 22 });
+    ws.update_after_overview_selection().unwrap();
+    assert_eq!(ws.placement_identity.get(), Some(73));
+    assert_eq!(LAYOUTS.get(), 0);
+    ws.maximized_window = None;
+    ws.update_after_overview_selection().unwrap();
+    assert_eq!(ws.placement_identity.get(), None);
+    assert_eq!(LAYOUTS.get(), 1);
 }
 #[test]
 fn explicit_thumbnail_is_the_only_activation_not_workspace_default() {

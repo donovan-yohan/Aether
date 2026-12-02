@@ -79,7 +79,7 @@ fn scene(zoom: f64) -> Screen {
     };
     let thumb = Thumb {
         id: 7,
-        hwnd: Some(7),
+        window: Some((7, (1, 2))),
         workspace: 0,
         rect: Rect {
             left: 5,
@@ -259,7 +259,7 @@ fn an_ineligible_topmost_thumbnail_does_not_pass_through() {
     let mut s = scene(1.0);
     s.thumbs.push(Thumb {
         id: 8,
-        hwnd: Some(8),
+        window: Some((8, (3, 4))),
         workspace: 0,
         rect: s.thumbs[0].rect,
         ..Default::default()
@@ -269,6 +269,7 @@ fn an_ineligible_topmost_thumbnail_does_not_pass_through() {
         move_owner: None,
     });
     s.place(1.0);
+    assert_eq!(s.hit(POINT { x: 24, y: 24 }), Some((0, Some((8, (3, 4))))));
     let mut press = Press::new(0, &s, POINT { x: 24, y: 24 });
     assert!(matches!(press.gesture.motion((36, 24)), Action::Pan(_)));
 }

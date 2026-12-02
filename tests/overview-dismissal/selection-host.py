@@ -38,7 +38,8 @@ run = item(ov, 'run')
 parts = {
     'CANCEL_MESSAGE': (span(ov, '        WM_CLOSE | WM_DISPLAYCHANGE | WM_DESTROY =>', '        WM_LBUTTONDOWN =>')
                        if 'WM_CLOSE | WM_DISPLAYCHANGE | WM_DESTROY =>' in ov else ''),
-    'CLOSE': span(run, '// A rejected selection', '        for screen in screens.drain(..)'),
+    'CLOSE': span(run, '// A rejected selection' if '// A rejected selection' in run else '// switch underneath the overlay',
+                  '        for screen in screens.drain(..)'),
     'GUARDS': ''.join(item(ov, n) for n in ('owns_foreground', 'restore_if_owned', 'handoff_if', 'selection_cancelled', 'switch_overview_workspace') if f'fn {n}(' in ov),
     'DIRECT_LAYOUT': item(ws, 'update_after_overview_selection', '    ') if 'fn update_after_overview_selection(' in ws else '',
     'SELECT': item(ov, 'select_numbered_workspace' if old else 'select_workspace'),
@@ -69,5 +70,7 @@ with tempfile.TemporaryDirectory(prefix='overview-selection-') as td:
     src = Path(td) / 'test.rs'
     exe = Path(td) / 'selection'
     src.write_text(fixture, encoding='utf-8')
-    subprocess.run(['rustc', '--edition=2024', '--test', *(['--cfg', 'old_selection'] if old else []), str(src), '-o', str(exe)], check=True)
+    subprocess.run(['rustc', '--edition=2024', '--test', *(['--cfg', 'old_selection'] if old else []),
+                    *(['--cfg', 'direct_layout'] if parts['DIRECT_LAYOUT'] else []),
+                    *(['--cfg', 'snapshot_owner'] if 'Some((window.hwnd, window.owner))' in ov else []), str(src), '-o', str(exe)], check=True)
     subprocess.run([str(exe), '--test-threads=1'], check=True, timeout=20)

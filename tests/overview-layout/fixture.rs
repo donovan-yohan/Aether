@@ -163,7 +163,7 @@ struct WindowsApi;
 impl WindowsApi {
     fn cursor_pos() -> eyre::Result<POINT> { (*CURSOR.lock()).ok_or_eyre("cursor unavailable") }
     fn foreground_window() -> eyre::Result<isize> { Ok(*FOREGROUND.lock()) }
-    fn window_thread_process_id(_: isize) -> (u32, u32) { (11, 22) }
+    fn window_thread_process_id(h: isize) -> (u32, u32) { (11, h as u32) }
     fn is_window_visible(_: isize) -> bool { false }
 }
 impl WindowManager { fn desktop_foreground_app(_: isize) -> bool { false } }
@@ -172,7 +172,9 @@ mod desktop_reveal {
     pub fn note_app_input() { unreachable!() }
 }
 fn frame(_: isize) -> Option<Rect> { None }
-fn parked_rect(_: isize) -> Option<Rect> { None }
+fn parked_rect(hwnd: isize) -> Option<Rect> {
+    (hwnd == 73).then_some(Rect { right: 80, bottom: 60, ..Default::default() })
+}
 enum Input { Edit(Arc<Mutex<WindowManager>>, EditTarget, LayoutEdit) }
 static INPUT: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 static CAPTURED: Mutex<Option<()>> = Mutex::new(None);
@@ -215,6 +217,21 @@ fn queue(bind: &Bind) { DESKTOP_QUEUE.lock().push((bind.dispatcher.clone(), bind
 mod overview_edit {
     use super::*;
 /* NATIVE_PURE_TESTS */
+
+    #[test]
+    fn thumbnail_snapshot_captures_tiled_monocle_and_floating_owners() {
+        let mut work = Workspace::default();
+        let mut tiled = Container::default();
+        tiled.add_window(Window { hwnd: 71 });
+        work.add_container_to_back(tiled);
+        let mut monocle = Container::default();
+        monocle.add_window(Window { hwnd: 72 });
+        work.monocle_container = Some(monocle);
+        work.floating_windows.entries.push_back(Window { hwnd: 73 });
+        let view = workspace_view(&work, BOUNDS, false, None, None);
+        assert_eq!(view.windows.iter().map(|w| (w.hwnd, w.owner)).collect::<Vec<_>>(),
+                   [(71, (11, 71)), (72, (11, 72)), (73, (11, 73))]);
+    }
 
     #[test]
     fn launcher_threshold_projection_uses_resulting_display_axes_without_touching_live_state() {

@@ -116,6 +116,9 @@ display_methods = {
     'SET_WORKSPACE_LAYOUT': methods('window_manager.rs', '    pub fn set_workspace_layout_default(', '    pub fn set_workspace_layout_custom<').rstrip().removesuffix('#[tracing::instrument(skip(self))]'),
 } if has_display_layouts else dict.fromkeys(('MONITOR_LOOKUP', 'SWAP_METHOD', 'RESTORE_METHOD', 'SET_WORKSPACE_LAYOUT'), '')
 fixture = Path(__file__).with_name('lifecycle.rs').read_text()
+legacy_selection = 'fn select_numbered_workspace(' in (src / overview).read_text()
+if legacy_selection:
+    fixture = fixture.replace('.selection.unwrap()', '.numbered_selection.unwrap()')
 # Run the production placement entrypoints/acknowledgement. Only native update_inner is held.
 combined = 'launcher: Option<LauncherTile' in (src / 'workspace.rs').read_text()
 if combined:
@@ -140,7 +143,7 @@ for token, body in {
     **display_methods,
     'OVERVIEW_METHODS': cut(overview, '#[derive(Clone, Debug)]\npub struct WindowView', 'enum Job {')
         + cut(overview, '#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct WorkspaceRoute', '#[derive(Clone, Copy, Debug)]\nstruct DragSource')
-        + cut(overview, 'fn accepts_drop(', 'fn select_workspace(')
+        + cut(overview, 'fn accepts_drop(', 'fn select_numbered_workspace(' if legacy_selection else 'fn select_workspace(')
         # The layout-edit consumer has its own fixture; retain the real snapshot
         # and card projection declarations in this selection/retirement oracle.
         + cut(overview, 'fn snapshot(', 'fn commit_layout_edit('

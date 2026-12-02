@@ -297,6 +297,8 @@ fn session(
     *CAPTURED.lock() = None;
     INPUT.lock().clear();
     let wm = ();
+    #[cfg(snapshot_owner)]
+    let chosen = chosen.map(|(m, w, window)| (m, w, window.map(|h| (h, WindowsApi::window_thread_process_id(h)))));
     /*ENTRY*/
     let mut screens: Vec<_> = [31, 32]
         .map(|overlay| Screen {

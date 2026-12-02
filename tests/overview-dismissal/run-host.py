@@ -58,7 +58,8 @@ with tempfile.TemporaryDirectory(prefix='overview-dismissal-') as d:
     source = Path(d) / 'host.rs'
     exe = source.with_suffix('')
     source.write_text(program, encoding='utf-8')
-    subprocess.run(['rustc', '--edition=2024', '--test', *(['--cfg', 'guarded_selection'] if 'fn select_workspace(' in native else []), str(source), '-o', str(exe)], check=True)
+    subprocess.run(['rustc', '--edition=2024', '--test', *(['--cfg', 'guarded_selection'] if 'fn select_workspace(' in native else []),
+                    *(['--cfg', 'snapshot_owner'] if 'Some((window.hwnd, window.owner))' in native else []), str(source), '-o', str(exe)], check=True)
     subprocess.run([str(exe), '--test-threads=1'], check=True)
 
 if not args.baseline or 'fn select_workspace(' in native:

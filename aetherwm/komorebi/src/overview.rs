@@ -119,6 +119,7 @@ const HIGHLIGHT: u32 = 0x00FF_FFFF;
 pub struct WindowView {
     pub hwnd: isize,
     pub rect: Rect,
+    owner: (u32, u32),
     move_owner: Option<(u32, u32)>,
 }
 
@@ -814,12 +815,14 @@ fn workspace_view(
             // its actual windows pickable thumbnails, without changing resize history.
             fallback_tile(work_area, c_idx, tiles)
         };
+        let owner = WindowsApi::window_thread_process_id(window.hwnd);
         let move_owner = (route.is_some() && !container.locked && container.windows().len() == 1)
-            .then(|| WindowsApi::window_thread_process_id(window.hwnd))
+            .then_some(owner)
             .filter(|owner| owner.0 != 0 && owner.1 != 0);
         windows.push(WindowView {
             hwnd: window.hwnd,
             rect,
+            owner,
             move_owner,
         });
     }
@@ -830,6 +833,7 @@ fn workspace_view(
         windows.push(WindowView {
             hwnd: window.hwnd,
             rect: work_area,
+            owner: WindowsApi::window_thread_process_id(window.hwnd),
             move_owner: None,
         });
     }
@@ -843,6 +847,7 @@ fn workspace_view(
         windows.push(WindowView {
             hwnd: window.hwnd,
             rect,
+            owner: WindowsApi::window_thread_process_id(window.hwnd),
             move_owner: None,
         });
     }
@@ -1198,7 +1203,7 @@ struct Thumb {
     /// the visible frame inside the window (crops the invisible resize borders)
     source: RECT,
     workspace: usize,
-    hwnd: Option<isize>,
+    window: Option<(isize, (u32, u32))>,
 }
 
 struct Ghost {
@@ -1221,8 +1226,9 @@ struct Press {
 
 impl Press {
     fn new(screen: usize, view: &Screen, point: POINT) -> Self {
-        let movable = view.hit(point).and_then(|(ws, hwnd)| {
-            let hwnd = hwnd?;
+        let movable = view.hit(point).and_then(|(ws, window)| {
+            let window = window?;
+            let hwnd = window.0;
             let workspace = &view.view.workspaces[ws];
             let owner = workspace
                 .windows
@@ -1232,7 +1238,7 @@ impl Press {
             let thumb = view
                 .thumbs
                 .iter()
-                .find(|t| t.hwnd == Some(hwnd) && t.workspace == ws)?;
+                .find(|t| t.window == Some(window) && t.workspace == ws)?;
             let mut rect = thumb.presented.get();
             rect.left -= point.x;
             rect.right -= point.x;
@@ -1388,7 +1394,7 @@ impl Screen {
                     bottom: view.size.top - raw.top + h,
                 },
                 workspace: BACKDROP,
-                hwnd: None,
+                window: None,
             });
         }
         for (ws_idx, workspace) in view.workspaces.iter().enumerate() {
@@ -1414,7 +1420,7 @@ impl Screen {
                         bottom: wa.top - raw.top + wa.bottom,
                     },
                     workspace: ws_idx,
-                    hwnd: None,
+                    window: None,
                 });
             }
 
@@ -1471,7 +1477,7 @@ impl Screen {
                     bottom: f.top - raw.top + f.bottom,
                 },
                 workspace: ws_idx,
-                hwnd: Some(window.hwnd),
+                window: Some((window.hwnd, window.owner)),
             });
         }
     }
@@ -1479,7 +1485,7 @@ impl Screen {
     fn refresh_card(&mut self, tile: usize, mut workspace: WorkspaceView) {
         workspace.selection = self.view.workspaces[tile].selection;
         self.thumbs.retain(|thumb| {
-            let keep = thumb.workspace != tile || thumb.hwnd.is_none();
+            let keep = thumb.workspace != tile || thumb.window.is_none();
             if !keep {
                 let _ = unsafe { DwmUnregisterThumbnail(thumb.id) };
             }
@@ -1643,17 +1649,17 @@ impl Screen {
     }
 
     /// (workspace, window) under a point of the overlay, when zoomed out
-    fn hit(&self, point: POINT) -> Option<(usize, Option<isize>)> {
+    fn hit(&self, point: POINT) -> Option<(usize, Option<(isize, (u32, u32))>)> {
         let ws = self.painted_tile_at(point)?;
         // Match the submitted rectangles and registration order, not a second
         // rounded inverse transform. An ineligible topmost window still occludes.
         let window = self.thumbs.iter().rev().find_map(|thumb| {
-            let hwnd = thumb.hwnd?;
+            let window = thumb.window?;
             let r = thumb.presented.get();
             (thumb.workspace == ws
                 && (r.left..r.right).contains(&point.x)
                 && (r.top..r.bottom).contains(&point.y))
-            .then_some(hwnd)
+            .then_some(window)
         });
         Some((ws, window))
     }
@@ -1852,7 +1858,7 @@ fn run(receiver: Receiver<Job>, wm: Arc<Mutex<WindowManager>>) {
         EDIT_SURFACE.lock().ready = shown && owns_foreground(&screens) && INPUT.lock().is_empty();
 
         // wait for a choice
-        let mut chosen: Option<(usize, usize, Option<isize>)> = None;
+        let mut chosen = None;
         let mut press: Option<Press> = None;
         let mut intent = None;
         let mut edits = VecDeque::<(Arc<Mutex<WindowManager>>, EditTarget, LayoutEdit)>::new();
@@ -2032,9 +2038,8 @@ fn run(receiver: Receiver<Job>, wm: Arc<Mutex<WindowManager>>) {
             let screen = screens.get_mut(m)?;
             let route = screen.view.workspaces.get(card)?.selection?;
             let original_card = screen.view.focused && screen.view.focused_workspace == card;
-            let clicked = window.map(|hwnd| (hwnd, WindowsApi::window_thread_process_id(hwnd)));
             screen.zoom_into = card;
-            Some((route, screen.view.numbered, clicked, original_card))
+            Some((route, screen.view.numbered, window, original_card))
         });
         if owns_foreground(&screens) {
             animate(&screens, false);
