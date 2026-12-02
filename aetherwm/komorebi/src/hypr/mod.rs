@@ -247,7 +247,10 @@ pub(crate) fn check_numbered_workspace_slot(slot: usize) -> color_eyre::Result<(
 
 /// re-reads hyprland.conf and applies it again (hyprctl reload): binds, gaps, borders, layout - no exec-once
 pub fn reload(wm: &Arc<Mutex<WindowManager>>) -> color_eyre::Result<()> {
-    load(wm, load_config)
+    if load(wm, load_config)? {
+        color_eyre::eyre::bail!("Hypr config accepted; display layout placement pending");
+    }
+    Ok(())
 }
 
 // Config writer lock order: config → WM → defaults/binds/rules. Allocation
@@ -275,34 +278,60 @@ fn apply_workspace_settings(wm: &mut WindowManager, settings: NumberedWorkspaceD
     }
 }
 
-// Caller owns the WM lock. Only a changed effective layout or observed
-// geometry needs placement; neither requires resetting the saved resizes.
+#[derive(Clone, Copy)]
+enum DisplayPlacement { Now, GlobalRetile, TopologyRetile }
+
+// Caller owns the WM lock. Only a changed effective layout, observed geometry,
+// or unfinished placement needs a native update. None resets saved resizes.
 pub(crate) fn refresh_display_layouts(wm: &mut WindowManager, retile: bool) {
-    refresh_display_layouts_for_geometry(wm, retile, &[]);
+    // A global config retile below will settle deferred display placements.
+    refresh_display_layouts_inner(wm, &[], if retile { DisplayPlacement::Now } else { DisplayPlacement::GlobalRetile });
 }
 
 pub(crate) fn refresh_display_layouts_for_geometry(
     wm: &mut WindowManager, retile: bool, changed_geometry: &[isize],
 ) {
-    // An unavailable/withheld observation cannot publish a new selector or
-    // revoke the defaults already bound to incumbent rings.
-    if wm.display_layout_inventory.is_empty() {
-        return;
-    }
+    refresh_display_layouts_inner(wm, changed_geometry, if retile { DisplayPlacement::Now } else { DisplayPlacement::TopologyRetile });
+}
+
+fn refresh_display_layouts_inner(
+    wm: &mut WindowManager, changed_geometry: &[isize], placement: DisplayPlacement,
+) {
+    wm.display_layout_rules.observe(&wm.display_layout_inventory);
+    let pending = std::mem::take(&mut wm.display_layout_rules.pending_placements);
     let offset = wm.work_area_offset;
     for monitor in wm.monitors.elements_mut() {
-        let layout = wm.display_layout_rules.resolve(
-            &wm.display_layout_inventory, monitor.id, &monitor.device_id, monitor.serial_number_id.as_deref(),
-        );
-        let changed_layout = (monitor.display_layout_default.is_some() || layout.is_some())
+        let handle = monitor.id;
+        let layout = if wm.display_layout_inventory.is_empty() {
+            // Withheld evidence cannot grant a new owner. Deleting or editing
+            // the last selector that supported an incumbent still revokes it.
+            wm.display_layout_rules.retained_default(handle, &monitor.device_id, monitor.serial_number_id.as_deref(), monitor.display_layout_default)
+        } else {
+            wm.display_layout_rules.resolve(
+                &wm.display_layout_inventory, handle, &monitor.device_id, monitor.serial_number_id.as_deref(),
+            )
+        };
+        let changed_layout = (!wm.display_layout_inventory.is_empty() || monitor.display_layout_default != layout)
+            && (monitor.display_layout_default.is_some() || layout.is_some())
             && monitor.install_display_layout_default(layout);
-        if retile && (changed_layout || changed_geometry.contains(&monitor.id)) {
+        let retry = monitor.focused_workspace_mut().and_then(|w| w.drag_route_identity.get())
+            .is_some_and(|id| pending.contains(&(handle, id)));
+        if !changed_layout && !changed_geometry.contains(&handle) && !retry { continue; }
+        let retile = matches!(placement, DisplayPlacement::Now);
+        if retile {
             monitor.update_workspace_globals(monitor.focused_workspace_idx(), monitor.work_area_offset.or(offset));
-            if let Some(workspace) = monitor.focused_workspace_mut()
-                && let Err(error) = workspace.update_after_display_layout_change()
-            {
-                tracing::warn!(%error, "hypr: display changed, but retiling failed");
+        }
+        let Some(workspace) = monitor.focused_workspace_mut() else { continue; };
+        if retile {
+            match workspace.update_after_display_layout_change() {
+                Ok(()) => continue,
+                Err(error) => { tracing::warn!(%error, "hypr: display changed, but retiling failed"); }
             }
+        } else if matches!(placement, DisplayPlacement::TopologyRetile) && !retry {
+            continue; // The topology caller owns its own placement.
+        }
+        if let Some(id) = workspace.drag_route_identity.capture() {
+            wm.display_layout_rules.pending_placements.push((handle, id));
         }
     }
 }
@@ -333,13 +362,17 @@ fn needs_global_retile(settings: NumberedWorkspaceDefaults) -> bool {
 fn retile_configured_workspaces(wm: &mut WindowManager, settings: NumberedWorkspaceDefaults) {
     let reset_resize = matches!(settings.layout,
         WorkspaceLayoutDefaults::Master { .. } | WorkspaceLayoutDefaults::Dwindle { .. });
-    if needs_global_retile(settings) && let Err(error) = wm.retile_all(!reset_resize)
-    {
-        tracing::warn!(%error, "hypr: workspace config applied, but retiling failed");
+    if needs_global_retile(settings) {
+        match wm.retile_all(!reset_resize) {
+            Ok(()) => wm.display_layout_rules.pending_placements.clear(),
+            Err(error) => { tracing::warn!(%error, "hypr: workspace config applied, but retiling failed"); }
+        }
     }
 }
 
-fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -> color_eyre::Result<()> {
+// Err refuses admission (startup falls back); Ok tells reload whether native
+// placement is still pending for an otherwise accepted configuration.
+fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -> color_eyre::Result<bool> {
     let mut accepted = ACCEPTED_CONFIG.lock();
     let mut manager = wm.lock();
     check_config_admission(&manager)?;
@@ -384,12 +417,13 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
     *looks::ANIM_OVERRIDE.lock().unwrap() = None;
     let settings = NumberedWorkspaceDefaults::from_config(&conf);
     let display_rules = if crate::niri::mode() { display_layout::Rules::default() } else { display_rules };
-    let display_scoped = !manager.display_layout_rules.is_empty() || !display_rules.is_empty();
+    let display_scoped = !manager.display_layout_rules.is_empty() || !display_rules.is_empty()
+        || !manager.display_layout_rules.pending_placements.is_empty();
     let apply_global = !display_scoped
         || accepted.as_ref().is_none_or(|previous| NumberedWorkspaceDefaults::from_config(previous) != settings);
     let apply_workspace_rules = apply_global
         || accepted.as_ref().is_none_or(|previous| previous.workspaces != conf.workspaces);
-    manager.display_layout_rules = display_rules;
+    manager.display_layout_rules.replace_config(display_rules);
     *NUMBERED_DEFAULTS.lock() = settings;
     if numbered && (apply_workspace_rules || !numbered_workspaces()) {
         for rule in &workspace_rules {
@@ -428,6 +462,7 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
     if apply_global {
         retile_configured_workspaces(&mut manager, settings);
     }
+    let placement_pending = !manager.display_layout_rules.pending_placements.is_empty();
     *accepted = Some(conf.clone());
     drop(manager);
     if !unknown.is_empty() {
@@ -449,7 +484,7 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
     }
     looks::apply(wm, &conf);
     tracing::info!("hypr: applied config ({} binds)", conf.binds.len());
-    Ok(())
+    Ok(placement_pending)
 }
 
 fn accepted_option(key: &str) -> Option<String> {

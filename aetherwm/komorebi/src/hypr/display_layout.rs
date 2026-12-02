@@ -45,7 +45,20 @@ fn current_identity<'a>(
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Rules(Vec<(Selector, DefaultLayout)>);
+pub(crate) struct Rules {
+    entries: Vec<Rule>,
+    // Native placement is separate from installing the logical default. A
+    // cloned/replaced workspace must never inherit a failed placement turn.
+    pub(super) pending_placements: Vec<(isize, std::num::NonZeroU64)>,
+}
+
+#[derive(Debug)]
+struct Rule {
+    selector: Selector,
+    layout: DefaultLayout,
+    // Evidence for retaining an incumbent only; never a discovery input.
+    bound_to: Option<isize>,
+}
 
 impl Rules {
     pub(super) fn parse(entries: &[(String, String)]) -> Result<Self, &'static str> {
@@ -67,16 +80,63 @@ impl Rules {
                 "scrolling" => DefaultLayout::Scrolling,
                 _ => return Err("expected rows or scrolling"),
             };
-            if rules.iter().any(|(existing, _)| *existing == selector) {
+            if rules.iter().any(|rule: &Rule| rule.selector == selector) {
                 return Err("duplicate display selector");
             }
-            rules.push((selector, layout));
+            rules.push(Rule {
+                selector,
+                layout,
+                bound_to: None,
+            });
         }
-        Ok(Self(rules))
+        Ok(Self {
+            entries: rules,
+            ..Self::default()
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
+    }
+
+    pub(super) fn replace_config(&mut self, next: Self) {
+        let previous = std::mem::replace(&mut self.entries, next.entries);
+        for rule in &mut self.entries {
+            rule.bound_to = previous
+                .iter()
+                .find(|old| old.selector == rule.selector && old.layout == rule.layout)
+                .and_then(|old| old.bound_to);
+        }
+    }
+
+    pub(super) fn observe(&mut self, inventory: &[Identity]) {
+        if !inventory.is_empty() {
+            for rule in &mut self.entries {
+                rule.bound_to = rule
+                    .selector
+                    .unique_match(inventory)
+                    .map(|entry| entry.handle);
+            }
+        }
+    }
+
+    pub(super) fn retained_default(
+        &self,
+        handle: isize,
+        device: &str,
+        serial: Option<&str>,
+        installed: Option<DefaultLayout>,
+    ) -> Option<DefaultLayout> {
+        installed.filter(|layout| {
+            self.entries.iter().any(|rule| {
+                rule.bound_to == Some(handle)
+                    && rule.layout == *layout
+                    && match &rule.selector {
+                        Selector::Serial(id) => serial == Some(id.as_str()),
+                        Selector::Device(id) => device.eq_ignore_ascii_case(id),
+                    }
+            })
+        })
     }
 
     pub(crate) fn resolve(
@@ -90,17 +150,21 @@ impl Rules {
             return None;
         }
         let entry = current_identity(inventory, handle, device)?;
-        let mut layouts = self.0.iter().filter_map(|(selector, layout)| {
-            // The native model suppresses serials already observed to collide
-            // in this process. Do not re-admit one on a later partial topology.
-            if matches!(selector, Selector::Serial(key) if serial != Some(key.as_str())) {
-                return None;
-            }
-            selector
-                .unique_match(inventory)
-                .filter(|matched| std::ptr::eq(*matched, entry))
-                .map(|_| *layout)
-        });
+        let mut layouts = self.entries.iter().filter_map(
+            |Rule {
+                 selector, layout, ..
+             }| {
+                // The native model suppresses serials already observed to collide
+                // in this process. Do not re-admit one on a later partial topology.
+                if matches!(selector, Selector::Serial(key) if serial != Some(key.as_str())) {
+                    return None;
+                }
+                selector
+                    .unique_match(inventory)
+                    .filter(|matched| std::ptr::eq(*matched, entry))
+                    .map(|_| *layout)
+            },
+        );
         let layout = layouts.next()?;
         layouts.all(|other| other == layout).then_some(layout)
     }

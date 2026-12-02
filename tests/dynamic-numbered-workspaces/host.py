@@ -116,6 +116,10 @@ display_methods = {
     'SET_WORKSPACE_LAYOUT': methods('window_manager.rs', '    pub fn set_workspace_layout_default(', '    pub fn set_workspace_layout_custom<').rstrip().removesuffix('#[tracing::instrument(skip(self))]'),
 } if has_display_layouts else dict.fromkeys(('MONITOR_LOOKUP', 'SWAP_METHOD', 'RESTORE_METHOD', 'SET_WORKSPACE_LAYOUT'), '')
 fixture = Path(__file__).with_name('lifecycle.rs').read_text()
+# Keep placement fallible at the host boundary; production owns retry admission.
+placement = 'self.layout_retiles += 1; Ok(())'
+assert fixture.count(placement) == 1
+fixture = fixture.replace(placement, 'self.layout_retiles += 1; fixture_display_placement(self)')
 for token, body in {
     'WORKSPACE_METHODS': cut('workspace.rs', '    pub fn is_empty(', '    pub fn contains_window(')
         + cut('workspace.rs', '    pub(crate) fn member_windows(', '    pub fn visible_windows(')
@@ -173,7 +177,7 @@ if has_display_layouts:
 if legacy_load:
     source += '\n' + cut(hypr_mod, 'pub fn apply_layouts(', '/// Aether: windows the WM never tiles.')
 source += '\nfn load_fixture(wm: &Arc<Mutex<WindowManager>>, conf: &HyprConf) -> Result<()> { ' + (
-    'load(wm, conf)' if legacy_load else 'load(wm, || conf.clone())') + ' }\n'
+    'load(wm, conf)' if legacy_load else 'load(wm, || conf.clone()).map(|_| ())') + ' }\n'
 source += '\n' + cut(hypr_mod, 'fn append_binds(', 'pub(crate) fn numbered_workspaces()')
 source += '\nmod config_ipc { use super::*; pub(super) static WM: Mutex<Option<Arc<Mutex<WindowManager>>>> = Mutex::new(None);\n'
 source += 'pub(super) fn request(cmd: &str, args: &str) -> String { match cmd {\n'
@@ -247,6 +251,10 @@ for original, adapter in {
 selector = []
 if sys.argv[1:2] == ['--ownership'] and len(sys.argv) <= 3:
     selector = [f'ownership_{sys.argv[2]}' if len(sys.argv) == 3 else 'ownership_']
+elif sys.argv[1:] == ['--display-reload']:
+    if not has_display_layouts:
+        raise SystemExit('display reload tests require a source with hypr/display_layout.rs')
+    selector = ['display_reload_']
 elif sys.argv[1:] == ['--without-retirement-fence']:
     fence = ('if !self.shows_numbered_workspace(monitor_index, slot) {\n'
              '                let workspace = &mut self.workspaces_mut()[slot];\n'

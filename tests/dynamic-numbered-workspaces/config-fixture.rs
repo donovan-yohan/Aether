@@ -226,6 +226,117 @@ fn scoped_defaults_apply_to_existing_and_fresh_numbered_workspaces() {
     assert_eq!(manager.monitors()[1].focused_workspace_idx(), 0);
 }
 
+// The real config/refresh path chooses the workspace. Only the native placement
+// result is injected; record its effective layout after successful settlement.
+static DISPLAY_PLACEMENTS: Mutex<Vec<(String, Layout)>> = Mutex::new(Vec::new());
+static FAIL_DISPLAY_PLACEMENT: Mutex<Option<String>> = Mutex::new(None);
+fn fixture_display_placement(workspace: &Workspace) -> Result<()> {
+    if let Some(name) = &workspace.name {
+        if FAIL_DISPLAY_PLACEMENT.lock().as_ref() == Some(name) {
+            return Err("fixture placement failed".into());
+        }
+        DISPLAY_PLACEMENTS.lock().push((name.clone(), workspace.layout));
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(display_layouts)]
+fn display_reload_revokes_deleted_rule_without_granting_new_alias_on_withheld_inventory() {
+    let wm = physical_displays();
+    let b = "\naether:display_layout:device:PANEL-PATH-B = scrolling";
+    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}{b}"))).unwrap();
+    let inventory = {
+        let mut manager = wm.lock();
+        let a = &mut manager.monitors_mut()[0];
+        a.ensure_workspace_count(2);
+        a.workspaces_mut()[1].set_explicit_layout(Layout::Default(DefaultLayout::Rows));
+        std::mem::take(&mut manager.display_layout_inventory)
+    };
+    let peer = wm.lock().monitors()[1].workspaces()[0].layout_retiles;
+    // Same physical panel and layout, but the replacement selector was never admitted.
+    let next = parse(&format!("{BASE_LAYOUTS}{b}\naether:display_layout:device:PANEL-PATH-A = rows"));
+    load_fixture(&wm, &next).unwrap();
+    {
+        let mut manager = wm.lock();
+        let a = &mut manager.monitors_mut()[0];
+        assert_eq!(a.display_layout_default, None, "deleted selector still owns the monitor");
+        assert_eq!(a.workspaces()[0].layout, Layout::Default(DefaultLayout::BSP));
+        assert_eq!(a.fresh_workspace().layout, Layout::Default(DefaultLayout::BSP));
+        assert_eq!(a.workspaces()[1].layout_source, display_layout::WorkspaceLayoutSource::Explicit);
+        assert_eq!(a.workspaces()[1].layout, Layout::Default(DefaultLayout::Rows));
+        assert_eq!(manager.monitors()[1].display_layout_default, Some(DefaultLayout::Scrolling));
+        assert_eq!(manager.monitors()[1].workspaces()[0].layout_retiles, peer);
+        manager.display_layout_inventory = inventory;
+        refresh_display_layouts(&mut manager, true);
+        assert_eq!(manager.monitors()[0].display_layout_default, Some(DefaultLayout::Rows));
+        manager.display_layout_inventory.clear();
+    }
+    load_fixture(&wm, &parse(BASE_LAYOUTS)).unwrap();
+    assert!(wm.lock().monitors().iter().all(|m| m.display_layout_default.is_none()));
+}
+
+#[test]
+#[cfg(display_layouts)]
+fn display_reload_retries_only_failed_placement_until_success() {
+    let wm = physical_displays();
+    load_fixture(&wm, &parse(BASE_LAYOUTS)).unwrap();
+    {
+        let mut manager = wm.lock();
+        for (m, name) in manager.monitors_mut().iter_mut().zip(["retry", "settled"]) {
+            m.workspaces_mut()[0].name = Some(name.into());
+        }
+    }
+    let scoped = parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}\naether:display_layout:device:PANEL-PATH-B = scrolling"));
+    *RELOAD_CONFIG_INPUT.lock() = Some(scoped);
+    DISPLAY_PLACEMENTS.lock().clear();
+    *FAIL_DISPLAY_PLACEMENT.lock() = Some("retry".into());
+    let first = reload(&wm);
+    let second = reload(&wm);
+    *FAIL_DISPLAY_PLACEMENT.lock() = None;
+    reload(&wm).unwrap();
+    reload(&wm).unwrap();
+    assert_eq!(&*DISPLAY_PLACEMENTS.lock(), &[("settled".into(), Layout::Default(DefaultLayout::Scrolling)),
+        ("retry".into(), Layout::Default(DefaultLayout::Rows))], "did not settle only the missed placement");
+    assert!(first.is_err() && second.is_err(), "unfinished placement reported success");
+    let manager = wm.lock();
+    assert_eq!(manager.monitors()[0].workspaces()[0].layout_retiles, 3);
+    assert_eq!(manager.monitors()[1].workspaces()[0].layout_retiles, 1);
+}
+
+#[test]
+#[cfg(display_layouts)]
+fn display_reload_failed_removal_uses_current_manual_layout_and_never_retargets_a_replacement() {
+    for replace_workspace in [false, true] {
+        let wm = physical_displays();
+        load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
+        {
+            let mut manager = wm.lock();
+            manager.monitors_mut()[0].workspaces_mut()[0].name = Some("failed removal".into());
+            manager.monitors_mut()[1].workspaces_mut()[0].set_explicit_layout(Layout::Default(DefaultLayout::HorizontalStack));
+        }
+        DISPLAY_PLACEMENTS.lock().clear();
+        *RELOAD_CONFIG_INPUT.lock() = Some(parse(BASE_LAYOUTS));
+        *FAIL_DISPLAY_PLACEMENT.lock() = Some("failed removal".into());
+        let failed = reload(&wm);
+        *FAIL_DISPLAY_PLACEMENT.lock() = None;
+        let global = GLOBAL_RETILES.load(Ordering::SeqCst);
+        {
+            let mut manager = wm.lock();
+            let w = &mut manager.monitors_mut()[0].workspaces_mut()[0];
+            if replace_workspace { *w = w.clone(); }
+            w.set_explicit_layout(Layout::Default(DefaultLayout::VerticalStack));
+        }
+        reload(&wm).unwrap();
+        assert!(failed.is_err());
+        let expected = if replace_workspace { vec![] } else { vec![("failed removal".into(), Layout::Default(DefaultLayout::VerticalStack))] };
+        assert_eq!(*DISPLAY_PLACEMENTS.lock(), expected);
+        assert_eq!(GLOBAL_RETILES.load(Ordering::SeqCst), global, "local recovery retiled an unrelated monitor");
+        let manager = wm.lock();
+        assert_eq!(manager.monitors()[1].workspaces()[0].layout, Layout::Default(DefaultLayout::HorizontalStack));
+    }
+}
+
 const BASE_LAYOUTS: &str = "general:dynamic_numbered_workspaces = true\ngeneral:layout = dwindle\ngeneral:gaps_in = 7";
 const ROWS_ON_A: &str = "\naether:display_layout:serial:Maker:Portrait:007 = rows";
 
