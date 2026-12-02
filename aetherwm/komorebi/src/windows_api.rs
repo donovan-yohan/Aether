@@ -830,7 +830,30 @@ impl WindowsApi {
         Self::set_window_pos(HWND(as_ptr!(hwnd)), &position, HWND_TOP, flags.bits())
     }
 
+    /// No `submit_placement`: its ordinary path samples the *current* HWND owner.
+    /// No deferred placement: a busy native writer cannot outlive this request.
+    pub(crate) fn launcher_position(
+        hwnd: isize,
+        owner: (u32, u32),
+        layout: &Rect,
+        consent: &dyn Fn() -> bool,
+    ) -> eyre::Result<()> {
+        placement_lane::try_inline(hwnd, || {
+            Self::position_window_owned_now(hwnd, layout, false, Some((owner, consent)))
+        })
+        .ok_or_else(|| eyre::eyre!("launcher placement lane busy"))?
+    }
+
     fn position_window_now(hwnd: isize, layout: &Rect, top: bool) -> eyre::Result<()> {
+        Self::position_window_owned_now(hwnd, layout, top, None)
+    }
+
+    fn position_window_owned_now(
+        hwnd: isize,
+        layout: &Rect,
+        top: bool,
+        expected: Option<((u32, u32), &dyn Fn() -> bool)>,
+    ) -> eyre::Result<()> {
         let hwnd = HWND(as_ptr!(hwnd));
 
         let mut flags = SetWindowPosition::NO_ACTIVATE
@@ -866,6 +889,14 @@ impl WindowsApi {
         // that TOPMOST is somewhat viral, in that when you set a window to
         // TOPMOST all of its owned windows are also made TOPMOST.
         // See https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos#remarks
+        if expected.is_some_and(|(owner, eligible)| {
+            !eligible()
+                || owner.0 == 0
+                || owner.1 == 0
+                || Self::window_thread_process_id(hwnd.0 as isize) != owner
+        }) {
+            eyre::bail!("launcher native owner changed before positioning");
+        }
         Self::set_window_pos(hwnd, &rect, HWND_TOP, flags.bits())
     }
 

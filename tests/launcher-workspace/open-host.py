@@ -27,12 +27,32 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
     (out/'client.cpp').write_text(client)
     sp.run(['c++','-std=c++20',f'-F{lib}',f'-I{lib}/QtCore.framework/Headers',f'-I{engine}',str(out/'client.cpp'),'-framework','QtCore',f'-Wl,-rpath,{lib}','-o',str(out/'client')],check=True)
     server = (fixtures/'open-server.rs').read_text()
-    for key, file in [('POLICY','hypr/launch_workspace_policy.rs'),('IDENTITY','modifier_drag_route.rs'),('OPEN_MODULE','hypr/launcher_open.rs')]:
+    for key, file in [('POLICY','hypr/launch_workspace_policy.rs'),('IDENTITY','modifier_drag_route.rs'),('LANE','placement_lane.rs'),('OPEN_MODULE','hypr/launcher_open.rs')]:
         server = server.replace(json.dumps(key), json.dumps(str(wm/file),ensure_ascii=False))
+    server = server.replace('// NATIVE_POSITION', region((wm/'windows_api.rs').read_text(),
+                            '    pub(crate) fn launcher_position(', '    pub fn bring_window_to_top('))
+    # Exercise the actual workspace writer selection, not an owner-aware substitute.
+    tiles = region((wm/'workspace.rs').read_text(), 'for (window, rect, top) in &moves {', '\n            }')
+    server = server.replace('// TILE_WRITES', tiles)
+    server = server.replace('// LAUNCHER_TILE', '#[derive(Clone, Copy)]\n'+region((wm/'workspace.rs').read_text(), "struct LauncherTile<'a>", '#[allow(clippy::struct_field_names)]'))
+    server = server.replace('// NATIVE_CROSS', region((wm/'window.rs').read_text(),
+                            '    pub(crate) fn launcher_cross_display(', '    pub fn move_to_area('))
     (out/'server.rs').write_text(server)
     sp.run(['rustc','--edition=2024',str(out/'server.rs'),'-o',str(out/'server')],check=True)
     cases = {
         # client result, creates, releases, WM resumes, reconciliations, destination
+        **{name: ('ordinary',0,0,0,0,'None') for name in ['multi-normal-offline-unreadable','multi-onlycold-onlymulti-offline-unreadable','single-onlycold-onlysingle-offline-unreadable','cold-onlycold-offline','multi-onlymulti-offline','single-onlysingle-offline']},
+        **{name: ('unavailable',0,0,0,0,'None') for name in ['cold-onlymulti-offline','single-onlycold-offline','multi-here-normal-offline']},
+        **{f'single-here-cross-{kind}-{case}': (result,0,1,0,0,'None')
+           for kind in ['tile','float'] for case,result in [('xfer-recover','visited'),('refused','unconfirmed'),('superseded','changed'),('writerstale','changed'),('shadowinput','changed')]},
+        'single-here-cross-tile-xfer-no-second-write': ('visited',0,1,0,0,'None'),
+        'single-here-tile-xfer-inplacewriter': ('unconfirmed',0,1,0,0,'None'),
+        'single-here-cross-tile-xfer-projectiondrift': ('unconfirmed',0,1,0,0,'None'),
+        'single-visit-inputturn': ('changed',0,1,0,0,'None'),
+        'single-visit-owner': ('unsupported',0,0,0,0,'None'),
+        'single-visit-ledgerturn': ('changed',0,1,0,0,'None'),
+        **{f'single-here-cross-{kind}-busy': ('unconfirmed',0,1,0,0,'None') for kind in ['float','tile']},
+        **{f'single-here-cross-tile-xfer-{why}': ('unconfirmed',0,1,0,0,'None') for why in ['layoutstale','sourceerror','desterror']},
         'cold': ('launched',1,1,1,0,'Some((1, 1))'),
         **{f'unknown-{v}': ('ordinary',0,0,0,0,'None') for v in ['cancelled','entrychanged','sourcechanged','lostmonitor','expired']},
         'cold-normal': ('ordinary',0,0,0,0,'None'),
@@ -40,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         'multi': ('launched',1,1,1,0,'Some((1, 1))'),
         'multi-visit': ('visited',0,1,0,1,'None'),
         'multi-here-visit': ('launched',1,1,1,0,'Some((1, 1))'),
-        **{name: ('unsupported',0,0,0,0,'None') for name in ['single-tray-here','single-here-secondpid']},
+        **{name: ('unsupported',0,0,0,0,'None') for name in ['single-tray-here','single-here-secondpid','single-here-owner']},
         'single': ('visited',0,1,0,1,'None'),
         **{name: ('ordinary',0,0,0,0,'None') for name in ['multi-normal','single-normal','cold-unknown','unknown-default']},
         **{name: ('visited',0,1,0,0,'None') for name in ['single-here-xfer','single-bring-xfer','single-cross-here-xfer','single-cross-deferred-here-xfer','single-cross-float-here-xfer']},
@@ -48,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         'single-here-xfer-lateclick': ('unconfirmed',0,1,0,0,'None'),
         **{name: ('unconfirmed',0,1,0,0,'None') for name in ['single-cross-here-xfer-unsettled','single-cross-deferred-newinput-here-xfer']},
         'single-here-xfer-denied': ('unconfirmed',0,1,0,0,'None'),
-        **{f'single-here-{why}': ('unsupported',0,1,0,0,'None') for why in ['stack','owner','rule','unownedhide']},
+        **{f'single-here-{why}': ('unsupported',0,1,0,0,'None') for why in ['stack','rule','unownedhide']},
         **{f'single-here-{why}': ('changed',0,1,0,0,'None') for why in ['foreground','navigate','unplug','retire','replace','ambiguous','canvas']},
         'single-namedvisit': ('visited',0,1,0,1,'None'),
         'cold-namedvisit': ('unsupported',0,0,0,0,'None'),
@@ -65,6 +85,8 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         'multi-canvas': ('unconfirmed',1,1,0,0,'None'),
         **{f'multi-{change}': ('changed',1,1,0,0,'None') for change in ['navigate','retire','unplug','foreground']},
     }
+    if selected := os.environ.get('OPEN_CASE'):
+        cases = {selected: cases[selected]}
     for case,(result,creates,grants,resumes,visits,dest) in cases.items():
         rr,rw = os.pipe()
         with os.fdopen(rr,'rb') as incoming, os.fdopen(rw,'wb') as outgoing:
@@ -79,6 +101,7 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         c,s=client.stderr.read().decode(),server.stderr.read().decode()
         assert client.returncode==server.returncode==0,(case,c,s)
         assert f'result={result} creates={creates} released={grants}' in c,(case,c,s)
+        if result=="ordinary": assert "pipe-attempt" not in c,(case,c,s)
         invalid = any(v in case for v in ['cancelled','entrychanged','sourcechanged','lostmonitor','expired'])
         ordinary = int(result=='ordinary' and not invalid)
         outcome = ('started' if ordinary else 'changed') if result=='ordinary' else result

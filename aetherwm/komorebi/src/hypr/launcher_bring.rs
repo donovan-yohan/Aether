@@ -10,6 +10,8 @@ pub(super) fn transfer(
 ) -> &'static str {
     let from = e.pair;
     let hwnd = e.window.hwnd;
+    let offset = wm.work_area_offset;
+    wm.monitors_mut()[here.0].update_workspace_globals(here.1, offset);
     let source = &wm.monitors()[from.0];
     let dest = &wm.monitors()[here.0];
     let src = &source.workspaces()[from.1];
@@ -55,13 +57,49 @@ pub(super) fn transfer(
         return "unsupported\n";
     }
     let areas = (source.work_area_size, dest.work_area_size);
+    let displays = (source.id, dest.id);
+    let staged = if let Some(i) = tile.filter(|_| from.0 != here.0) {
+        let Some(rect) = dst.project_launcher_tile(&src.containers()[i]) else {
+            return "unsupported\n";
+        };
+        Some(rect)
+    } else {
+        None
+    };
     let committed = super::super::super::special::with_canvas_selection(|canvas| {
         if canvas.is_some_and(|(i, _)| i == from.0 || i == here.0)
             || !consent()
             || crate::quit::requested()
             || WindowsApi::window_thread_process_id(hwnd) != e.owner
         {
-            return false;
+            return Err("changed\n");
+        }
+        if from.0 != here.0 {
+            // Keep the exact source membership until native geometry agrees. At
+            // most one corrective geometry turn, never a launch/focus replay.
+            // Both turns are inline-or-refused; no delayed writer can survive
+            // a refusal. Workspace identities remain pinned by this WM lock.
+            for _ in 0..2 {
+                if !consent()
+                    || crate::quit::requested()
+                    || WindowsApi::window_thread_process_id(hwnd) != e.owner
+                    || exact_window_monitor(hwnd) != displays.0
+                {
+                    return Err("changed\n");
+                }
+                let _ = e
+                    .window
+                    .launcher_cross_display(e.owner, &areas.0, &areas.1, staged, &consent);
+                if WindowsApi::window_thread_process_id(hwnd) != e.owner {
+                    return Err("changed\n");
+                }
+                if exact_window_monitor(hwnd) == displays.1 {
+                    break;
+                }
+            }
+            if exact_window_monitor(hwnd) != displays.1 {
+                return Err("unconfirmed\n");
+            }
         }
         if let Some(i) = tile {
             let src = &mut wm.monitors_mut()[from.0].workspaces_mut()[from.1];
@@ -83,10 +121,10 @@ pub(super) fn transfer(
             dst.floating_windows_mut().push_back(window);
             dst.layer = crate::workspace::WorkspaceLayer::Floating;
         }
-        true
+        Ok(())
     });
-    if !committed {
-        return "changed\n";
+    if let Err(outcome) = committed {
+        return outcome;
     }
     wm.update_known_hwnds();
     if wm.known_hwnds.get(&hwnd) != Some(&here)
@@ -94,24 +132,18 @@ pub(super) fn transfer(
     {
         return "unconfirmed\n";
     }
-    e.window.restore_for_workspace_owner(e.owner);
-    if float.is_some()
-        && from.0 != here.0
-        && (e.window.visible_workspace_owner() != Some(e.owner)
-            || e.window.clone().move_to_area(&areas.0, &areas.1).is_err())
-    {
-        return "unconfirmed\n";
+    if !source_visible {
+        e.window.restore_for_workspace_owner(e.owner);
     }
-    if source_visible && wm.update_focused_workspace_by_monitor_idx(from.0).is_err() {
-        return "unconfirmed\n";
-    }
-    let offset = wm.work_area_offset;
+    // Peer layout failure does not revoke the target's observed display.
+    let source_settled =
+        !source_visible || wm.update_focused_workspace_by_monitor_idx(from.0).is_ok();
     let monitor = &mut wm.monitors_mut()[here.0];
-    monitor.update_workspace_globals(here.1, offset);
     // Present this transfer directly, not via a deferred workspace animation.
     if monitor.workspaces_mut()[here.1]
-        .update_overview_tiles()
+        .update_launcher_tiles(hwnd, e.owner, &consent, staged)
         .is_err()
+        || !source_settled
     {
         return "unconfirmed\n";
     }

@@ -34,7 +34,7 @@ sections = {
     'POLICY_PATH': json.dumps(str(root / 'hypr/launch_workspace_policy.rs')),
     'IDENTITY_PATH': json.dumps(str(root / 'modifier_drag_route.rs')),
     'LOCATION_CODE': cut(launcher, 'fn location(', 'fn reply('),
-    'RESERVATION_CODE': cut(launcher, reservation_start, 'fn placed_window('),
+    'RESERVATION_CODE': cut(launcher, reservation_start, 'fn exact_window_monitor(' if 'fn exact_window_monitor(' in launcher_text else 'fn placed_window('),
     'RELEASE_CODE': cut(launcher, '    let released = receive_line(', '    drop(custody);'),
     'MANAGER_MONITOR': cut('window_manager.rs', '    pub fn focus_monitor(', '    pub fn monitor_idx_from_window('),
     'MANAGER_WORKSPACE': cut('window_manager.rs', '    pub fn focus_workspace(', '    #[tracing::instrument(skip(self))]\n    pub fn monitor_workspace_index_by_name('),

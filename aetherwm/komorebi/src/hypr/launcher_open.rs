@@ -135,6 +135,11 @@ impl Existing {
             && !super::super::special::overlays_monitor(i, self.display)
             && ws.member_windows().any(|w| w.hwnd == self.window.hwnd)
             && wm.known_hwnds.get(&self.window.hwnd) == Some(&self.pair)
+            && wm
+                .desktop_presentation_owners
+                .as_ref()
+                .and_then(|owners| owners.get(&self.window.hwnd))
+                == Some(&self.owner)
             && WindowsApi::window_thread_process_id(self.window.hwnd) == self.owner
             && (!local
                 || (m.focused_workspace_idx() == self.pair.1
@@ -275,7 +280,10 @@ fn visit(
             return "unconfirmed\n";
         }
         if WindowsApi::activate_launcher_window(existing.window.hwnd, || {
-            Instant::now() < until && owned(&wm) && presented()
+            Instant::now() < until
+                && WindowsApi::launcher_input_tick() == input
+                && owned(&wm)
+                && presented()
         }) && foreground_witness().is_some_and(|f| {
             f.hwnd.0 as isize == existing.window.hwnd
                 && f.owner == existing.owner
@@ -290,6 +298,10 @@ fn visit(
         return "unconfirmed\n";
     }
     // Only the explicit visit route may reconcile to another workspace.
+    if !existing.valid(&wm, false) || input.is_none() || WindowsApi::launcher_input_tick() != input
+    {
+        return "changed\n";
+    }
     if wm
         .perform_reconciliation(existing.window, existing.pair)
         .is_err()

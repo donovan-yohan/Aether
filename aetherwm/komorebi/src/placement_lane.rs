@@ -82,6 +82,25 @@ fn admit(
     }
 }
 
+/// A launcher transfer must observe the native result before it publishes model
+/// membership. Never queue this turn behind another writer under the WM lock.
+pub(crate) fn try_inline<T>(hwnd: isize, write: impl FnOnce() -> T) -> Option<T> {
+    {
+        let mut lanes = LANES.lock().unwrap();
+        let lane = lanes.entry(hwnd).or_default();
+        if lane.active {
+            return None;
+        }
+        lane.active = true;
+        lane.animation = Weak::new();
+    }
+    let result = write();
+    if let Some(next) = take_next(hwnd) {
+        start(hwnd, next);
+    }
+    Some(result)
+}
+
 fn take_next(hwnd: isize) -> Option<Job> {
     let mut lanes = LANES.lock().unwrap();
     let lane = lanes.get_mut(&hwnd).unwrap();
@@ -222,6 +241,18 @@ mod tests {
     use std::time::Duration;
 
     const WATCHDOG: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn inline_only_transfer_never_enqueues_a_late_write() {
+        let run = reserve(201, true, || {});
+        assert_eq!(
+            try_inline(201, || panic!("busy turn was retained")),
+            None::<()>
+        );
+        assert_eq!(try_inline(202, || 7), Some(7));
+        run();
+        assert_eq!(try_inline(201, || 8), Some(8));
+    }
 
     #[test]
     fn recovery_blocks_only_its_own_fifo_before_native_entry_and_in_callback() {

@@ -53,6 +53,14 @@ use serde::Deserialize;
 use serde::Serialize;
 use uds_windows::UnixStream;
 
+#[derive(Clone, Copy)]
+struct LauncherTile<'a> {
+    hwnd: isize,
+    owner: (u32, u32),
+    consent: &'a dyn Fn() -> bool,
+    staged: Option<Rect>,
+}
+
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -801,13 +809,29 @@ impl Workspace {
     }
 
     pub fn update(&mut self) -> eyre::Result<()> {
-        self.update_inner(true, None)
+        self.update_inner(true, None, None)
     }
 
     pub(crate) fn update_overview_tiles(&mut self) -> eyre::Result<Vec<Option<Rect>>> {
         let mut projection = Vec::new();
-        self.update_inner(false, Some(&mut projection))?;
+        self.update_inner(false, Some(&mut projection), None)?;
         Ok(projection)
+    }
+
+    pub(crate) fn project_launcher_tile(&self, container: &Container) -> Option<Rect> {
+        let mut preview = self.clone();
+        let i = preview.insert_container_at_idx(preview.containers().len(), container.clone());
+        preview.project_tiles().get(i).copied().flatten()
+    }
+
+    pub(crate) fn update_launcher_tiles(
+        &mut self,
+        hwnd: isize,
+        owner: (u32, u32),
+        consent: &dyn Fn() -> bool,
+        staged: Option<Rect>,
+    ) -> eyre::Result<()> {
+        self.update_inner(false, None, Some(LauncherTile {hwnd, owner, consent, staged}))
     }
 
     pub(crate) fn layout_rule(&self) -> Option<&Layout> {
@@ -829,6 +853,7 @@ impl Workspace {
         &mut self,
         animate: bool,
         mut projection: Option<&mut Vec<Option<Rect>>>,
+        launcher: Option<LauncherTile<'_>>,
     ) -> eyre::Result<()> {
         if !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
             return Ok(());
@@ -843,7 +868,9 @@ impl Workspace {
             .iter()
             .flat_map(|c| c.windows().iter().map(|w| w.hwnd))
             .filter(|hwnd| {
-                WindowsApi::is_iconic(*hwnd) && !crate::HIDDEN_HWNDS.lock().contains(hwnd)
+                !launcher.is_some_and(|t| t.hwnd == *hwnd)
+                    && WindowsApi::is_iconic(*hwnd)
+                    && !crate::HIDDEN_HWNDS.lock().contains(hwnd)
             })
             .collect::<Vec<_>>();
         for hwnd in minimized {
@@ -925,6 +952,9 @@ impl Workspace {
                             projection.push(None);
                         }
                         for window in container.windows() {
+                            if launcher.is_some_and(|t| t.hwnd == window.hwnd) {
+                                eyre::bail!("launcher tile outside visible layout");
+                            }
                             SCROLLED_AWAY.lock().insert(window.hwnd);
                             window.hide();
                         }
@@ -932,7 +962,11 @@ impl Workspace {
                     }
                     for window in container.windows() {
                         if SCROLLED_AWAY.lock().remove(&window.hwnd) {
-                            window.restore();
+                            if let Some(target) = launcher.filter(|t| t.hwnd == window.hwnd) {
+                                window.restore_for_workspace_owner(target.owner);
+                            } else {
+                                window.restore();
+                            }
                         }
                     }
 
@@ -948,9 +982,10 @@ impl Workspace {
                             projection.push(Some(*layout));
                         }
                         for window in container.windows() {
-                            if container
-                                .focused_window()
-                                .is_some_and(|w| w.hwnd == window.hwnd)
+                            if !launcher.is_some_and(|t| t.hwnd == window.hwnd)
+                                && container
+                                    .focused_window()
+                                    .is_some_and(|w| w.hwnd == window.hwnd)
                             {
                                 let should_remove_titlebar_for_window = should_act(
                                     &window.title().unwrap_or_default(),
@@ -995,7 +1030,22 @@ impl Workspace {
             // the animation, so that rapid layout changes don't make every app redraw each time
             if !animate || !crate::animation::workspace::windows_moving(self, &targets) {
                 for (window, rect, top) in &moves {
-                    if animate {
+                    if let Some(target) = launcher.filter(|t| t.hwnd == window.hwnd) {
+                        if let Some(staged) = target.staged {
+                            // Cross-display geometry was already read back. Do not
+                            // risk a second target write after membership commits.
+                            if staged != *rect {
+                                eyre::bail!("launcher tile projection changed");
+                            }
+                        } else {
+                            WindowsApi::launcher_position(
+                                window.hwnd,
+                                target.owner,
+                                rect,
+                                target.consent,
+                            )?;
+                        }
+                    } else if animate {
                         window.set_position(rect, *top)?;
                     } else {
                         WindowsApi::position_window_when_changed(window.hwnd, rect, *top)?;

@@ -56,7 +56,7 @@ bool IsProcessInJob(void *, void *, int *in) {
 void *GetForegroundWindow() { return reinterpret_cast<void *>(21); }
 bool sameMonitor(const Monitor &) { return !scenario.contains("lostmonitor"); }
 quint64 GetTickCount64() {return scenario.contains("expired") ? 9999 : 102;}
-QString requestPipe() { return "private"; }
+QString requestPipe() { std::cerr << "pipe-attempt\n"; return scenario.contains("offline") ? "" : "private"; }
 struct QLocalSocket {};
 bool openRequest(QLocalSocket &, QString) { return true; }
 struct Server {
@@ -129,6 +129,9 @@ int main(int argc, char **argv) {
                    scenario.contains("normal") ? "open" : "here",
                    scenario.contains("normal") ? "open" : scenario.contains("visit") ? "visit" : "here",
                    scenario.contains("bring") ? "here" : scenario.contains("normal") ? "open" : "visit", 21};
+  if (scenario.contains("onlycold")) opts.closed="open";
+  if (scenario.contains("onlymulti")) opts.multi="open";
+  if (scenario.contains("onlysingle")) opts.single="open";
   Monitor m{2, QStringLiteral("\\\\?\\DISPLAY#2"), 101, {}};
   auto result = launch("entry", {image, image}, m, &opts);
   auto entry=&original;

@@ -81,13 +81,13 @@ impl Window {
     fn restore_for_workspace_owner(self, owner: (u32, u32)) {
         assert_eq!(owner, WindowsApi::window_thread_process_id(self.hwnd));
     }
-    fn move_to_area(&mut self, from: &usize, to: &usize) -> Result<(), ()> {
-        assert_eq!(PHYSICAL.load(SeqCst), *from as isize);
-        PHYSICAL.store(*to as isize, SeqCst);
-        Ok(())
-    }
+    // NATIVE_CROSS
     fn visible_workspace_owner(self) -> Option<(u32, u32)> {
-        Some(WindowsApi::window_thread_process_id(self.hwnd))
+        (self.hwnd != 11 || PRESENTED.load(SeqCst) != 0)
+            .then(|| WindowsApi::window_thread_process_id(self.hwnd))
+    }
+    fn set_position(self, _: &Rect, _: bool) -> eyre::Result<()> {
+        panic!("unowned animated target")
     }
     fn is_focused(self) -> bool {
         FG.load(SeqCst) == self.hwnd
@@ -103,13 +103,126 @@ fn exact_window_monitor(h: isize) -> isize {
     if h == 11 { PHYSICAL.load(SeqCst) } else { 2 }
 }
 fn publish_launcher_membership(_: &WindowManager) {}
+#[path = "LANE"]
+mod placement_lane;
+#[macro_export]
+macro_rules! eyre { ($($arg:tt)*) => {format!($($arg)*)} }
+#[macro_export]
+macro_rules! bail { ($($arg:tt)*) => {return Err(format!($($arg)*))} }
+mod eyre {
+    pub use crate::{bail, eyre};
+    pub type Result<T> = std::result::Result<T, String>;
+}
+macro_rules! as_ptr {
+    ($e:expr) => {
+        $e
+    };
+}
+struct SetWindowPosition;
+impl SetWindowPosition {
+    const NO_ACTIVATE: u32 = 1;
+    const NO_SEND_CHANGING: u32 = 2;
+    const NO_COPY_BITS: u32 = 4;
+    const FRAME_CHANGED: u32 = 8;
+    const NO_Z_ORDER: u32 = 16;
+}
+trait Bits {
+    fn bits(self) -> u32;
+}
+impl Bits for u32 {
+    fn bits(self) -> u32 {
+        self
+    }
+}
+const HWND_TOP: HWND = HWND(0);
+// LAUNCHER_TILE
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+fn area(display: isize) -> Rect {
+    Rect {
+        left: (display as i32 - 1) * 1200,
+        top: 0,
+        right: 1200,
+        bottom: 900,
+    }
+}
+mod park {
+    pub fn is_parked(_: isize) -> bool {
+        false
+    }
+}
+static WRITES: AtomicU64 = AtomicU64::new(0);
+static OWNER_TID: AtomicU64 = AtomicU64::new(1);
+static PRESENTED: AtomicU64 = AtomicU64::new(1);
 struct WindowsApi;
 impl WindowsApi {
+    fn position_window_when_changed(_: isize, _: &Rect, _: bool) -> eyre::Result<()> {
+        panic!("unowned tile write")
+    }
+    // NATIVE_POSITION
+    fn window_rect(_: isize) -> eyre::Result<Rect> {
+        Ok(Rect {
+            left: area(PHYSICAL.load(SeqCst)).left + 100,
+            top: 100,
+            right: 500,
+            bottom: 400,
+        })
+    }
+    fn is_iconic(_: isize) -> bool {
+        false
+    }
+    fn is_zoomed(_: isize) -> bool {
+        false
+    }
+    fn shadow_rect(_: HWND) -> eyre::Result<Rect> {
+        if case().contains("inplacewriter") {
+            OWNER_TID.store(9, SeqCst);
+        }
+        if case().contains("shadowinput") {
+            INPUT.fetch_add(1, SeqCst);
+        }
+        if case().contains("writerstale")
+            || (case().contains("layoutstale") && WRITES.load(SeqCst) > 0)
+        {
+            OWNER_TID.store(9, SeqCst);
+        }
+        Ok(Rect::default())
+    }
+    fn set_window_pos(h: HWND, r: &Rect, _: HWND, flags: u32) -> eyre::Result<()> {
+        assert_eq!((h.0, OWNER_TID.load(SeqCst)), (11, 1));
+        assert_ne!(flags & SetWindowPosition::NO_ACTIVATE, 0);
+        let n = WRITES.fetch_add(1, SeqCst);
+        if case().contains("superseded") {
+            INPUT.fetch_add(1, SeqCst);
+            return Err("input".into());
+        }
+        if (case().contains("desterror") && n > 0)
+            || case().contains("refused")
+            || (case().contains("recover") && n == 0)
+        {
+            return Err("native refusal".into());
+        }
+        assert!(r.left >= 1200 && r.left + r.right <= 2400);
+        PHYSICAL.store(2, SeqCst);
+        Ok(())
+    }
     fn launcher_input_tick() -> Option<u32> {
         Some(INPUT.load(SeqCst) as u32)
     }
     fn window_thread_process_id(h: isize) -> (u32, u32) {
-        (if h == 12 { 11 } else { h as u32 }, 1)
+        (
+            if h == 12 { 11 } else { h as u32 },
+            if h == 11 {
+                OWNER_TID.load(SeqCst) as u32
+            } else {
+                1
+            },
+        )
     }
     fn activate_launcher_window(h: isize, eligible: impl Fn() -> bool) -> bool {
         if !eligible() {
@@ -186,8 +299,39 @@ impl Ws {
         self.tiles.insert(i, c);
         self.focus = i;
     }
-    fn update_overview_tiles(&mut self) -> Result<(), ()> {
+    fn project_launcher_tile(&self, _: &Container) -> Option<Rect> {
+        Some(area(2))
+    }
+    fn update_launcher_tiles(
+        &mut self,
+        hwnd: isize,
+        owner: (u32, u32),
+        consent: &dyn Fn() -> bool,
+        staged: Option<Rect>,
+    ) -> eyre::Result<()> {
         if self.container_idx_for_window(11).is_some() {
+            let launcher = Some(LauncherTile {
+                hwnd,
+                owner,
+                consent,
+                staged,
+            });
+            if case().contains("desterror") {
+                return Err("peer layout refused".into());
+            }
+            if case().contains("layoutstale") {
+                OWNER_TID.store(9, SeqCst);
+            }
+            let animate = false;
+            let mut tile = area(2);
+            if case().contains("projectiondrift") {
+                tile.left += 1;
+            }
+            let moves = [(Window::from(11), tile, false)];
+            // TILE_WRITES
+            if case().contains("unsettled") || case().contains("deferred") {
+                PRESENTED.store(0, SeqCst);
+            }
             if case().contains("unsettled") {
                 return Ok(());
             }
@@ -197,10 +341,8 @@ impl Ws {
                     if case().contains("newinput") {
                         INPUT.fetch_add(1, SeqCst);
                     }
-                    PHYSICAL.store(2, SeqCst);
+                    PRESENTED.store(1, SeqCst);
                 });
-            } else {
-                PHYSICAL.store(2, SeqCst);
             }
         }
         Ok(())
@@ -215,7 +357,7 @@ impl Ws {
 }
 struct Monitor {
     desktop_reveal: Reveal,
-    work_area_size: usize,
+    work_area_size: Rect,
     id: isize,
     sel: usize,
     ws: Vec<Ws>,
@@ -252,6 +394,9 @@ impl WindowManager {
         }
     }
     fn update_focused_workspace_by_monitor_idx(&mut self, _: usize) -> Result<(), ()> {
+        if case().contains("sourceerror") {
+            return Err(());
+        }
         Ok(())
     }
     fn monitors(&self) -> &Vec<Monitor> {
@@ -393,6 +538,15 @@ fn receive_line(_: u32, _: Instant) -> Option<String> {
     if s == "release\n" {
         let c = case();
         let mut wm = WM.get().unwrap().lock();
+        if c.contains("inputturn") {
+            INPUT.fetch_add(1, SeqCst);
+        }
+        if c.contains("ledgerturn") {
+            wm.desktop_presentation_owners
+                .as_mut()
+                .unwrap()
+                .insert(11, (11, 8));
+        }
         if c.contains("navigate") {
             EPOCH.fetch_add(1, SeqCst);
         }
@@ -428,7 +582,7 @@ mod host {
             .map(|id| Monitor {
                 id,
                 desktop_reveal: Reveal,
-                work_area_size: id as usize,
+                work_area_size: area(id),
                 sel: (id == 2) as usize,
                 ws: vec![Ws::default(), Ws::default()],
             })
@@ -464,7 +618,11 @@ mod host {
         ms[1].ws[1].tiles.push(group(82));
         let s = receive_line(0, Instant::now());
         if s.is_none() {
-            assert!(case().contains("unknown"));
+            assert!(
+                case().contains("unknown")
+                    || case().contains("normal")
+                    || case().contains("offline")
+            );
             eprintln!("starts=0 visits=0 child=None no-wire");
             return;
         }
@@ -495,6 +653,9 @@ mod host {
         wm.lock().update_known_hwnds();
         WM.set(wm.clone()).ok().unwrap();
         reply(0, "observed\n");
+        let unlock = case()
+            .contains("busy")
+            .then(|| placement_lane::reserve(11, true, || {}));
         open::serve(
             0,
             &wm,
@@ -509,6 +670,25 @@ mod host {
             0,
             Instant::now() + Duration::from_secs(2),
         );
+        if let Some(unlock) = unlock {
+            unlock();
+            placement_lane::completion(11)
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(WRITES.load(SeqCst), 0);
+        }
+        if case().contains("inplacewriter") {
+            assert_eq!((WRITES.load(SeqCst), FG.load(SeqCst)), (0, 21));
+        }
+        if case().contains("projectiondrift") {
+            assert_eq!((WRITES.load(SeqCst), FG.load(SeqCst)), (1, 21));
+        }
+        if case().contains("no-second-write") {
+            assert_eq!(WRITES.load(SeqCst), 1);
+        }
+        if case().contains("layoutstale") {
+            assert_eq!((WRITES.load(SeqCst), FG.load(SeqCst)), (1, 21));
+        }
         if STARTS.load(SeqCst) > 0 {
             let until = Instant::now() + Duration::from_secs(1);
             while !wm.lock().known_hwnds.contains_key(&40) {
@@ -518,6 +698,27 @@ mod host {
         }
         let w = wm.lock();
         let moved = case().contains("xfer");
+        if case().contains("recover") {
+            assert_eq!(WRITES.load(SeqCst), 2);
+        }
+        if case().contains("refused") {
+            assert_eq!(WRITES.load(SeqCst), 2);
+        }
+        if case().contains("writerstale") {
+            assert_eq!(WRITES.load(SeqCst), 0);
+        }
+        if case().contains("superseded") {
+            assert_eq!(WRITES.load(SeqCst), 1);
+        }
+        if case().contains("sourceerror") || case().contains("desterror") {
+            assert_eq!(FG.load(SeqCst), 21);
+        }
+        if !moved && case().contains("cross") {
+            assert_eq!(FG.load(SeqCst), 21);
+        }
+        if case().contains("cross") {
+            assert_eq!(PHYSICAL.load(SeqCst), if moved { 2 } else { 1 });
+        }
         let expected = if moved { (1, 1) } else { prior };
         assert_eq!(
             w.known_hwnds.get(&11).copied(),
@@ -541,13 +742,16 @@ mod host {
         assert_eq!(w.ms[1].ws.len(), 2);
         assert!(!open::owns_placement(&w, 40));
         eprintln!(
-            "starts={} visits={} current={}:{} child={:?} foreground={}",
+            "starts={} visits={} current={}:{} child={:?} foreground={} target={:?} physical={} writes={}",
             STARTS.load(SeqCst),
             VISITS.load(SeqCst),
             w.sel,
             w.ms[1].sel,
             w.known_hwnds.get(&40),
-            FG.load(SeqCst)
+            FG.load(SeqCst),
+            w.known_hwnds.get(&11),
+            PHYSICAL.load(SeqCst),
+            WRITES.load(SeqCst)
         );
     }
 }

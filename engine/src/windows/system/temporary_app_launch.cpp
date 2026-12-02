@@ -432,8 +432,23 @@ QString launch(const QString& entryId, const QPair<QString, QString>& source, co
 	    && reinterpret_cast<quintptr>(GetForegroundWindow()) == open->foreground)); };
 	// Unknown primary uses the desktop entry directly, even without a WM pipe.
 	if (open && open->mode == "default") {
+		if (open->closed == "open" && open->multi == "open" && open->single == "open") return QStringLiteral("ordinary");
 		auto registeredImage = source.second.isEmpty() ? source.first : source.second;
-		if (capabilityFor(registeredImage.replace('/', '\\')) == Capability::Unknown) return QStringLiteral("ordinary");
+		const auto registered = capabilityFor(registeredImage.replace('/', '\\'));
+		if (registered == Capability::Unknown) return QStringLiteral("ordinary");
+		// A known adapter can choose ordinary for just one state. Prove the
+		// direct entry and census before requiring any placement infrastructure.
+		const auto& running = registered == Capability::SingleInstance ? open->single : open->multi;
+		if (open->closed == "open" && running == "open") return QStringLiteral("ordinary");
+		if (open->closed == "open" || running == "open") {
+			const auto app = resolveDirect(source);
+			const auto capability = capabilityFor(app.image);
+			if (app.image.isEmpty() || capability == Capability::Unknown) return QStringLiteral("ordinary");
+			std::vector<Handle> live;
+			if (!inventory(app.image, live)) return QStringLiteral("unsupported");
+			if (launcherOpen::decide(capability, !live.empty(), open->mode,
+			                         open->closed, open->multi, open->single) == Action::Ordinary) return QStringLiteral("ordinary");
+		}
 	}
 	if (unelevated::shellIsElevated()) return QStringLiteral("unsupported");
 	// Do not inherit unrelated job policy, including a second kill-on-close owner.
