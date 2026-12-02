@@ -29,7 +29,7 @@ Singleton {
             return null;
         const source = attachments.find(row => row.screen === screen)?.source;
         const matched = Policy.assignment(source, attachments.map(row => row.source), targets, wm);
-        return matched ? {identity: matched.identity, profile: Policy.resolve(config, matched)} : null;
+        return matched ? {identity: matched.identity, workspaceId: matched.workspaceId, profile: Policy.resolve(config, matched)} : null;
     }
 
     FileView {

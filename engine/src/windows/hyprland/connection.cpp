@@ -761,6 +761,7 @@ void HyprlandIpc::wmRefresh() {
 			rows.append(QVariantMap {
 			    {QStringLiteral("name"), name.toVariant()},
 			    {QStringLiteral("aetherAppearance"), token.toVariant()},
+			    {QStringLiteral("activeWorkspaceId"), row["activeWorkspace"].toObject()["id"].toVariant()},
 			});
 		}
 		const bool haveMonitors = valid && !rows.empty();

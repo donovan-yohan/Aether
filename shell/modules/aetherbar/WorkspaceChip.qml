@@ -24,7 +24,14 @@ Chip {
     readonly property int count: Math.max(1, AetherBarConfig.workspaces)
     readonly property int base: Math.floor(Math.max(0, activeId - 1) / count) * count
     readonly property real dot: wsChip.barH - 18
-    readonly property var appearance: ShellState.componentsFor(wsChip.screen)?.appearance
+    readonly property var appearance: {
+        const owner = ShellState.componentsFor(wsChip.screen)?.appearance;
+        const workspaceId = owner?.route?.workspaceId;
+        // The verified appearance reply can lead the accepted workspace model. Never
+        // use global focus or the bar's configurable group size to establish agreement.
+        return workspaceId > 0 && workspaceId === mon?.["wmActiveWorkspaceId"] && workspaceId === activeId
+            && owner.accentMatchesRoute ? owner : null;
+    }
     readonly property color activeFill: appearance?.accentFor(AetherStyle.primary) ?? AetherStyle.primary
     readonly property color activeInk: appearance?.hasAccent
         ? appearance.inkFor(activeFill) : AetherStyle.palette.m3onPrimary

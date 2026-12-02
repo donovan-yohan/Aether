@@ -40,7 +40,15 @@ def module(name, definitions):
 q = 'import QtQuick\n'
 s = 'pragma Singleton\n' + q
 module('Quickshell', {
-    'ShellScreen': q + 'QtObject { property string name; property string gdi; property int activeId; property real devicePixelRatio: 1 }',
+    'ShellScreen': q + '''QtObject {
+        id: screen
+        property string name; property string gdi; property int activeId
+        property int wmActiveWorkspaceId; property real devicePixelRatio: 1
+        readonly property QtObject monitor: QtObject {
+            readonly property var activeWorkspace: screen.activeId ? {id: screen.activeId} : null
+            readonly property int wmActiveWorkspaceId: screen.wmActiveWorkspaceId
+        }
+    }''',
     'Quickshell': s + 'QtObject { property list<QtObject> screens }',
     'ShellRoot': q + 'Item {}', 'Singleton': q + 'Item {}', 'PersistentProperties': q + 'Item {}',
     'Variants': q + '''import QtQml.Models
@@ -91,7 +99,10 @@ Item {
 module('qs.services', {
     'WorkspaceProfiles': '', 'ShellState': '',
     'Screens': s + 'import Quickshell\nQtObject { readonly property var screens: Quickshell.screens }',
-    'Hypr': s + 'QtObject { property var workspaces: ({values: []}); property int activeWsId: 1; function monitorFor(screen) { return screen ? {activeWorkspace: {id: screen.activeId}} : null; } }',
+    'Hypr': s + '''QtObject {
+        property var workspaces: ({values: []}); property int activeWsId: 14
+        function monitorFor(screen) { return screen?.monitor ?? null; }
+    }''',
     'AetherStyle': s + '''QtObject { property color primary: '#bbccd3'; property color primaryContainer: '#424a51'
         property color textMain: 'white'; property color textSub: '#acadb3'; property color outlineVar: '#333d51'
         property var palette: ({m3onPrimary: '#242222'}) }''',
@@ -165,15 +176,55 @@ assert state()['searchFocused'] and state()['searchText'] == 'x', state()
 first = frame('01-forest')
 assert first.pixelColor(280, 90).name() == '#325641'
 peer_start = state()['peerNotices']
+
+
+def assert_inherited_pill(sample, active_id):
+    assert (sample['activeId'], sample['west'], sample['westInk']) == (active_id, '#bbccd3', '#242222'), sample
+
+
+root.setProperty('quick', True)
+root.setProperty('westModelOverride', 11)
+root.selectSlots(4, 1)
+appearance_first = until(lambda v: not v['running'] and v['base'].endswith('b.png'), 'appearance advanced with model held')
+split_frame = frame('projection-appearance-first')
+assert appearance_first['search'] == '#402450' and split_frame.pixelColor(280, 90).name() == '#673c51', appearance_first
+assert_inherited_pill(appearance_first, 11)
+assert split_frame.pixelColor(31, 25).name() == '#bbccd3'
+assert first.copy(320, 0, 320, 180) == split_frame.copy(320, 0, 320, 180), 'split projection changed peer pixels'
+
+# The slot suffix alone is not a workspace identity, and the global fallback is not local.
+root.setProperty('westModelOverride', 24)
+assert_inherited_pill(state(), 24)
+root.setProperty('westModelOverride', 0)
+assert_inherited_pill(state(), 14)
+root.setProperty('westUsingWm', False)
+root.setProperty('westModelOverride', 14)
+assert_inherited_pill(state(), 14)
+root.setProperty('westUsingWm', True)
+assert (state()['west'], state()['westInk']) == ('#402450', '#ffffff'), state()
+
+root.setProperty('westModelOverride', 11)
+model_first = state()
+assert model_first['search'] == '#402450' and model_first['base'].endswith('b.png'), model_first
+assert_inherited_pill(model_first, 11)
+root.selectSlots(1, 1)
+until(lambda v: not v['running'] and v['base'].endswith('a.png'), 'appearance caught up to model')
+assert (state()['west'], state()['westInk']) == ('#e3f3bb', '#000000'), state()
+assert state()['peerNotices'] == peer_start, state()
+root.setProperty('westModelOverride', -1)
+root.setProperty('quick', False)
+
 root.selectSlots(4, 4 if args.broadcast_control else 1)
 initial = state()
-assert initial['west'] == '#e3f3bb' and initial['base'].endswith('a.png'), initial
+assert initial['search'] == '#e3f3bb' and initial['base'].endswith('a.png') and initial['pending'] and not initial['running'], initial
+assert_inherited_pill(initial, 14)
 mid = until(lambda v: .12 < v['progress'] < .75, 'painted midpoint')
 assert mid['west'] not in ['#e3f3bb', '#402450'] and mid['west'] == mid['search'], mid
 assert mid['peerNotices'] == peer_start, ('peer was notified', mid)
 root.selectSlots(1, 1)
 reversed_at = state()
 assert abs(mid['progress'] - reversed_at['progress']) < 0.001, (mid, reversed_at)
+assert (reversed_at['west'], reversed_at['westInk']) == (mid['west'], mid['westInk']), (mid, reversed_at)
 until(lambda v: not v['running'] and v['base'].endswith('a.png'), 'continuous reversal')
 root.selectSlots(4, 1)
 four = until(lambda v: not v['running'] and v['base'].endswith('b.png'), 'second group ready')
@@ -191,10 +242,10 @@ root.selectSlots(1, 1)
 until(lambda v: not v['running'] and v['base'].endswith('a.png'), 'first group again')
 root.setProperty('missing', True)
 root.selectSlots(4, 1)
-QTest.qWait(150)
-missing = state()
-assert not missing['running'] and not missing['pending'] and missing['base'].endswith('a.png'), missing
-assert missing['west'] == '#e3f3bb' and frame('03-missing').pixelColor(280, 90).name() == '#325641'
+missing = until(lambda v: not v['pending'] and not v['running'], 'failed decode released')
+assert missing['base'].endswith('a.png') and missing['search'] == '#e3f3bb', missing
+assert_inherited_pill(missing, 14)
+assert frame('03-missing').pixelColor(280, 90).name() == '#325641'
 root.setProperty('missing', False)
 root.selectSlots(1, 1)
 root.selectSlots(4, 1)
@@ -217,6 +268,8 @@ root.selectSlots(6, 1)  # same art, different fixed accent
 palette_only = until(lambda v: v['west'] == '#402450', 'palette-only update')
 assert palette_only['samePlate'] and palette_only['base'].endswith('a.png'), palette_only
 root.selectSlots(4, 1)  # same accent, different still
+same_palette_pending = state()
+assert same_palette_pending['pending'] and same_palette_pending['samePlate'] and same_palette_pending['west'] == '#402450', same_palette_pending
 art_only = until(lambda v: v['base'].endswith('b.png'), 'wallpaper-only update')
 assert art_only['west'] == palette_only['west'] and not art_only['samePlate'], art_only
 root.setProperty('quick', False)
@@ -233,6 +286,7 @@ errors = [msg for msg in critical if any(tag in msg for tag in ['TypeError', 'Re
 assert not errors, errors
 receipt = dict(qt=qVersion(), qpa=app.platformName(), source_hashes=source_hashes,
     mid=mid, reversal=reversed_at, peer_notices=0, peer_pixels='identical', same_group='no progress updates',
+    appearance_first=appearance_first, model_first=model_first, pending_decode=initial, failed_decode=missing,
     scaled_source_pixels=start['sourcePixels'], palette_only='same Image object', art_only='same accent',
     fallback='last good on error; inherited on unplug, ambiguity or disconnect', headless=True, qt_log=critical)
 (out / 'result.json').write_text(json.dumps(receipt, indent=2) + '\n')

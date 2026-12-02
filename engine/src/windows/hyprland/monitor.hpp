@@ -27,6 +27,7 @@ class HyprlandMonitor: public QObject {
 	Q_PROPERTY(qreal scale READ default NOTIFY scaleChanged BINDABLE bindableScale);
 	Q_PROPERTY(QVariantMap lastIpcObject READ lastIpcObject NOTIFY lastIpcObjectChanged);
 	Q_PROPERTY(qs::hyprland::ipc::HyprlandWorkspace* activeWorkspace READ default NOTIFY activeWorkspaceChanged BINDABLE bindableActiveWorkspace);
+	Q_PROPERTY(qint32 wmActiveWorkspaceId READ default NOTIFY wmActiveWorkspaceIdChanged BINDABLE bindableWmActiveWorkspaceId);
 	Q_PROPERTY(bool focused READ default NOTIFY focusedChanged BINDABLE bindableFocused);
 	// clang-format on
 	QML_ELEMENT;
@@ -55,6 +56,10 @@ public:
 		return &this->bActiveWorkspace;
 	}
 
+	[[nodiscard]] QBindable<qint32> bindableWmActiveWorkspaceId() const {
+		return &this->bWmActiveWorkspaceId;
+	}
+
 	[[nodiscard]] QBindable<bool> bindableFocused() const { return &this->bFocused; }
 
 	[[nodiscard]] QVariantMap lastIpcObject() const { return this->mLastIpcObject; }
@@ -70,6 +75,7 @@ signals:
 	void scaleChanged();
 	void lastIpcObjectChanged();
 	void activeWorkspaceChanged();
+	void wmActiveWorkspaceIdChanged();
 	void focusedChanged();
 
 private:
@@ -87,6 +93,7 @@ private:
 	Q_OBJECT_BINDABLE_PROPERTY(HyprlandMonitor, qint32, bHeight, &HyprlandMonitor::heightChanged);
 	Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(HyprlandMonitor, qreal, bScale, 1.0, &HyprlandMonitor::scaleChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(HyprlandMonitor, HyprlandWorkspace*, bActiveWorkspace, &HyprlandMonitor::activeWorkspaceChanged);
+	Q_OBJECT_BINDABLE_PROPERTY(HyprlandMonitor, qint32, bWmActiveWorkspaceId, &HyprlandMonitor::wmActiveWorkspaceIdChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(HyprlandMonitor, bool, bFocused, &HyprlandMonitor::focusedChanged);
 	// clang-format on
 };

@@ -14,6 +14,9 @@ Item {
     property int leftNotices: 0
     property int westSlot: 1
     property int eastSlot: 1
+    // Normally the publications move together; a test can hold the compatibility model.
+    property int westModelOverride: -1
+    property bool westUsingWm: true
     property bool connected: true
     property bool mirrored: false
     property bool attached: true
@@ -30,8 +33,10 @@ Item {
     Component.onCompleted: {
         Quickshell.screens = Qt.binding(() => attached ? [westScreen, eastScreen] : [eastScreen]);
         Hyprland.appearanceMonitors = Qt.binding(() => connected ? [
-            {name: 'DISPLAY1', aetherAppearance: {version: 1, deviceId: 'SAM4321-WIRE&2', slot: eastSlot}},
-            {name: 'DISPLAY7', aetherAppearance: {version: 1, deviceId: 'DEL1234-WIRE&1', slot: westSlot}}] : []);
+            {name: 'DISPLAY1', activeWorkspaceId: eastSlot,
+                aetherAppearance: {version: 1, deviceId: 'SAM4321-WIRE&2', slot: eastSlot}},
+            {name: 'DISPLAY7', activeWorkspaceId: westSlot + 10,
+                aetherAppearance: {version: 1, deviceId: 'DEL1234-WIRE&1', slot: westSlot}}] : []);
         Win.Displays.appearanceTargets = Qt.binding(() => [
             {name: westScreen.gdi, path: '\\\\?\\DISPLAY#DEL1234#WIRE&1#{guid}'},
             {name: eastScreen.gdi, path: '\\\\?\\DISPLAY#SAM4321#WIRE&2#{guid}'},
@@ -44,11 +49,13 @@ Item {
         if (!selected?.profile?.art)
             return selected;
         const path = selected.profile.art.endsWith('b.png') ? (missing ? 'absent.png' : 'b.png') : 'a.png';
-        return {identity: selected.identity, profile: {art: Qt.resolvedUrl(path).toString(), accent: selected.profile.accent}};
+        return {identity: selected.identity, workspaceId: selected.workspaceId,
+            profile: {art: Qt.resolvedUrl(path).toString(), accent: selected.profile.accent}};
     }
 
     function snapshot() {
         return JSON.stringify({
+            activeId: westChip.activeId,
             west: String(westChip.activeFill), east: String(eastChip.activeFill),
             westInk: String(westChip.activeInk), search: String(westSearch.workspaceBadge),
             progress: west._progress, running: west._inFlight, pending: !!west._next,
@@ -61,8 +68,13 @@ Item {
         });
     }
 
-    ShellScreen { id: westScreen; activeId: root.westSlot + 10; name: 'Same model'; gdi: '\\\\.\\DISPLAY7' }
-    ShellScreen { id: eastScreen; activeId: root.eastSlot; name: 'Same model'; gdi: '\\\\.\\DISPLAY1' }
+    ShellScreen {
+        id: westScreen
+        activeId: root.westModelOverride < 0 ? root.westSlot + 10 : root.westModelOverride
+        wmActiveWorkspaceId: root.westUsingWm ? activeId : 0
+        name: 'Same model'; gdi: '\\\\.\\DISPLAY7'
+    }
+    ShellScreen { id: eastScreen; activeId: root.eastSlot; wmActiveWorkspaceId: activeId; name: 'Same model'; gdi: '\\\\.\\DISPLAY1' }
     Wallpaper {
         id: west
         width: 320; height: 180
