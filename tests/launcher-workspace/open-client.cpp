@@ -134,6 +134,12 @@ int main(int argc, char **argv) {
   if (scenario.contains("onlysingle")) opts.single="open";
   Monitor m{2, QStringLiteral("\\\\?\\DISPLAY#2"), 101, {}};
   auto result = launch("entry", {image, image}, m, &opts);
+  if (scenario.contains("freshlaunch")) {
+    assert(result == "unconfirmed" && creates == 0 && released);
+    released = false;
+    ++m.clickTick;
+    result = launch("entry", {image, image}, m, &opts); // new, explicit invocation
+  }
   auto entry=&original;
   auto options=&opts;
   auto monitor=m;

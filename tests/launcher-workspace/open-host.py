@@ -64,6 +64,8 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         'single': ('visited',0,1,0,1,'None'),
         **{name: ('ordinary',0,0,0,0,'None') for name in ['multi-normal','single-normal','cold-unknown','unknown-default']},
         **{name: ('visited',0,1,0,0,'None') for name in ['single-here-xfer','single-bring-xfer','single-cross-here-xfer','single-cross-deferred-here-xfer','single-cross-float-here-xfer']},
+        **{f'single-here-cross-{kind}-{mode}': ('unconfirmed',0,1,0,0,'None') for kind in ['tile','float'] for mode in ['bounce-sourceerror','bounce','dstbounce','bounce-freshclick','bounce-reused-xfer','bounce-additional-xfer','bounce-oldslot-xfer','bounce-newslot-xfer','bounce-thirdscreen-xfer']},
+        **{f'single-here-cross-{kind}-bounce-freshlaunch-xfer': ('visited',0,1,0,0,'None') for kind in ['tile','float']},
         'single-here-xfer-loss': ('unconfirmed',0,1,0,0,'None'),
         'single-here-xfer-lateclick': ('unconfirmed',0,1,0,0,'None'),
         **{name: ('unconfirmed',0,1,0,0,'None') for name in ['single-cross-here-xfer-unsettled','single-cross-deferred-newinput-here-xfer']},

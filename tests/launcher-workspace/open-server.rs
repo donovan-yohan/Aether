@@ -67,7 +67,7 @@ mod window {
 }
 use window::Window;
 mod workspace {
-    #[derive(Default)]
+    #[derive(Default, Clone, Copy)]
     pub enum WorkspaceLayer {
         #[default]
         Tiling,
@@ -270,6 +270,8 @@ struct Ws {
     maximized_window: Option<()>,
     preselected_container_idx: Option<usize>,
     layer: workspace::WorkspaceLayer,
+    placement_identity: WorkspaceRouteIdentity,
+    resize_dimensions: Vec<Option<Rect>>,
 }
 impl Ws {
     fn containers(&self) -> &Vec<Container> {
@@ -293,9 +295,12 @@ impl Ws {
         self.focus = i;
     }
     fn remove_container_by_idx(&mut self, i: usize) -> Option<Container> {
+        if i < self.resize_dimensions.len() { self.resize_dimensions.remove(i); }
         Some(self.tiles.remove(i))
     }
     fn insert_container_at_idx(&mut self, i: usize, c: Container) {
+        self.resize_dimensions.resize(self.tiles.len(), None);
+        self.resize_dimensions.insert(i, None);
         self.tiles.insert(i, c);
         self.focus = i;
     }
@@ -309,6 +314,7 @@ impl Ws {
         consent: &dyn Fn() -> bool,
         staged: Option<Rect>,
     ) -> eyre::Result<()> {
+        if case().contains("dstbounce") { assert_eq!(PHYSICAL.swap(1,SeqCst),2); }
         if self.container_idx_for_window(11).is_some() {
             let launcher = Some(LauncherTile {
                 hwnd,
@@ -394,6 +400,16 @@ impl WindowManager {
         }
     }
     fn update_focused_workspace_by_monitor_idx(&mut self, _: usize) -> Result<(), ()> {
+        if case().contains("bounce") && !case().contains("dstbounce") && WRITES.load(SeqCst) == 1 {
+            assert_eq!(PHYSICAL.swap(1, SeqCst), 2, "stage landed on destination");
+            if case().contains("freshclick") { INPUT.fetch_add(1, SeqCst); FG.store(99,SeqCst); }
+            if case().contains("reused") { OWNER_TID.store(9,SeqCst); }
+            if case().contains("oldslot") { self.ms[0].ws[0].drag_route_identity = Default::default(); }
+            if case().contains("newslot") { self.ms[1].ws[1].launch_identity = Default::default(); }
+            if case().contains("thirdscreen") { PHYSICAL.store(3,SeqCst); }
+            if case().contains("additional") { self.ms[1].ws[1].members.push(Window::from(12)); self.update_known_hwnds(); }
+        }
+        self.ms[0].ws[0].placement_identity = Default::default(); // full source placement
         if case().contains("sourceerror") {
             return Err(());
         }
@@ -615,6 +631,8 @@ mod host {
             }
             src.tiles.push(tile);
         }
+        src.resize_dimensions = vec![Some(area(1)); src.tiles.len()];
+        let owed = src.placement_identity.capture();
         ms[1].ws[1].tiles.push(group(82));
         let s = receive_line(0, Instant::now());
         if s.is_none() {
@@ -670,6 +688,17 @@ mod host {
             0,
             Instant::now() + Duration::from_secs(2),
         );
+        if case().contains("freshlaunch") {
+            assert_eq!((wm.lock().known_hwnds[&11],PHYSICAL.load(SeqCst),WRITES.load(SeqCst),FG.load(SeqCst)),(prior,1,1,21));
+            let next = receive_line(0,Instant::now()).unwrap();
+            let (launcher,req) = policy::open_request(&next).unwrap();
+            assert_eq!((launcher,req.click_tick),(21,102));
+            INPUT.fetch_add(1, SeqCst); // separately observed user invocation on same workspace
+            reply(0,"observed\n");
+            open::serve(0,&wm,open::Target{origin,navigation:1,device:req.device.into(),launcher,parent:21},
+                CreationCustody{peer:21,job:3},0,Instant::now()+Duration::from_secs(2));
+            assert_eq!((wm.lock().known_hwnds[&11],PHYSICAL.load(SeqCst),WRITES.load(SeqCst),FG.load(SeqCst)),((1,1),2,2,11));
+        }
         if let Some(unlock) = unlock {
             unlock();
             placement_lane::completion(11)
@@ -713,10 +742,19 @@ mod host {
         if case().contains("sourceerror") || case().contains("desterror") {
             assert_eq!(FG.load(SeqCst), 21);
         }
-        if !moved && case().contains("cross") {
+        if case().contains("bounce") && !case().contains("freshlaunch") {
+            assert_eq!(WRITES.load(SeqCst), 1, "no positioning replay on rollback");
+            let refused = ["reused","additional","oldslot","newslot","thirdscreen"].iter().any(|k| case().contains(k));
+            assert_eq!(w.known_hwnds[&11], if refused {(1,1)} else {prior});
+            assert_eq!(PHYSICAL.load(SeqCst),if case().contains("thirdscreen") {3} else {1});
+            if case().contains("oldslot") { assert!(w.ms[0].ws[0].placement_identity.get().is_none()); }
+            assert_eq!(FG.load(SeqCst),if case().contains("freshclick") {99} else {21});
+            if !refused { let src = &w.ms[prior.0].ws[prior.1]; assert_eq!(src.placement_identity.get(),owed); assert_eq!(src.resize_dimensions,vec![Some(area(1));src.tiles.len()]); }
+        }
+        if !moved && case().contains("cross") && !case().contains("freshclick") {
             assert_eq!(FG.load(SeqCst), 21);
         }
-        if case().contains("cross") {
+        if case().contains("cross") && !case().contains("bounce") {
             assert_eq!(PHYSICAL.load(SeqCst), if moved { 2 } else { 1 });
         }
         let expected = if moved { (1, 1) } else { prior };

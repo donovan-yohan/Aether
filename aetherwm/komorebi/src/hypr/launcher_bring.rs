@@ -58,6 +58,12 @@ pub(super) fn transfer(
     }
     let areas = (source.work_area_size, dest.work_area_size);
     let displays = (source.id, dest.id);
+    let source_focus = src.focused_container_idx();
+    let dest_focus = dst.focused_container_idx();
+    let dest_layer = dst.layer;
+    let source_resize = tile.and_then(|i| src.resize_dimensions.get(i).copied().flatten());
+    let destination = location(dest, here.1);
+    let dest_device = native_device(dest.id);
     let staged = if let Some(i) = tile.filter(|_| from.0 != here.0) {
         let Some(rect) = dst.project_launcher_tile(&src.containers()[i]) else {
             return "unsupported\n";
@@ -135,16 +141,110 @@ pub(super) fn transfer(
     if !source_visible {
         e.window.restore_for_workspace_owner(e.owner);
     }
-    // Peer layout failure does not revoke the target's observed display.
+    // A peer layout can send the same HWND back to its source, even after the
+    // first successful display readback. Neither workspace is published yet.
+    let cross = from.0 != here.0;
+    let source_receipt = if cross && source_visible {
+        let receipt = &mut wm.monitors_mut()[from.0].workspaces_mut()[from.1].placement_identity;
+        let pending = std::mem::take(receipt);
+        // Preserve the full writer's pre-configuration refusal when a display
+        // retry is owed. Only a settled source layout may consume the real token.
+        if pending.get().is_some() {
+            receipt.capture();
+        }
+        Some(pending)
+    } else {
+        None
+    };
     let source_settled =
         !source_visible || wm.update_focused_workspace_by_monitor_idx(from.0).is_ok();
-    let monitor = &mut wm.monitors_mut()[here.0];
-    // Present this transfer directly, not via a deferred workspace animation.
-    if monitor.workspaces_mut()[here.1]
-        .update_launcher_tiles(hwnd, e.owner, &consent, staged)
-        .is_err()
-        || !source_settled
+    // Do not present a tile or move peers for a destination the window has already left.
+    let destination_settled = consent()
+        && WindowsApi::window_thread_process_id(hwnd) == e.owner
+        && (!cross || exact_window_monitor(hwnd) == displays.1)
+        && wm.monitors_mut()[here.0].workspaces_mut()[here.1]
+            .update_launcher_tiles(hwnd, e.owner, &consent, staged)
+            .is_ok();
+    let physical = exact_window_monitor(hwnd);
+    let original_source = wm.monitors()[from.0].id == displays.0
+        && wm.monitors()[from.0].workspaces()[from.1]
+            .drag_route_identity
+            .get()
+            == Some(e.workspace)
+        && native_device(displays.0).as_deref() == Some(&e.device);
+    if let Some(receipt) = source_receipt
+        && original_source
+        && (!source_settled || physical != displays.1)
     {
+        wm.monitors_mut()[from.0].workspaces_mut()[from.1].placement_identity = receipt;
+    }
+    if cross && physical != displays.1 {
+        // Reconcile the model only to the exact original bearing. Never send a
+        // corrective SetWindowPos, change workspace, or replay focus. Even a
+        // superseding click is left untouched. No guess on a third monitor,
+        // retired workspace, replacement HWND or second eligible root.
+        let dest = &wm.monitors()[here.0];
+        let matches = physical == displays.0
+            && original_source
+            && dest.id == displays.1
+            && dest_device.is_some()
+            && native_device(dest.id) == dest_device
+            && destination.is_some()
+            && location(dest, here.1) == destination
+            && wm
+                .desktop_presentation_owners
+                .as_ref()
+                .and_then(|owners| owners.get(&hwnd))
+                == Some(&e.owner)
+            && Existing::roots(wm, e.owner.0) == [(here, hwnd, e.owner)]
+            && wm
+                .monitors()
+                .iter()
+                .flat_map(|m| m.workspaces().iter())
+                .flat_map(|ws| ws.member_windows())
+                .filter(|w| w.hwnd == hwnd)
+                .count()
+                == 1;
+        if matches
+            && WindowsApi::window_thread_process_id(hwnd) == e.owner
+            && exact_window_monitor(hwnd) == displays.0
+        {
+            let dst = &mut wm.monitors_mut()[here.0].workspaces_mut()[here.1];
+            if let Some(original) = tile {
+                let Some(i) = dst.container_idx_for_window(hwnd) else {
+                    return "unconfirmed\n";
+                };
+                if dst.containers()[i].windows().len() != 1 {
+                    return "unconfirmed\n";
+                }
+                let container = dst
+                    .remove_container_by_idx(i)
+                    .expect("validated under WM lock");
+                dst.focus_container(dest_focus.min(dst.containers().len().saturating_sub(1)));
+                dst.layer = dest_layer;
+                let src = &mut wm.monitors_mut()[from.0].workspaces_mut()[from.1];
+                let i = original.min(src.containers().len());
+                if src.resize_dimensions.len() < i {
+                    src.resize_dimensions.resize(i, None);
+                }
+                src.insert_container_at_idx(i, container);
+                src.resize_dimensions[i] = source_resize;
+                src.focus_container(source_focus.min(src.containers().len().saturating_sub(1)));
+            } else if let Some(i) = dst.floating_windows().iter().position(|w| w.hwnd == hwnd) {
+                let window = dst
+                    .floating_windows_mut()
+                    .remove(i)
+                    .expect("validated under WM lock");
+                dst.layer = dest_layer;
+                let src = &mut wm.monitors_mut()[from.0].workspaces_mut()[from.1];
+                let original = float.unwrap().min(src.floating_windows().len());
+                src.floating_windows_mut().insert(original, window);
+            }
+            wm.update_known_hwnds();
+        }
+        return "unconfirmed\n";
+    }
+    if !source_settled || !destination_settled {
         return "unconfirmed\n";
     }
     "placed\n"

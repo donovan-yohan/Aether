@@ -57,4 +57,22 @@ done
 
 Geometry attempts are bounded, not the wall time of an individual synchronous Win32 call to a hung application. Host tests are not evidence for native HWND recycling within the same PID/TID, physical display/DPI behavior, or installed-app responsiveness.
 
+### Combined main and post-relayout rollback
+
+Merge `236b7d33cd235c74979c4f476aacf1cccd4271ae` has first parent `b2666f473581cc711690a935eeabe2e8da7e3bdd` and second parent `00c1f4914f1dc61b8832725d11aec8cef1218b34` (#12 and #14). Full regular/display placement, partial launcher placement, and read-only projection are distinct. A pre-configuration no-op cannot retire pending display work. A Columns→Rows threshold test distinguished the displaced axis in the launcher preview: the old tile started at y=300 instead of y=328. The read-only planner now agrees with the explicit Rows control and leaves the prior layout, resize deltas, focus, and native placement count unchanged. The ownership suite separately exercises pending work across overview and launcher updates, abort, ordinary completion and physical display-handle renewal.
+
+The independent `placement-readback-probe.py` (SHA-256 `c164ecf6fe8a7d664d972c5d011313ee3f49ea01e8ed9cf6d687cbf2bb700748`) injects a return to physical display 1 **after** observing a successful landing on display 2, during source layout. On frozen `b2666f4` its defect oracle passes: model `(1,1)`, physical `1`, one write, no focus. On the repair the unchanged defect oracle fails exactly on expected `(1,1)` versus actual `(0,0)`. Replaying all four unchanged schedules with only the returned case's expected membership changed to `(0,0)` passes. The unrelated pre-existing mismatch still refuses with zero writes; a layout error without a physical return leaves destination membership alone.
+
+The permanent host cases cover tile and float, bounce during either layout, source error or success, a newer click, replaced owner, second eligible root, retired source/destination identity, and a third display. Only the original, unambiguous source/destination can be reconciled. Rollback returns `unconfirmed`; it restores membership without sending another native move or focus. A fresh explicit invocation in the **same manager** then lands on `(1,1)` / display 2 and focuses the target: two total writes across two user requests; zero starts or workspace visits. There is no general authority to repair arbitrary pre-existing model/physical splits or continuously chase a window after request completion.
+
+```sh
+python3 tests/dynamic-numbered-workspaces/host.py
+python3 tests/dynamic-numbered-workspaces/host.py --ownership
+python3 tests/overview-layout/run-host.py
+python3 tests/overview-layout/source-pick-host.py
+python3 tests/launcher-workspace/open-host.py
+# Select one of the permanent two-invocation tests:
+OPEN_CASE=single-here-cross-tile-bounce-freshlaunch-xfer python3 tests/launcher-workspace/open-host.py
+```
+
 **Native gate remains separate:** on an explicitly authorized isolated Windows desktop with matching engine, config plugin, and WM, use the actual bare Win key, Enter/click/menu, and two displays. Test Notepad++ closed and running on a different workspace; record the original HWND remaining in place and the new PID/HWND on the selected workspace. Then switch the multi-window setting to Visit. For single-instance, compare a managed editor here, on another workspace, and tray-only; compare all three single-instance defaults, including Open here, and verify the exact existing HWND moved. Test an unknown image, ordinary activation, cancelled/stale input, an existing fixed placement rule, and the saved settings after restart. Do not substitute the host model for these observations.
