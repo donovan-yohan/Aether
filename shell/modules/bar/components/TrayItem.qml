@@ -11,13 +11,12 @@ MouseArea {
     id: root
 
     required property SystemTrayItem modelData
-    property bool menuOpen: false
+    property bool hintSuppressed: false
     readonly property bool isWindows: Qt.platform.os === "windows"
     readonly property string appName: modelData?.title?.trim() || modelData?.tooltipTitle?.trim() || modelData?.id || ""
-    readonly property bool wantsHint: isWindows && enabled && visible && containsMouse && !pressed && !menuOpen && appName !== ""
+    readonly property bool wantsHint: isWindows && enabled && visible && containsMouse && !pressed && !hintSuppressed && appName !== ""
 
     signal hintRequested(Item anchor, var content)
-    signal contextRequested(Item anchor, var item)
 
     function publishHint(): void {
         hintRequested(root, {
@@ -36,6 +35,7 @@ MouseArea {
         }
     }
     onAppNameChanged: if (wantsHint && !hintDelay.running) publishHint()
+    onContainsMouseChanged: if (!containsMouse) hintSuppressed = false
 
     acceptedButtons: Qt.LeftButton | Qt.RightButton | (isWindows ? Qt.MiddleButton : Qt.NoButton)
     hoverEnabled: isWindows
@@ -46,9 +46,15 @@ MouseArea {
     onClicked: event => {
         if (event.button === Qt.LeftButton)
             modelData.activate();
-        else if (isWindows && event.button === Qt.RightButton)
-            contextRequested(root, modelData);
-        else
+        else if (isWindows && event.button === Qt.RightButton) {
+            const window = root.Window.window;
+            if (!window || !modelData.hasMenu)
+                return;
+            // The app owns the native popup. Don't show a hint over it while the pointer stays here.
+            hintSuppressed = containsMouse;
+            const point = root.mapToItem(null, root.width, root.height / 2);
+            modelData.display(window, Math.round(point.x), Math.round(point.y));
+        } else
             modelData.secondaryActivate();
     }
 
