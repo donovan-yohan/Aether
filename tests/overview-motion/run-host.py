@@ -32,12 +32,11 @@ with tempfile.TemporaryDirectory(prefix='aether-overview-motion-') as scratch:
     (stage / 'hypr').mkdir()
     (stage / 'conf.rs').rename(stage / 'hypr/conf.rs')
     program = (Path(__file__).with_name('loop-fixture.rs')).read_text(encoding='utf-8')
-    # The shared parser also recognizes per-display layouts; only its prefix is needed here.
-    layout = SRC / 'hypr/display_layout.rs'
-    if layout.exists():
-        prefix = re.search(r'(?m)^pub\(super\) const PREFIX: .*?;$', layout.read_text())
-        assert prefix
-        program = program.replace('mod hypr {', 'mod hypr {\n    mod display_layout { ' + prefix[0] + ' }', 1)
+    # Motion uses the real config parser, not display layout resolution. Import
+    # just its production key prefix without a dependency on komorebi-core.
+    if 'super::display_layout::PREFIX' in (stage/'hypr/conf.rs').read_text():
+        prefix, = re.findall(r'^pub\(super\) const PREFIX: .*?;$', (SRC/'hypr/display_layout.rs').read_text(), re.M)
+        program = program.replace('mod hypr {', 'mod hypr {\n    mod display_layout { '+prefix+' }', 1)
     functions = '\n'.join(function(looks, name) for name in ('builtin_bezier', 'bezier', 'leaf', 'duration', 'resolve_overview_motion')
                           if re.search(rf'(?m)^fn {name}\b', looks))
     functions = functions.replace('super::conf::Animation', 'conf::Animation')

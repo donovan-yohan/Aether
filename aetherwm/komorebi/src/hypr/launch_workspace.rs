@@ -3,7 +3,9 @@
 
 #[path = "launch_workspace_policy.rs"]
 mod policy;
-pub(super) use policy::REQUEST_PREFIX;
+#[path = "launcher_open.rs"]
+mod launcher_open;
+pub(super) use policy::{OPEN_PREFIX, REQUEST_PREFIX};
 use policy::{HandoffLine, Lease, Location, NativeForeground, StartupWitness};
 
 use std::os::windows::ffi::OsStrExt;
@@ -647,6 +649,7 @@ fn pid_of(hwnd: HWND) -> u32 {
 /// managed HWND can issue FocusChange while its selected-monitor placement is still queued.
 /// Never override a known HWND assigned elsewhere or an ordinary move/resize event.
 pub(crate) fn owns_initial_placement(wm: &WindowManager, hwnd: isize) -> bool {
+    if launcher_open::owns_placement(wm, hwnd) { return true; }
     let pending = {
         let sessions = ACTIVE.lock();
         if !sessions.iter().any(|s| s.awaiting_window) {
@@ -1038,9 +1041,17 @@ fn cleanup(wm: &mut WindowManager, lease: Lease, device: &str) {
     });
 }
 
-fn placed_window(wm: &WindowManager, lease: Lease, device: &str, pid: u32) -> Option<isize> {
-    let index = monitor_index(wm, lease.temporary.monitor, device)?;
-    let slot = index_of(&wm.monitors()[index], lease.temporary)?;
+fn exact_window_monitor(hwnd: isize) -> isize {
+    unsafe { MonitorFromWindow(HWND(hwnd as _), MONITOR_DEFAULTTONULL) }.0 as isize
+}
+
+fn publish_launcher_membership(wm: &WindowManager) {
+    super::ipc::on_state(&crate::state::State::from(wm));
+}
+
+fn placed_window(wm: &WindowManager, target: Location, device: &str, pid: u32) -> Option<isize> {
+    let index = monitor_index(wm, target.monitor, device)?;
+    let slot = index_of(&wm.monitors()[index], target)?;
     wm.known_hwnds.iter().find_map(|(&hwnd, &placement)| {
         if placement != (index, slot) {
             return None;
@@ -1052,7 +1063,7 @@ fn placed_window(wm: &WindowManager, lease: Lease, device: &str, pid: u32) -> Op
                 && GetAncestor(native, GA_ROOT) == native
                 && GetWindow(native, GW_OWNER).is_err()
                 && MonitorFromWindow(native, MONITOR_DEFAULTTONULL).0 as isize
-                    == lease.temporary.monitor
+                    == target.monitor
         };
         owns_window.then_some(hwnd)
     })
@@ -1114,7 +1125,11 @@ pub(super) fn serve(pipe: HANDLE, shared: &Arc<Mutex<WindowManager>>, line: &str
         reply(pipe, "unavailable\n");
         return;
     }
-    let Some(req) = policy::request(line) else {
+    let (foreground, request) = match policy::open_request(line) {
+        Some((hwnd, request)) => (Some(hwnd), Some(request)),
+        None => (None, policy::request(line)),
+    };
+    let Some(req) = request else {
         reply(pipe, "invalid\n");
         return;
     };
@@ -1175,6 +1190,11 @@ pub(super) fn serve(pipe: HANDLE, shared: &Arc<Mutex<WindowManager>>, line: &str
         return;
     }
     custody.observed = true;
+    if let Some(hwnd) = foreground {
+        let target = launcher_open::Target { origin, navigation, device, launcher: hwnd, parent };
+        launcher_open::serve(pipe, shared, target, custody, earliest, deadline);
+        return;
+    }
     let prepared = receive_line(pipe, deadline)
         .as_deref()
         .and_then(policy::prepared_handles)
@@ -1285,7 +1305,7 @@ pub(super) fn serve(pipe: HANDLE, shared: &Arc<Mutex<WindowManager>>, line: &str
             break;
         }
         let window = process_still_alive
-            .then(|| placed_window(&wm, lease, &device, pid))
+            .then(|| placed_window(&wm, lease.temporary, &device, pid))
             .flatten();
         if witness.sample(window, Instant::now()) {
             if let Some(running) = ACTIVE

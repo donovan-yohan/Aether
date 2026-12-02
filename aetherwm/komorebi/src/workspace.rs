@@ -53,6 +53,14 @@ use serde::Deserialize;
 use serde::Serialize;
 use uds_windows::UnixStream;
 
+#[derive(Clone, Copy)]
+struct LauncherTile<'a> {
+    hwnd: isize,
+    owner: (u32, u32),
+    consent: &'a dyn Fn() -> bool,
+    staged: Option<Rect>,
+}
+
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -836,19 +844,30 @@ impl Workspace {
         layouts
     }
 
+    fn prepare_arrangement_resize(&mut self, preserve_resize: bool) -> Option<Vec<Option<Rect>>> {
+        if self.preserve_layout_base {
+            self.apply_layout_rules();
+        }
+        let constrained_resize = self.constrain_arrangement_resize(preserve_resize);
+        if !self.preserve_layout_base {
+            self.apply_layout_rules();
+        }
+        constrained_resize
+    }
+
     /// Use the placement planner on a disposable copy, without native placement or changing
     /// the live workspace's scrolling anchor, resize history or container focus.
     pub(crate) fn project_tiles(&self) -> Vec<Option<Rect>> {
         let mut workspace = self.clone();
-        workspace.enforce_resize_constraints();
-        workspace.apply_layout_rules();
+        let constrained = workspace.prepare_arrangement_resize(false);
         let area = workspace.layout_area();
         let padding = workspace
             .container_padding
             .or(workspace.globals.container_padding)
             .unwrap_or_default();
         let scrolling = matches!(workspace.layout, Layout::Default(DefaultLayout::Scrolling));
-        let tiles = workspace.calculate_tiles(area, padding, true, &workspace.resize_dimensions);
+        let tiles = workspace.calculate_tiles(area, padding, true,
+            constrained.as_deref().unwrap_or(&workspace.resize_dimensions));
         workspace
             .containers()
             .iter()
@@ -901,14 +920,18 @@ impl Workspace {
     }
 
     fn update_placement(&mut self, preserve_resize: bool) -> eyre::Result<()> {
-        self.update_inner(true, None, preserve_resize)?;
-        self.placement_identity = Default::default();
+        if self.update_inner(true, None, preserve_resize, None)? {
+            self.placement_identity = Default::default();
+        } else if preserve_resize || self.placement_identity.get().is_some() {
+            // A startup no-op must not retire either display owner's pending work.
+            eyre::bail!("workspace placement deferred until configuration loads");
+        }
         Ok(())
     }
 
     pub(crate) fn update_overview_tiles(&mut self) -> eyre::Result<Vec<Option<Rect>>> {
         let mut projection = Vec::new();
-        self.update_inner(false, Some(&mut projection), false)?;
+        self.update_inner(false, Some(&mut projection), false, None)?;
         Ok(projection)
     }
 
@@ -916,8 +939,27 @@ impl Workspace {
     /// cleanup, or issue an activating SW_MAXIMIZE for a managed maximized window.
     pub(crate) fn update_after_overview_selection(&mut self) -> eyre::Result<()> {
         if self.maximized_window.is_none() {
-            self.update_inner(false, None, false)?;
+            self.update_inner(false, None, false, None)?;
             self.placement_identity = Default::default();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn project_launcher_tile(&self, container: &Container) -> Option<Rect> {
+        let mut preview = self.clone();
+        let i = preview.insert_container_at_idx(preview.containers().len(), container.clone());
+        preview.project_tiles().get(i).copied().flatten()
+    }
+
+    pub(crate) fn update_launcher_tiles(
+        &mut self,
+        hwnd: isize,
+        owner: (u32, u32),
+        consent: &dyn Fn() -> bool,
+        staged: Option<Rect>,
+    ) -> eyre::Result<()> {
+        if !self.update_inner(false, None, false, Some(LauncherTile { hwnd, owner, consent, staged }))? {
+            eyre::bail!("launcher placement deferred until configuration loads");
         }
         Ok(())
     }
@@ -945,9 +987,10 @@ impl Workspace {
         animate: bool,
         mut projection: Option<&mut Vec<Option<Rect>>>,
         preserve_resize: bool,
-    ) -> eyre::Result<()> {
+        launcher: Option<LauncherTile<'_>>,
+    ) -> eyre::Result<bool> {
         if !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
-            return Ok(());
+            return Ok(false);
         }
 
         // Aether: a minimized window is not laid out. The minimize event only cleared windows of the focused
@@ -959,7 +1002,9 @@ impl Workspace {
             .iter()
             .flat_map(|c| c.windows().iter().map(|w| w.hwnd))
             .filter(|hwnd| {
-                WindowsApi::is_iconic(*hwnd) && !crate::HIDDEN_HWNDS.lock().contains(hwnd)
+                !launcher.is_some_and(|t| t.hwnd == *hwnd)
+                    && WindowsApi::is_iconic(*hwnd)
+                    && !crate::HIDDEN_HWNDS.lock().contains(hwnd)
             })
             .collect::<Vec<_>>();
         for hwnd in minimized {
@@ -978,13 +1023,7 @@ impl Workspace {
         let border_width = self.globals.border_width;
         let border_offset = self.globals.border_offset;
         let mut adjusted_work_area = self.layout_area();
-        if self.preserve_layout_base {
-            self.apply_layout_rules();
-        }
-        let constrained_resize = self.constrain_arrangement_resize(preserve_resize);
-        if !self.preserve_layout_base {
-            self.apply_layout_rules();
-        }
+        let constrained_resize = self.prepare_arrangement_resize(preserve_resize);
 
         if let Some(window_container_behaviour_rules) = &self.window_container_behaviour_rules {
             let mut updated_behaviour = None;
@@ -1046,6 +1085,9 @@ impl Workspace {
                             projection.push(None);
                         }
                         for window in container.windows() {
+                            if launcher.is_some_and(|t| t.hwnd == window.hwnd) {
+                                eyre::bail!("launcher tile outside visible layout");
+                            }
                             SCROLLED_AWAY.lock().insert(window.hwnd);
                             window.hide();
                         }
@@ -1053,7 +1095,11 @@ impl Workspace {
                     }
                     for window in container.windows() {
                         if SCROLLED_AWAY.lock().remove(&window.hwnd) {
-                            window.restore();
+                            if let Some(target) = launcher.filter(|t| t.hwnd == window.hwnd) {
+                                window.restore_for_workspace_owner(target.owner);
+                            } else {
+                                window.restore();
+                            }
                         }
                     }
 
@@ -1069,9 +1115,10 @@ impl Workspace {
                             projection.push(Some(*layout));
                         }
                         for window in container.windows() {
-                            if container
-                                .focused_window()
-                                .is_some_and(|w| w.hwnd == window.hwnd)
+                            if !launcher.is_some_and(|t| t.hwnd == window.hwnd)
+                                && container
+                                    .focused_window()
+                                    .is_some_and(|w| w.hwnd == window.hwnd)
                             {
                                 let should_remove_titlebar_for_window = should_act(
                                     &window.title().unwrap_or_default(),
@@ -1116,7 +1163,22 @@ impl Workspace {
             // the animation, so that rapid layout changes don't make every app redraw each time
             if !animate || !crate::animation::workspace::windows_moving(self, &targets) {
                 for (window, rect, top) in &moves {
-                    if animate {
+                    if let Some(target) = launcher.filter(|t| t.hwnd == window.hwnd) {
+                        if let Some(staged) = target.staged {
+                            // Cross-display geometry was already read back. Do not
+                            // risk a second target write after membership commits.
+                            if staged != *rect {
+                                eyre::bail!("launcher tile projection changed");
+                            }
+                        } else {
+                            WindowsApi::launcher_position(
+                                window.hwnd,
+                                target.owner,
+                                rect,
+                                target.consent,
+                            )?;
+                        }
+                    } else if animate {
                         window.set_position(rect, *top)?;
                     } else {
                         WindowsApi::position_window_when_changed(window.hwnd, rect, *top)?;
@@ -1140,7 +1202,7 @@ impl Workspace {
             self.resize_dimensions.resize(container_count, None);
         }
 
-        Ok(())
+        Ok(true)
     }
 
     pub fn container_for_window(&self, hwnd: isize) -> Option<&Container> {

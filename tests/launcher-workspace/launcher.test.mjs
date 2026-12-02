@@ -34,13 +34,15 @@ function scenario({ opted = [], available = true } = {}) {
   const entry = { id: 'known.direct-app', name: 'Example', runInTerminal: false, execute: () => calls.push(['ordinary', screenState.launcher]) };
   const environment = {
     screen, screenState, GlobalConfig: config,
-    useCandidate: available,
+    useCandidate: available, openPending: '', openApp: (entry, here) => calls.push(['open', entry.id, screen, here, screenState.launcher]),
     Quickshell: { env: () => '', shellDir: '/shell', execDetached: opts => calls.push(['terminal', opts.command]) },
     Win: { AppActions: {
+      launcherBusy: () => false,
       launchInTemporaryWorkspace: (id, target) => { calls.push(['temporary', id, target, screenState.launcher]); return available; },
       temporaryWorkspaceCandidate: () => available,
       info: () => ({}),
     } },
+    root: { openApp: (entry, here) => calls.push(['result-open', entry.id, here]) },
     Qt: { Key_Return: 'return' }, Strings: { testRegexList: () => false }, Toaster: { toast: (_title, text) => calls.push(['notice', text]) },
     appDb: { incrementFrequency: id => calls.push(['frequency', id]) },
     choice: (label, _icon, _key, invoke) => ({ label, invoke }), filePath: () => '',
@@ -55,12 +57,44 @@ function scenario({ opted = [], available = true } = {}) {
   return { ...api, screen, screenState, config, entry, calls };
 }
 
-test('default launch still calls DesktopEntry.execute with the launcher open', () => {
+test('explicit Run normally still calls DesktopEntry.execute with the launcher open', () => {
   const s = scenario();
-  s.launchApp(s.entry, false);
+  s.launchApp(s.entry, true);
   assert.deepEqual(s.calls, [['frequency', s.entry.id], ['ordinary', true]]);
   assert.equal(s.screenState.launcher, false);
   assert.match(source('shell/plugin/src/Caelestia/Config/launcherconfig.hpp'), /CONFIG_GLOBAL_PROPERTY\(QStringList, temporaryWorkspaceApps, \{\}\)/);
+});
+
+test('Primary keeps the launcher present while the native owner captures the selected workspace', () => {
+  const s = scenario();
+  s.launchApp(s.entry, false);
+  assert.deepEqual(s.calls, [['open', s.entry.id, s.screen, 'default', true]]);
+  assert.equal(s.screenState.launcher, true);
+});
+
+test('explicit Open here captures its own window, does not rerun while pending, and cancels on dismissal', () => {
+  const calls = [];
+  const ctx = { openPending: '', screenState: {launcher:true}, screen: {id:2}, root:{Window:{window:{id:21}}},
+    GlobalConfig:{launcher:{closedAction:'open',multiWindowAction:'here',singleInstanceAction:'visit'}},
+    Win:{AppActions:{openLauncherApp(...args){calls.push(args);return true;},cancelLauncherOpen(id){calls.push(['cancel',id]);}}},
+    Apps:{openNotice(...args){calls.push(args);}}, Qt:{Key_Return:1,Key_Enter:2} };
+  const api=runInNewContext(`${['openApp','cancelOpen','handleSearchShortcut'].map(n=>method('Content.qml',n)).join('\n')}; ({openApp,cancelOpen,handleSearchShortcut})`,ctx);
+  const entry={id:'direct'};
+  const menu=scenario();
+  menu.appActions(entry,()=>assert.fail('ordinary activation'),()=>assert.fail('normal launch')).find(r=>r.label==='Open here').invoke();
+  assert.deepEqual(menu.calls,[['result-open','direct','here']]);
+  api.openApp(entry,'here'); api.openApp(entry,'here');
+  assert.deepEqual(calls, [['direct',ctx.screen,ctx.root.Window.window,'here','open','here','visit']]);
+  api.cancelOpen(); ctx.screenState.launcher=false; api.openApp(entry,'here');
+  assert.deepEqual(calls[1],['cancel','direct']); assert.equal(calls.length,2);
+  for(const key of [1,2]) {const event={key,isAutoRepeat:true}; assert.equal(api.handleSearchShortcut(event),true); assert.equal(event.accepted,true);}
+  assert.match(source(launcher+'ResultActions.qml'), /"Open here"[^\n]+root\.openApp\(entry, "here"\)/);
+  assert.match(source(launcher+'ResultMenu.qml'), /case Qt.Key_Enter:\s+if \(event.isAutoRepeat\) break;/);
+});
+
+test('classification is requested once; QML never unconditionally retries an unregistered nonterminal entry', () => {
+  const s=scenario({available:false}); s.launchApp(s.entry,false);
+  assert.deepEqual(s.calls,[['open',s.entry.id,s.screen,'default',true]]);
 });
 
 test('opt-in is exact DesktopEntry ID and forwards the selected screen after closing', () => {
@@ -156,9 +190,11 @@ test('WM installs placement before final release and observes application startu
 test('exit waiters enqueue one restore through the event owner, which samples actual native focus', () => {
   const wm = source('aetherwm/komorebi/src/hypr/launch_workspace.rs');
   const events = source('aetherwm/komorebi/src/process_event.rs');
-  assert.match(events, /select_biased![\s\S]*?recv\(receiver\)[\s\S]*?recv\(retirements\)/);
+  assert.match(events, /select_biased![\s\S]*?recv\(receiver\)[\s\S]*?recv\(retirement_rx\)/);
+  assert.match(events, /let retirement_rx = if crate::quit::requested\(\) \|\| deferred.is_some\(\) \{\s*&suspended\s*\} else \{\s*&retirements/);
   assert.match(wm, /GetForegroundWindow\(\)/);
-  assert.match(wm, /native_restore_allowed\([\s\S]*?wm\.focus_workspace\(origin\)/);
+  assert.match(wm, /let origin = retirement_destination\(wm, &message\)[\s\S]*?wm\.focus_workspace\(origin\)/);
+  assert.match(wm, /fn retirement_destination\([\s\S]*?native_restore_allowed\(lease\.temporary\.monitor, actual, owner\)\.then_some\(origin\)/);
   assert.match(wm, /retirement_sender\(\)\.send/);
 });
 
@@ -177,4 +213,12 @@ test('native command identity and only initial placement remain on their actual 
   assert.match(wm, /WaitForSingleObject\(raw\(&process\), NEVER\) \} == WAIT_OBJECT_0/);
   assert.match(events, /matches!\(\s*event,\s*WindowManagerEvent::FocusChange\(\.\.\) \| WindowManagerEvent::Show\(\.\.\)\s*\)\s*&& crate::hypr::launch_workspace::owns_initial_placement/);
   assert.match(wm, /initial_placement_may_route\(wm\.known_hwnds\.get\(&hwnd\)\.copied\(\), \(index, slot\)\)/);
+});
+test('Open and Go to existing keep their meaning even with temporary override', () => {
+  for (const opted of [[], ['known.direct-app']]) {
+    const s=scenario({opted}); const menu=s.appActions(s.entry,()=>assert.fail('default activation'),e=>s.launchApp(e,true));
+    menu.find(r=>r.label==='Go to existing').invoke();
+    menu.find(r=>r.label==='Open').invoke();
+    assert.deepEqual(s.calls,[['result-open',s.entry.id,'visit'],['frequency',s.entry.id],['ordinary',true]]);
+  }
 });

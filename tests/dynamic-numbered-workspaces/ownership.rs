@@ -1839,6 +1839,44 @@ fn check_failed_enumeration(verify: bool) {
 }
 
 #[test]
+#[cfg(launcher_placement)]
+fn ownership_launcher_partial_work_does_not_consume_handle_renewal_receipt() {
+    for full in [false, true] {
+        *cache().lock() = Default::default();
+        let wm = physical_displays();
+        load_fixture(&wm, &parse(BASE_LAYOUTS)).unwrap();
+        wm.lock().monitors_mut()[0].workspaces_mut()[0].name = Some("partial".into());
+        DISPLAY_PLACEMENTS.lock().clear();
+        *RELOAD_CONFIG_INPUT.lock() = Some(parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}")));
+        *FAIL_DISPLAY_PLACEMENT.lock() = Some("partial".into());
+        assert!(reload(&wm).is_err());
+        *FAIL_DISPLAY_PLACEMENT.lock() = None;
+        {
+            let mut manager = wm.lock();
+            let ws = &mut manager.monitors_mut()[0].workspaces_mut()[0];
+            let owed = ws.placement_identity.get().expect("failed display retile owns a receipt");
+            ws.update_overview_tiles().unwrap();
+            assert_eq!(ws.placement_identity.get(), Some(owed));
+            assert!(ws.update_launcher_tiles(17, (19,23), &|| false, None).is_err());
+            ws.update_launcher_tiles(17, (19,23), &|| true, None).unwrap();
+            assert_eq!(ws.placement_identity.get(), Some(owed));
+            INITIAL_CONFIGURATION_LOADED.store(false, Ordering::SeqCst);
+            let skipped = (ws.update(), ws.update_after_display_layout_change(), ws.update_launcher_tiles(17, (19,23), &|| true, None));
+            INITIAL_CONFIGURATION_LOADED.store(true, Ordering::SeqCst);
+            assert!(skipped.0.is_err() && skipped.1.is_err() && skipped.2.is_err());
+            assert_eq!(ws.placement_identity.get(), Some(owed));
+            if full { ws.update().unwrap(); assert!(ws.placement_identity.get().is_none()); }
+        }
+        connect(&wm, vec![device(22, "PANEL-PATH-B", None), device(33, "PANEL-PATH-A", Some("Maker:Portrait:007"))]);
+        assert_eq!(wm.lock().monitors()[0].id,33);
+        let expected = if full {vec![]} else {vec![("partial".into(),Layout::Default(DefaultLayout::Rows))]};
+        assert_eq!(*DISPLAY_PLACEMENTS.lock(),expected);
+        assert!(wm.lock().monitors()[0].workspaces()[0].placement_identity.get().is_none());
+        assert!(wm.lock().display_layout_rules.pending_placements.is_empty());
+    }
+}
+
+#[test]
 fn ownership_scoped_placement_retry_follows_verified_handle_renewal() {
     for case in ["replacement monitor", "replacement workspace", "survivor"] {
         *cache().lock() = Default::default();

@@ -380,6 +380,57 @@ impl Window {
         HWND(windows_api::as_ptr!(self.hwnd))
     }
 
+    /// Stage *only* normal, unparked geometry. Never unmaximize, unpark or
+    /// restore an inactive window just to find out whether it can transfer.
+    pub(crate) fn launcher_cross_display(
+        self,
+        owner: (u32, u32),
+        from: &Rect,
+        to: &Rect,
+        staged_tile: Option<Rect>,
+        consent: &dyn Fn() -> bool,
+    ) -> eyre::Result<()> {
+        let h = self.hwnd;
+        if WindowsApi::window_thread_process_id(h) != owner
+            || WindowsApi::is_iconic(h)
+            || WindowsApi::is_zoomed(h)
+            || park::is_parked(h)
+            || from.right <= 0
+            || from.bottom <= 0
+            || to.right <= 0
+            || to.bottom <= 0
+        {
+            eyre::bail!("cannot stage launcher geometry");
+        }
+        if let Some(rect) = staged_tile {
+            if rect.right <= 0
+                || rect.bottom <= 0
+                || rect.left < to.left
+                || rect.top < to.top
+                || rect.left.saturating_add(rect.right) > to.left.saturating_add(to.right)
+                || rect.top.saturating_add(rect.bottom) > to.top.saturating_add(to.bottom)
+            {
+                eyre::bail!("launcher tile outside destination work area");
+            }
+            return WindowsApi::launcher_position(h, owner, &rect, consent);
+        }
+        let frame = WindowsApi::window_rect(h)?;
+        let scaled = |v: i32, a: i32, b: i32| (i64::from(v) * i64::from(b) / i64::from(a)) as i32;
+        let w = scaled(frame.right, from.right, to.right).clamp(1, to.right);
+        let hgt = scaled(frame.bottom, from.bottom, to.bottom).clamp(1, to.bottom);
+        let rect = Rect {
+            left: to.left
+                + scaled(frame.left.saturating_sub(from.left), from.right, to.right)
+                    .clamp(0, to.right - w),
+            top: to.top
+                + scaled(frame.top.saturating_sub(from.top), from.bottom, to.bottom)
+                    .clamp(0, to.bottom - hgt),
+            right: w,
+            bottom: hgt,
+        };
+        WindowsApi::launcher_position(h, owner, &rect, consent)
+    }
+
     pub fn move_to_area(&mut self, current_area: &Rect, target_area: &Rect) -> eyre::Result<()> {
         let current_rect = WindowsApi::window_rect(self.hwnd)?;
         let x_diff = target_area.left - current_area.left;
@@ -810,6 +861,11 @@ impl Window {
             && !HIDDEN_HWNDS.lock().contains(&self.hwnd)
             && WindowsApi::window_thread_process_id(self.hwnd) == owner)
             .then_some(owner)
+    }
+
+    pub(crate) fn launcher_owns_hidden_window(self, owner: (u32, u32)) -> bool {
+        HIDDEN_HWNDS.lock().contains(&self.hwnd) && !DESKTOP_HIDDEN.lock().contains_key(&self.hwnd)
+            && WindowsApi::window_thread_process_id(self.hwnd) == owner
     }
 
     pub(crate) fn restore_for_workspace_owner(self, owner: (u32, u32)) {

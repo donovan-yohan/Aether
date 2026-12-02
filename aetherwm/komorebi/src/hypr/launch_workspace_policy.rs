@@ -68,10 +68,17 @@ pub(super) struct Request {
 }
 
 pub(super) fn request(line: &str) -> Option<Request> {
-    let mut fields = line
-        .strip_suffix('\n')?
-        .strip_prefix(REQUEST_PREFIX)?
-        .split(' ');
+    request_fields(line.strip_prefix(REQUEST_PREFIX)?)
+}
+
+pub(crate) const OPEN_PREFIX: &str = "aether-open-v2 ";
+pub(super) fn open_request(line: &str) -> Option<(isize, Request)> {
+    let (foreground, rest) = line.strip_prefix(OPEN_PREFIX)?.split_once(' ')?;
+    Some((positive_handle(foreground)?, request_fields(rest)?))
+}
+
+fn request_fields(rest: &str) -> Option<Request> {
+    let mut fields = rest.strip_suffix('\n')?.split(' ');
     let monitor = parse_handle(fields.next()?)?;
     let click_tick = positive_decimal(fields.next()?)?;
     let encoded = fields.next()?;
