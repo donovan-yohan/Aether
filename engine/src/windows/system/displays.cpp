@@ -727,7 +727,7 @@ void Displays::publishAppearanceTargets(QVariantList targets, bool complete, boo
 	if (complete) {
 		this->cancelAppearanceRetry();
 	} else {
-		targets.clear(); // one unidentified source could be a clone
+		targets.clear(); // incomplete source or target identity cannot rule out a clone
 		if (!this->refreshTimer.isActive() && this->mAppearanceRetry < 3) {
 			this->scheduleRefresh(250 << this->mAppearanceRetry, this->mAppearanceRetry + 1);
 		}
@@ -784,7 +784,7 @@ void Displays::load(bool notify) {
 	};
 
 	QVariantList appearanceTargets;
-	bool validSources = true;
+	bool completeAppearanceTargets = true;
 	for (const auto& path: active.paths) {
 		if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
 
@@ -793,7 +793,7 @@ void Displays::load(bool notify) {
 		           path.sourceInfo.adapterId, path.sourceInfo.id);
 		const auto gdiName = DisplayConfigGetDeviceInfo(&source.header) == ERROR_SUCCESS
 		                       ? QString::fromWCharArray(source.viewGdiDeviceName) : QString();
-		validSources &= !gdiName.isEmpty();
+		completeAppearanceTargets &= !gdiName.isEmpty();
 		auto id = targetKey(path.targetInfo.adapterId, path.targetInfo.id);
 		if (const auto existing = std::ranges::find(entries, id, &Entry::id); existing != entries.end()) {
 			// Keep all paths for the appearance join, including mirrored/duplicate targets.
@@ -810,6 +810,7 @@ void Displays::load(bool notify) {
 		entry.sourceId = path.sourceInfo.id;
 		entry.active = true;
 		fillTarget(entry);
+		completeAppearanceTargets &= !entry.monitorPath.isEmpty();
 
 		entry.gdiName = gdiName;
 		appearanceTargets.append(QVariantMap {{QStringLiteral("name"), gdiName},
@@ -951,7 +952,7 @@ void Displays::load(bool notify) {
 	this->mDisplays = std::move(list);
 	this->mPrimaryName = primary;
 	this->mLoaded = true;
-	this->publishAppearanceTargets(std::move(appearanceTargets), validSources, notify);
+	this->publishAppearanceTargets(std::move(appearanceTargets), completeAppearanceTargets, notify);
 
 	if (notify && changed) emit this->displaysChanged();
 }
