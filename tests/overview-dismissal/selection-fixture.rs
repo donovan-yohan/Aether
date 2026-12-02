@@ -314,7 +314,8 @@ impl Workspace {
         }
         Ok(())
     }
-    fn update_inner(&mut self, animate: bool, _: Option<()>, _: bool) -> Result<()> {
+    fn update_inner(&mut self, animate: bool, _: Option<()>, _: bool, launcher: Option<()>) -> Result<()> {
+        assert!(launcher.is_none(), "overview selection must not request launcher placement");
         LAYOUTS.update(|v| v+1);
         if animate { SLIDES.update(|v| v + 1); }
         if let Some(w) = self.maximized_window { w.maximize(); }
