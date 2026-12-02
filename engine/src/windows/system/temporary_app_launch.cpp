@@ -30,6 +30,8 @@
 #include "../../core/qmlscreen.hpp"
 #include "../desktopentry_backend.hpp"
 #include "unelevated.hpp"
+#include "launcher_open_policy.hpp"
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -240,6 +242,42 @@ bool isExpectedImage(HANDLE process, const QString& expected) {
 	    && QString::fromWCharArray(actual.data(), length).compare(expected, Qt::CaseInsensitive) == 0;
 }
 
+using launcherOpen::Action;
+using launcherOpen::Capability;
+
+Capability capabilityFor(const QString& image) {
+	// Only the installed, argument-free application entry; never infer a verb from
+	// its display name, a basename collision, or how many windows happen to exist.
+	for (const auto* folder : {&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86}) {
+		PWSTR raw = nullptr;
+		if (FAILED(SHGetKnownFolderPath(*folder, KF_FLAG_DONT_VERIFY, nullptr, &raw))) continue;
+		const auto root = QString::fromWCharArray(raw);
+		CoTaskMemFree(raw);
+		if (image.compare(root + QStringLiteral("\\Notepad++\\notepad++.exe"), Qt::CaseInsensitive) == 0)
+			return Capability::IndependentWindow;
+		if (image.compare(root + QStringLiteral("\\Greenshot\\Greenshot.exe"), Qt::CaseInsensitive) == 0)
+			return Capability::SingleInstance;
+	}
+	return Capability::Unknown;
+}
+
+// Retain query/synchronize handles: a reused numeric PID is not an app identity.
+// A same-basename process we cannot identify is not evidence of a closed app.
+bool inventory(const QString& image, std::vector<Handle>& processes, DWORD ignore = 0) {
+	const Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+	PROCESSENTRY32W e {};
+	e.dwSize = sizeof(e);
+	const auto name = QFileInfo(image).fileName().toStdWString();
+	if (snapshot.value == INVALID_HANDLE_VALUE || !Process32FirstW(snapshot.value, &e)) return false;
+	do {
+		if (e.th32ProcessID == ignore || _wcsicmp(name.c_str(), e.szExeFile) != 0) continue;
+		Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, e.th32ProcessID));
+		if (!process.value || !isExpectedImage(process.value, image)) return false;
+		processes.emplace_back(std::move(process));
+	} while (Process32NextW(snapshot.value, &e));
+	return GetLastError() == ERROR_NO_MORE_FILES;
+}
+
 QString requestPipe() {
 	// Environment selects an address, not an identity. Force the Win32 local pipe namespace.
 	auto runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
@@ -384,7 +422,9 @@ bool candidate(const QPair<QString, QString>& source) {
 	    || (path.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive) && !source.second.isEmpty());
 }
 
-QString launch(const QString& entryId, const QPair<QString, QString>& source, const Monitor& monitor) {
+QString launch(const QString& entryId, const QPair<QString, QString>& source, const Monitor& monitor, const OpenOptions* open) {
+	const auto current = [&] { return sameMonitor(monitor) && (!open || (!open->cancelled.load()
+	    && reinterpret_cast<quintptr>(GetForegroundWindow()) == open->foreground)); };
 	if (unelevated::shellIsElevated()) return QStringLiteral("unsupported");
 	// Do not inherit unrelated job policy, including a second kill-on-close owner.
 	BOOL inJob = FALSE;
@@ -400,7 +440,9 @@ QString launch(const QString& entryId, const QPair<QString, QString>& source, co
 	if (!server || !sameMonitor(monitor)) return QStringLiteral("unavailable");
 	CreationFence creation;
 	if (!creation.arm()) return QStringLiteral("failed");
-	if (!send(handoff, "aether-launch-v4 " + monitorId + ' ' + click + ' ' + device + ' '
+	const auto prefix = open ? QByteArray("aether-open-v1 ") + QByteArray::number(static_cast<qulonglong>(open->foreground), 16) + ' '
+	                         : QByteArray("aether-launch-v4 ");
+	if (!current() || !send(handoff, prefix + monitorId + ' ' + click + ' ' + device + ' '
 	                   + wireHandle(creation.job) + ' ' + wireHandle(creation.done) + '\n')) {
 		return QStringLiteral("unavailable");
 	}
@@ -411,12 +453,47 @@ QString launch(const QString& entryId, const QPair<QString, QString>& source, co
 	preparation.start();
 	const auto app = resolveDirect(source);
 	if (app.image.isEmpty()) return QStringLiteral("unsupported");
-	if (!noExistingInstance(app.image)) return QStringLiteral("already-running");
+	Action action = Action::NewHere;
+	if (open) {
+		std::vector<Handle> instances;
+		if (!inventory(app.image, instances)) return QStringLiteral("unsupported");
+		action = launcherOpen::decide(capabilityFor(app.image), !instances.empty(), open->here,
+		                             open->closedHere, open->multiNewHere, open->singleVisit);
+		if (!current() || !server->stillOn(handoff) || preparation.elapsed() >= 1750
+		    || WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId) != source) return QStringLiteral("changed");
+		if (action == Action::Refuse) return QStringLiteral("unsupported");
+		if (action == Action::Stay) return QStringLiteral("stay");
+		if (action == Action::Visit || action == Action::FocusOnlyHere) {
+			if (instances.empty() || (action == Action::FocusOnlyHere && instances.size() != 1)) return QStringLiteral("unsupported");
+			const auto verb = action == Action::Visit ? QByteArray("visit ") : QByteArray("local ");
+			if (!send(handoff, verb + wireHandle(instances.front()) + '\n')) return QStringLiteral("unconfirmed");
+			const auto ready = receive(handoff, 900);
+			if (ready != "commit\n") return ready == "changed\n" ? QStringLiteral("changed") : QStringLiteral("unsupported");
+			if (!current() || !server->stillOn(handoff) || preparation.elapsed() >= 1750
+			    || WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId) != source) return QStringLiteral("changed");
+			if (action == Action::FocusOnlyHere) {
+				std::vector<Handle> now;
+				if (!inventory(app.image, now) || now.size() != 1
+				    || GetProcessId(now.front().value) != GetProcessId(instances.front().value)
+				    || !current() || preparation.elapsed() >= 1750) return QStringLiteral("changed");
+			}
+			if (!send(handoff, "release\n")) return QStringLiteral("unconfirmed");
+			const auto result = receive(handoff, 2500);
+			if (result == "visited\n") return QStringLiteral("visited");
+			if (result == "unsupported\n") return QStringLiteral("unsupported");
+			if (result == "changed\n") return QStringLiteral("changed");
+			return QStringLiteral("unconfirmed");
+		}
+	} else if (!noExistingInstance(app.image)) return QStringLiteral("already-running");
 	// CreateProcess needs a quoted argv[0] for paths with spaces. No caller-supplied arguments or shell text.
 	const auto image = app.image.toStdWString();
 	const auto directory = app.directory.toStdWString();
 	auto argv0 = unelevated::quoteArgument(app.image).toStdWString();
-	if (!sameMonitor(monitor) || WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId) != source
+	// Even on a cold explicit Here request, Notepad++ must not hand off to
+	// a concurrently starting instance between the census and native entry.
+	if (action == Action::DuplicateHere || (open && action == Action::NewHere
+	    && capabilityFor(app.image) == Capability::IndependentWindow)) argv0 += L" -multiInst -nosession";
+	if (!current() || WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId) != source
 	    || !server->stillOn(handoff) || preparation.elapsed() >= 1750) return QStringLiteral("changed");
 
 	PROCESS_INFORMATION started {};
@@ -426,17 +503,30 @@ QString launch(const QString& entryId, const QPair<QString, QString>& source, co
 	auto child = PreparedChild(started);
 	if (!isExpectedImage(child.process.value, app.image) || !sameMonitor(monitor)
 	    || !server->stillOn(handoff) || preparation.elapsed() >= 1750) return QStringLiteral("changed");
-	if (!send(handoff, "prepared " + wireHandle(child.process) + ' ' + wireHandle(child.thread) + '\n'))
+	if (action == Action::NewNormal) {
+		if (!send(handoff, "normal " + wireHandle(child.process) + ' ' + wireHandle(child.thread) + '\n'))
+			return QStringLiteral("unavailable");
+	} else if (!send(handoff, "prepared " + wireHandle(child.process) + ' ' + wireHandle(child.thread) + '\n'))
 		return QStringLiteral("unavailable");
 	const auto left = 1750 - preparation.elapsed();
 	const auto commit = left > 0 ? receive(handoff, static_cast<int>(left)) : QByteArray();
 	if (commit != "commit\n") return commit == "changed\n" ? QStringLiteral("changed") : QStringLiteral("unavailable");
 	if (WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId) != source || !server->stillOn(handoff)
 	    || !sameMonitor(monitor) || preparation.elapsed() >= 1750) return QStringLiteral("changed");
+	if (!current()) return QStringLiteral("changed");
+	if (open && (action == Action::NewHere || action == Action::NewNormal)) {
+		std::vector<Handle> others;
+		if (!inventory(app.image, others, started.dwProcessId) || !others.empty() || !current()
+		    || preparation.elapsed() >= 1750) return QStringLiteral("changed");
+	}
 	// Final consent, not a report of execution. Only the independent WM can disarm and resume
 	// its adopted child, even if this pipe or shell disappears as soon as the frame is sent.
 	if (!send(handoff, "release\n")) return QStringLiteral("unconfirmed");
-	return receive(handoff, 10000) == "launched\n" ? QStringLiteral("launched") : QStringLiteral("unconfirmed");
+	const auto outcome = receive(handoff, 10000);
+	if (open && outcome == "changed\n") return QStringLiteral("changed");
+	if (open && outcome == "unsupported\n") return QStringLiteral("unsupported");
+	if (outcome == "started\n" && action == Action::NewNormal) return QStringLiteral("started");
+	return outcome == "launched\n" ? QStringLiteral("launched") : QStringLiteral("unconfirmed");
 }
 
 } // namespace qs::windows::sys::temporaryAppLaunch

@@ -355,6 +355,11 @@ AppActions::AppActions(QObject* parent): QObject(parent) {
 	);
 }
 
+AppActions::~AppActions() {
+	if (openOptions) openOptions->cancelled.store(true);
+	temporaryLaunchWorker.waitForDone();
+}
+
 bool AppActions::temporaryWorkspaceCandidate(const QString& entryId) const {
 	return temporaryAppLaunch::candidate(WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId));
 }
@@ -374,6 +379,40 @@ bool AppActions::launchInTemporaryWorkspace(const QString& entryId, QuickshellSc
 		}, Qt::QueuedConnection);
 	});
 	return true;
+}
+
+bool AppActions::openLauncherApp(const QString& entryId, QuickshellScreenInfo* screen, QWindow* launcher, bool here,
+                                 bool closedHere, bool multiNewHere, bool singleVisit) {
+	if (temporaryLaunchPending) return false;
+	const auto monitor = temporaryAppLaunch::selectedMonitor(screen);
+	const auto source = WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId);
+	const auto foreground = GetForegroundWindow();
+	DWORD pid = 0;
+	if (!monitor.handle || !launcher || !launcher->isVisible() || !foreground
+	    || reinterpret_cast<HWND>(launcher->winId()) != foreground || launcher->screen() != screen->screen
+	    || !GetWindowThreadProcessId(foreground, &pid)
+	    || pid != GetCurrentProcessId() || !temporaryAppLaunch::candidate(source)) return false;
+	auto options = std::shared_ptr<temporaryAppLaunch::OpenOptions>(new temporaryAppLaunch::OpenOptions {
+	    here, closedHere, multiNewHere, singleVisit, reinterpret_cast<quintptr>(foreground)});
+	openOptions = options;
+	openEntry = entryId;
+	temporaryLaunchPending = true;
+	temporaryLaunchWorker.start([self = QPointer<AppActions>(this), entryId, source, monitor, options]() {
+		const auto result = temporaryAppLaunch::launch(entryId, source, monitor, options.get());
+		if (!self) return;
+		QMetaObject::invokeMethod(self.data(), [self, entryId, result, options]() {
+			if (!self) return;
+			self->openOptions.reset();
+			self->openEntry.clear();
+			self->temporaryLaunchPending = false;
+			emit self->launcherOpenFinished(entryId, result, options->here);
+		}, Qt::QueuedConnection);
+	});
+	return true;
+}
+
+void AppActions::cancelLauncherOpen(const QString& entryId) {
+	if (openOptions && openEntry == entryId) openOptions->cancelled.store(true);
 }
 
 AppActionInfo AppActions::details(const QString& entryId) {

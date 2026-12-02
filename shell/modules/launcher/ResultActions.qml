@@ -13,6 +13,7 @@ import qs.modules.launcher.services
 QtObject {
     id: root
 
+    required property var openApp
     required property var closeLauncher
 
     function choice(label, icon, key, invoke) {
@@ -58,9 +59,13 @@ QtObject {
 
     function appActions(entry, activate, runNormally) {
         const temporary = Apps.usesTemporaryWorkspace(entry);
-        const rows = [choice(temporary ? "Run in temporary workspace" : "Run", "play_arrow", Qt.Key_Return, activate)];
+        const rows = [choice(temporary ? "Run in temporary workspace" : "Open", "play_arrow", Qt.Key_Return, activate)];
         const id = entry.id;
         if (temporary)
+            rows.push(choice("Open", "play_arrow", 0, () => root.openApp(entry, false)));
+        if (!entry.runInTerminal)
+            rows.push(choice("Open here", "open_in_new", 0, () => root.openApp(entry, true)));
+        if (!entry.runInTerminal || temporary)
             rows.push(choice("Run normally", "play_arrow", 0, () => runNormally(entry)));
         if (id && (temporary || (!entry.runInTerminal && Win.AppActions.temporaryWorkspaceCandidate(id)))) {
             rows.push(choice(temporary ? "Turn off temporary workspace" : "Prefer temporary workspace",

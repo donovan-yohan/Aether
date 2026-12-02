@@ -1612,7 +1612,7 @@ impl WindowManager {
     /// When there was an `alt-tab` to a hidden window we need to perform a reconciliation, meaning
     /// we need to update the focused monitor, workspace, container and window indices to the ones
     /// corresponding to the window the user just alt-tabbed into.
-    fn perform_reconciliation(
+    pub(crate) fn perform_reconciliation(
         &mut self,
         window: Window,
         reconciliation_pair: (usize, usize),

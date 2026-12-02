@@ -54,6 +54,9 @@ class CAE_CONFIG_API LauncherConfig : public settings::ObjectNode {
     CONFIG_GLOBAL_PROPERTY(bool, vimKeybinds, false)
     CONFIG_GLOBAL_PROPERTY(QStringList, favouriteApps, {})
     CONFIG_GLOBAL_PROPERTY(QStringList, temporaryWorkspaceApps, {})
+    CONFIG_GLOBAL_PROPERTY(bool, openClosedHere, true)
+    CONFIG_GLOBAL_PROPERTY(bool, openMultiNewHere, true)
+    CONFIG_GLOBAL_PROPERTY(bool, openSingleVisit, true)
     CONFIG_GLOBAL_PROPERTY(QStringList, hiddenApps, {})
     CONFIG_GLOBAL_SUBOBJECT(LauncherUseFuzzy, useFuzzy)
     CONFIG_GLOBAL_LIST(LauncherActionList, actions,

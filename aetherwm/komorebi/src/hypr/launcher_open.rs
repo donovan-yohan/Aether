@@ -1,0 +1,340 @@
+//! Open on an existing selection. This path never allocates a workspace and has no
+//! return-on-exit handler. Process creation/cancellation stays in the v4 custodian.
+use super::*;
+use crate::window::Window;
+use std::num::NonZeroU64;
+
+#[derive(Clone)]
+pub(super) struct Target {
+    pub origin: Location,
+    pub navigation: u64,
+    pub device: Arc<str>,
+    pub launcher: isize,
+    pub parent: u32,
+}
+
+impl Target {
+    fn route(&self, wm: &WindowManager) -> Option<(usize, usize)> {
+        let i = monitor_index(wm, self.origin.monitor, &self.device)?;
+        let m = &wm.monitors()[i];
+        let slot = m.focused_workspace_idx();
+        (!wm.is_paused
+            && !crate::quit::requested()
+            && on_associated_desktop(wm)
+            && !super::super::special::overlays_monitor(i, m.id)
+            && self.navigation == observe_wm(wm)
+            && location(m, slot) == Some(self.origin))
+        .then_some((i, slot))
+    }
+    fn launcher_active(&self) -> bool {
+        foreground_witness().is_some_and(|f| {
+            f.hwnd.0 as isize == self.launcher
+                && f.owner.0 == self.parent
+                && f.monitor == self.origin.monitor
+        })
+    }
+}
+
+struct Startup {
+    target: Target,
+    pid: u32,
+    process: Arc<OwnedHandle>,
+}
+static STARTUP: Mutex<Option<Startup>> = Mutex::new(None);
+
+pub(super) fn owns_placement(wm: &WindowManager, hwnd: isize) -> bool {
+    let startup = STARTUP.lock();
+    let Some(s) = startup.as_ref() else {
+        return false;
+    };
+    if pid_of(HWND(hwnd as _)) != s.pid || !alive(&s.process) {
+        return false;
+    }
+    s.target.route(wm).is_some_and(|pair| {
+        pair.0 == wm.focused_monitor_idx()
+            && policy::initial_placement_may_route(wm.known_hwnds.get(&hwnd).copied(), pair)
+            && (s.target.launcher_active()
+                || foreground_witness().is_some_and(|f| f.owner.0 == s.pid))
+    })
+}
+
+fn alive(process: &OwnedHandle) -> bool {
+    unsafe { WaitForSingleObject(raw(process), 0) == WAIT_TIMEOUT }
+}
+
+struct Existing {
+    window: Window,
+    owner: (u32, u32),
+    pair: (usize, usize),
+    display: isize,
+    device: String,
+    workspace: NonZeroU64,
+}
+
+impl Existing {
+    fn capture(
+        wm: &mut WindowManager,
+        pid: u32,
+        local: bool,
+        here: (usize, usize),
+    ) -> Option<Self> {
+        // Known membership plus the live root owner, not a title, native rectangle or exe name.
+        let mut windows: Vec<_> = wm
+            .known_hwnds
+            .iter()
+            .filter_map(|(&hwnd, &pair)| {
+                let native = HWND(hwnd as _);
+                let owner = WindowsApi::window_thread_process_id(hwnd);
+                (owner.0 == pid
+                    && owner.1 != 0
+                    && unsafe {
+                        GetAncestor(native, GA_ROOT) == native
+                            && GetWindow(native, GW_OWNER).is_err()
+                    })
+                .then_some((pair, hwnd, owner))
+            })
+            .collect();
+        windows.sort_by_key(|&(pair, hwnd, _)| (pair != here, pair, hwnd));
+        let &(pair, hwnd, owner) = windows.first()?;
+        if local && (windows.len() != 1 || pair != here) {
+            return None;
+        }
+        let m = wm.monitors_mut().get_mut(pair.0)?;
+        let display = m.id;
+        let device = native_device(display)?;
+        let ws = m.workspaces_mut().get_mut(pair.1)?;
+        let workspace = ws.drag_route_identity.capture()?;
+        let result = Self {
+            window: Window::from(hwnd),
+            owner,
+            pair,
+            display,
+            device,
+            workspace,
+        };
+        result.valid(wm, local).then_some(result)
+    }
+
+    fn valid(&self, wm: &WindowManager, local: bool) -> bool {
+        let Some(i) = monitor_index(wm, self.display, &self.device) else {
+            return false;
+        };
+        let m = &wm.monitors()[i];
+        let Some(ws) = m.workspaces().get(self.pair.1) else {
+            return false;
+        };
+        i == self.pair.0
+            && ws.drag_route_identity.get() == Some(self.workspace)
+            && !super::super::special::overlays_monitor(i, self.display)
+            && ws.member_windows().any(|w| w.hwnd == self.window.hwnd)
+            && wm.known_hwnds.get(&self.window.hwnd) == Some(&self.pair)
+            && WindowsApi::window_thread_process_id(self.window.hwnd) == self.owner
+            && (!local
+                || (m.focused_workspace_idx() == self.pair.1
+                    && self.window.visible_workspace_owner() == Some(self.owner)
+                    && WindowsApi::monitor_from_window(self.window.hwnd) == self.display))
+    }
+}
+
+fn released(pipe: HANDLE, deadline: Instant) -> bool {
+    reply(pipe, "commit\n") && receive_line(pipe, deadline).as_deref() == Some("release\n")
+}
+
+fn visit(
+    pipe: HANDLE,
+    shared: &Arc<Mutex<WindowManager>>,
+    target: &Target,
+    custody: &CreationCustody,
+    process: OwnedHandle,
+    local: bool,
+    deadline: Instant,
+) -> &'static str {
+    let pid = unsafe { GetProcessId(raw(&process)) };
+    if pid == 0 || !alive(&process) {
+        return "unsupported\n";
+    }
+    let existing = {
+        let Some(mut wm) = shared.try_lock_until(deadline) else {
+            return "changed\n";
+        };
+        let Some(here) = target.route(&wm) else {
+            return "changed\n";
+        };
+        let Some(window) = Existing::capture(&mut wm, pid, local, here) else {
+            return "unsupported\n";
+        };
+        window
+    };
+    if !released(pipe, deadline) {
+        return "changed\n";
+    }
+    let Some(mut wm) = shared.try_lock_until(deadline) else {
+        return "changed\n";
+    };
+    if target.route(&wm).is_none()
+        || !existing.valid(&wm, local)
+        || !alive(&process)
+        || !alive(&custody.peer)
+        || !target.launcher_active()
+        || Instant::now() >= deadline
+    {
+        return "changed\n";
+    }
+    // A second eligible HWND can appear without changing navigation or the first HWND's owner.
+    if local
+        && !Existing::capture(&mut wm, pid, true, existing.pair).is_some_and(|only| {
+            only.window.hwnd == existing.window.hwnd && only.owner == existing.owner
+        })
+    {
+        return "changed\n";
+    }
+    // Local focus must never call reconciliation: that path can select a different workspace.
+    if !local
+        && wm
+            .perform_reconciliation(existing.window, existing.pair)
+            .is_err()
+    {
+        return "unconfirmed\n";
+    }
+    if WindowsApi::window_thread_process_id(existing.window.hwnd) != existing.owner
+        || (!existing.window.is_focused() && !target.launcher_active())
+    {
+        return "unconfirmed\n";
+    }
+    if existing.window.focus(false).is_ok() && existing.window.is_focused() {
+        "visited\n"
+    } else {
+        "unconfirmed\n"
+    }
+}
+
+pub(super) fn serve(
+    pipe: HANDLE,
+    shared: &Arc<Mutex<WindowManager>>,
+    target: Target,
+    custody: CreationCustody,
+    earliest: u64,
+    deadline: Instant,
+) {
+    let Some(line) = receive_line(pipe, deadline) else {
+        return;
+    };
+    let Some((verb, fields)) = line.strip_suffix('\n').and_then(|s| s.split_once(' ')) else {
+        return;
+    };
+    if verb == "local" || verb == "visit" {
+        let result = policy::parse_handle(fields)
+            .and_then(|h| from_peer(&custody.peer, h))
+            .map_or("unsupported\n", |p| {
+                visit(
+                    pipe,
+                    shared,
+                    &target,
+                    &custody,
+                    p,
+                    verb == "local",
+                    deadline,
+                )
+            });
+        reply(pipe, result);
+        return;
+    }
+    let here = match verb {
+        "prepared" => true,
+        "normal" => false,
+        _ => return,
+    };
+    let Some((pid, process, child)) = policy::prepared_handles(&format!("prepared {fields}\n"))
+        .and_then(|h| duplicate_child(&custody, target.parent, h, earliest))
+    else {
+        return;
+    };
+    let process = Arc::new(process);
+    if !released(pipe, deadline) {
+        return;
+    }
+    let device = target.device.clone();
+    let origin = target.origin;
+    {
+        let Some(mut wm) = shared.try_lock_until(deadline) else {
+            reply(pipe, "changed\n");
+            return;
+        };
+        let Some((i, _)) = target.route(&wm) else {
+            reply(pipe, "changed\n");
+            return;
+        };
+        if !alive(&custody.peer)
+            || !alive(&process)
+            || !target.launcher_active()
+            || Instant::now() >= deadline
+        {
+            reply(pipe, "changed\n");
+            return;
+        }
+        let mut slot = STARTUP.lock();
+        if here {
+            if slot.is_some() {
+                reply(pipe, "unsupported\n");
+                return;
+            }
+            // Select the monitor only, never allocate/switch its workspace. Install
+            // exact child placement before resume while the event owner is excluded.
+            *slot = Some(Startup {
+                target: target.clone(),
+                pid,
+                process: process.clone(),
+            });
+        }
+        let resumed = super::super::special::with_canvas_selection(|canvas| {
+            canvas.is_none_or(|(m, _)| m != i)
+                && !crate::quit::requested()
+                && alive(&custody.peer)
+                && target.launcher_active()
+                && Instant::now() < deadline
+                && child.release(&custody.job)
+        });
+        if here {
+            if resumed {
+                // The WM still owns the event lock. Do not change even model monitor
+                // selection for a refused launch or a child which failed to resume.
+                wm.focus_existing_monitor(i);
+                slot.as_mut().unwrap().target.navigation = observe_wm(&wm);
+            } else {
+                slot.take();
+            }
+        }
+        if !resumed {
+            return;
+        }
+    }
+    drop(custody);
+    if !here {
+        reply(pipe, "started\n");
+        return;
+    }
+    let until = Instant::now() + SHOW_DEADLINE;
+    let mut witness = StartupWitness::default();
+    let mut outcome = "unconfirmed\n";
+    while Instant::now() < until && alive(&process) {
+        std::thread::sleep(Duration::from_millis(40));
+        let Some(wm) = shared.try_lock_until(until) else {
+            break;
+        };
+        let slot = STARTUP.lock();
+        if !slot.as_ref().is_some_and(|s| s.target.route(&wm).is_some()) {
+            break;
+        }
+        let window = placed_window(&wm, origin, &device, pid).filter(|&h| {
+            Window::from(h)
+                .visible_workspace_owner()
+                .is_some_and(|o| o.0 == pid)
+        });
+        if witness.sample(window, Instant::now()) {
+            outcome = "launched\n";
+            break;
+        }
+    }
+    STARTUP.lock().take();
+    reply(pipe, outcome);
+}

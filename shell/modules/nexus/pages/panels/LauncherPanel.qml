@@ -116,6 +116,31 @@ PageBase {
             onToggled: GlobalConfig.launcher.enableDangerousActions = checked
         }
 
+        SectionHeader { text: Tr.tr("Opening apps") }
+
+        ToggleRow {
+            first: true
+            text: Tr.tr("Closed apps: open here")
+            subtext: Tr.tr("Off: use normal window placement.")
+            checked: GlobalConfig.launcher.openClosedHere
+            onToggled: GlobalConfig.launcher.openClosedHere = checked
+        }
+
+        ToggleRow {
+            text: Tr.tr("Running multi-window apps: new window here")
+            subtext: Tr.tr("Off: visit an existing window.")
+            checked: GlobalConfig.launcher.openMultiNewHere
+            onToggled: GlobalConfig.launcher.openMultiNewHere = checked
+        }
+
+        ToggleRow {
+            last: true
+            text: Tr.tr("Running single-instance apps: visit existing")
+            subtext: Tr.tr("Off: stay here and show a notice.")
+            checked: GlobalConfig.launcher.openSingleVisit
+            onToggled: GlobalConfig.launcher.openSingleVisit = checked
+        }
+
         // Fuzzy search
         SectionHeader {
             text: Tr.tr("Fuzzy search")
