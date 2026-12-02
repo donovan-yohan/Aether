@@ -697,22 +697,27 @@ fn ownership_verified_detach_rechecks_identity_even_when_counts_recover() {
 
 #[test]
 fn ownership_missing_serial_does_not_erase_a_known_owner_before_replacement() {
-    *cache().lock() = MonitorCache::default();
-    let wm = physical_displays();
-    load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
-    named_slot(&mut wm.lock().monitors_mut()[0], "known-owner");
-    let peer = device(22, "PANEL-PATH-B", None);
-    connect(&wm, vec![device(11, "PANEL-PATH-A", None), peer.clone()]);
-    assert_eq!(
-        wm.lock().monitors()[0].workspaces()[1].name.as_deref(),
-        Some("known-owner")
-    );
-    connect(
-        &wm,
-        vec![device(33, "PANEL-PATH-A", Some("new-owner")), peer],
-    );
-    assert_eq!(wm.lock().monitors()[0].workspaces().len(), 1);
-    *cache().lock() = MonitorCache::default();
+    for weak_serial in [None, Some("UNKNOWN")] {
+        *cache().lock() = MonitorCache::default();
+        let wm = physical_displays();
+        load_fixture(&wm, &parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}"))).unwrap();
+        named_slot(&mut wm.lock().monitors_mut()[0], "known-owner");
+        let peer = device(22, "PANEL-PATH-B", None);
+        connect(
+            &wm,
+            vec![device(11, "PANEL-PATH-A", weak_serial), peer.clone()],
+        );
+        assert_eq!(
+            wm.lock().monitors()[0].workspaces()[1].name.as_deref(),
+            Some("known-owner")
+        );
+        connect(
+            &wm,
+            vec![device(33, "PANEL-PATH-A", Some("new-owner")), peer],
+        );
+        assert_eq!(wm.lock().monitors()[0].workspaces().len(), 1);
+        *cache().lock() = MonitorCache::default();
+    }
 }
 
 fn detached(monitor: Monitor) -> CachedMonitor {
@@ -1733,6 +1738,104 @@ fn ownership_review_filter_preserves_selected_stack_and_member_and_rejects_reuse
     );
     assert_eq!(&*RESTORES.lock(), &[21, 23, 31, 43]);
     HWND_OWNERS.lock().clear();
+}
+
+#[test]
+fn ownership_topology_and_scoped_retry_settle_one_placement() {
+    for (fail_topology, retry_by_reload) in [(false, false), (true, false), (true, true)] {
+        *cache().lock() = Default::default();
+        let wm = physical_displays();
+        load_fixture(&wm, &parse(BASE_LAYOUTS)).unwrap();
+        wm.lock().monitors_mut()[0].workspaces_mut()[0].name = Some("owed".into());
+        *RELOAD_CONFIG_INPUT.lock() = Some(parse(&format!("{BASE_LAYOUTS}{ROWS_ON_A}")));
+        *FAIL_DISPLAY_PLACEMENT.lock() = Some("owed".into());
+        assert!(reload(&wm).is_err());
+        *FAIL_DISPLAY_PLACEMENT.lock() = None;
+        DISPLAY_PLACEMENTS.lock().clear();
+        PLACE_ATTEMPTS.lock().clear();
+        let a = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+        if fail_topology {
+            FAIL_PLACE_ON.store(11, Ordering::SeqCst);
+        }
+        connect(&wm, vec![a.clone()]); // B departs: topology owns placement of A.
+        assert_eq!(&*PLACE_ATTEMPTS.lock(), &[11]);
+        assert!(DISPLAY_PLACEMENTS.lock().is_empty());
+        if retry_by_reload {
+            reload(&wm).unwrap();
+        } else {
+            connect(&wm, vec![a.clone()]);
+        }
+        connect(&wm, vec![a]);
+        reload(&wm).unwrap();
+        let native = PLACE_ATTEMPTS.lock().clone();
+        let scoped = DISPLAY_PLACEMENTS.lock().clone();
+        assert!(native.iter().all(|h| *h == 11));
+        assert!(
+            scoped
+                .iter()
+                .all(|p| *p == ("owed".into(), Layout::Default(DefaultLayout::Rows)))
+        );
+        assert_eq!(
+            native.len() - usize::from(fail_topology) + scoped.len(),
+            1,
+            "topology fail={fail_topology}, retry by reload={retry_by_reload}: {native:?} / {scoped:?}"
+        );
+    }
+}
+
+#[test]
+fn ownership_initial_enumeration_failure_withholds_new_selectors() {
+    check_failed_enumeration(false);
+}
+
+#[test]
+fn ownership_confirmation_withholds_new_selectors_during_reload_and_after_failure() {
+    check_failed_enumeration(true);
+}
+
+fn check_failed_enumeration(verify: bool) {
+    *cache().lock() = Default::default();
+    let wm = physical_displays();
+    let old = format!("{BASE_LAYOUTS}{ROWS_ON_A}");
+    let next = parse(&format!(
+        "{old}\naether:display_layout:device:PANEL-PATH-B = scrolling"
+    ));
+    load_fixture(&wm, &parse(&old)).unwrap();
+    let a = device(11, "PANEL-PATH-A", Some("Maker:Portrait:007"));
+    let reads = std::cell::Cell::new(0);
+    let result = reconcile_fixture(&wm, || {
+        let i = reads.replace(reads.get() + 1);
+        if verify && i == 0 {
+            return vec![Ok(a.clone())].into_iter();
+        }
+        if verify && i == 1 {
+            // Both production locks were released for confirmation. Drive a real reload.
+            load_fixture(&wm, &next).unwrap();
+            assert_eq!(
+                wm.lock().monitors()[1].display_layout_default,
+                None,
+                "stale grant during verification"
+            );
+        }
+        vec![Err(win32_display_data::Error)].into_iter()
+    });
+    assert_eq!(result.is_ok(), verify);
+    load_fixture(&wm, &next).unwrap();
+    {
+        let manager = wm.lock();
+        assert!(manager.display_layout_inventory.is_empty());
+        assert_eq!(manager.monitors().len(), 2);
+        assert_eq!(
+            manager.monitors()[0].display_layout_default,
+            Some(DefaultLayout::Rows)
+        );
+        assert_eq!(manager.monitors()[1].display_layout_default, None);
+    }
+    connect(&wm, vec![a, device(22, "PANEL-PATH-B", None)]);
+    assert_eq!(
+        wm.lock().monitors()[1].display_layout_default,
+        Some(DefaultLayout::Scrolling)
+    );
 }
 
 #[test]

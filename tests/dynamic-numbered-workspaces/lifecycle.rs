@@ -49,6 +49,7 @@ struct WorkspaceConfig { workspace_rules: Option<Vec<()>>, initial_workspace_rul
 struct Workspace {
     name: Option<String>, workspace_config: Option<WorkspaceConfig>, numbered_persistent: bool,
     numbered_overview_identity: WorkspaceRouteIdentity, drag_route_identity: WorkspaceRouteIdentity,
+    placement_identity: WorkspaceRouteIdentity,
     containers: Ring<Container>, floating_windows: Ring<Window>,
     monocle_container: Option<Container>, maximized_window: Option<Window>,
     monocle_container_restore_idx: Option<usize>, maximized_window_restore_idx: Option<usize>,
@@ -68,8 +69,12 @@ struct Workspace {
 }
 impl Workspace {
     WORKSPACE_METHODS
-    fn update(&mut self) -> Result<()> { self.apply_layout_rules(); Ok(()) }
-    fn update_after_display_layout_change(&mut self) -> Result<()> { self.layout_retiles += 1; Ok(()) }
+    WORKSPACE_UPDATE_METHODS
+    fn update_inner(&mut self, _: bool, _: Option<&mut Vec<Option<Rect>>>, preserve_resize: bool) -> Result<()> {
+        self.apply_layout_rules();
+        if preserve_resize { self.layout_retiles += 1; fixture_display_placement(self)?; }
+        Ok(())
+    }
     fn focused_container_idx(&self) -> usize { self.containers.focused }
     fn focus_container(&mut self, slot: usize) { self.containers.focus(slot); }
     fn remove_container(&mut self, slot: usize) { self.containers_mut().remove(slot); }
@@ -121,7 +126,7 @@ impl Monitor {
         if FAIL_PLACE_ON.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             return Err("synthetic native placement failure".into());
         }
-        if let Some(workspace) = self.focused_workspace_mut() { workspace.topology_updates += 1; workspace.apply_layout_rules(); }
+        if let Some(workspace) = self.focused_workspace_mut() { workspace.topology_updates += 1; workspace.update()?; }
         Ok(())
     }
     #[cfg(display_layouts)]

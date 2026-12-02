@@ -11,12 +11,14 @@ use crate::border_manager;
 use crate::config_generation::WorkspaceMatchingRule;
 use crate::container::Container;
 use crate::core::Rect;
+use crate::modifier_drag_route::WorkspaceRouteIdentity;
 use crate::monitor;
 use crate::monitor::Monitor;
 use crate::monitor_reconciliator::hidden::Hidden;
 use crate::notify_subscribers;
 use crate::state::State;
 use crate::window::Window;
+use crate::workspace::Workspace;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_utils::atomic::AtomicConsume;
@@ -260,15 +262,17 @@ fn refresh_live_display(monitor: &mut Monitor, attached: &Monitor) {
     // An EDID read can temporarily omit a serial. Keep the previously proven
     // owner so a subsequent different known serial still forces replacement.
     // A serial known to collide, however, must never be re-admitted as unique.
-    if attached.serial_number_id.is_some()
+    let serial = attached
+        .serial_number_id
+        .as_deref()
+        .filter(|id| crate::hypr::display_layout::stable_id(id));
+    if serial.is_some()
         || monitor
             .serial_number_id
             .as_ref()
             .is_some_and(|prior| DUPLICATE_MONITOR_SERIAL_IDS.read().contains(prior))
     {
-        monitor
-            .serial_number_id
-            .clone_from(&attached.serial_number_id);
+        monitor.serial_number_id = serial.map(str::to_owned);
     }
     monitor.name.clone_from(&attached.name);
     monitor.size = attached.size;
@@ -427,12 +431,21 @@ fn restore_visible_members(monitor: &mut Monitor, allow_fallback: bool) {
     }
 }
 
+impl NativeStage {
+    fn identity(self, workspace: &mut Workspace) -> &mut WorkspaceRouteIdentity {
+        match self {
+            Self::Load => &mut workspace.drag_route_identity,
+            Self::Place => &mut workspace.placement_identity,
+        }
+    }
+}
+
 fn native_work(monitor: &mut Monitor, stage: NativeStage) -> NativeWork {
     NativeWork {
         stage,
         workspace: monitor
             .focused_workspace_mut()
-            .and_then(|w| w.drag_route_identity.capture()),
+            .and_then(|w| stage.identity(w).capture()),
     }
 }
 
@@ -459,7 +472,7 @@ fn finish_native_work(
                 tracing::warn!(monitor = monitor.id, %error, "display load remains pending");
                 continue;
             }
-            work.stage = NativeStage::Place;
+            *work = native_work(monitor, NativeStage::Place);
         }
         match monitor.update_focused_workspace(offset) {
             Ok(()) => {
@@ -798,6 +811,10 @@ where
                     .get_or_init(|| Mutex::new(MonitorCache::default()))
                     .lock();
 
+                // The previous observation is no longer discovery evidence. Revoke
+                // it under the WM lock, before either read can fail or confirmation
+                // can release the lock. Incumbent bindings and live rings remain.
+                wm.display_layout_inventory.clear();
                 let (mut attached_devices, mut inventory) =
                     attached_display_devices(display_provider)?;
                 // Retire the legacy selector at the first complete notification,
@@ -810,7 +827,6 @@ where
                     WindowsApi::rebuild_monitor_index_map(&mut wm);
                 }
                 if attached_devices.is_empty() {
-                    wm.display_layout_inventory.clear();
                     tracing::debug!(
                         "no devices found, skipping reconciliation to avoid breaking state"
                     );
@@ -827,7 +843,6 @@ where
                     {
                         Ok(devices) if !devices.0.is_empty() => devices,
                         Ok(_) => {
-                            wm_arc.lock().display_layout_inventory.clear();
                             continue 'receiver;
                         }
                         Err(e) => {
@@ -853,7 +868,6 @@ where
                     // No accepted selector evidence for this sample. Keep the
                     // existing routing, defaults and rings until a later read
                     // can distinguish retention, replacement and disconnect.
-                    wm.display_layout_inventory.clear();
                     continue 'receiver;
                 };
                 let focused_owner = matches
@@ -902,7 +916,7 @@ where
                             && work.workspace.is_some()
                             && monitor
                                 .focused_workspace_mut()
-                                .and_then(|w| w.drag_route_identity.get())
+                                .and_then(|w| work.stage.identity(w).get())
                                 == work.workspace
                         {
                             // The same live selection still owns presentation. Discard
@@ -923,8 +937,8 @@ where
                     WindowsApi::rebuild_monitor_index_map(&mut wm);
                     crate::hypr::refresh_display_layouts_for_geometry(
                         &mut wm,
-                        !verified_disconnection,
                         &changed_geometry,
+                        |id| verified_disconnection || monitor_cache.pending.contains_key(&id),
                     );
                     if verified_disconnection {
                         for monitor in wm.monitors_mut() {
@@ -1137,8 +1151,8 @@ where
                     !count_neutral && (!removed_slots.is_empty() || !new_handles.is_empty());
                 crate::hypr::refresh_display_layouts_for_geometry(
                     &mut wm,
-                    !topology_retile,
                     &changed_geometry,
+                    |id| topology_retile || monitor_cache.pending.contains_key(&id),
                 );
                 let mut activate = Vec::new();
                 for (i, monitor) in wm.monitors_mut().iter_mut().enumerate() {

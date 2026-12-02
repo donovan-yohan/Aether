@@ -285,17 +285,19 @@ enum DisplayPlacement { Now, GlobalRetile, TopologyRetile }
 // or unfinished placement needs a native update. None resets saved resizes.
 pub(crate) fn refresh_display_layouts(wm: &mut WindowManager, retile: bool) {
     // A global config retile below will settle deferred display placements.
-    refresh_display_layouts_inner(wm, &[], if retile { DisplayPlacement::Now } else { DisplayPlacement::GlobalRetile });
+    refresh_display_layouts_inner(wm, &[], |_| if retile { DisplayPlacement::Now } else { DisplayPlacement::GlobalRetile });
 }
 
 pub(crate) fn refresh_display_layouts_for_geometry(
-    wm: &mut WindowManager, retile: bool, changed_geometry: &[isize],
+    wm: &mut WindowManager, changed_geometry: &[isize], topology_places: impl Fn(isize) -> bool,
 ) {
-    refresh_display_layouts_inner(wm, changed_geometry, if retile { DisplayPlacement::Now } else { DisplayPlacement::TopologyRetile });
+    refresh_display_layouts_inner(wm, changed_geometry, |handle| if topology_places(handle) {
+        DisplayPlacement::TopologyRetile
+    } else { DisplayPlacement::Now });
 }
 
 fn refresh_display_layouts_inner(
-    wm: &mut WindowManager, changed_geometry: &[isize], placement: DisplayPlacement,
+    wm: &mut WindowManager, changed_geometry: &[isize], placement_for: impl Fn(isize) -> DisplayPlacement,
 ) {
     wm.display_layout_rules.observe(&wm.display_layout_inventory);
     let pending = std::mem::take(&mut wm.display_layout_rules.pending_placements);
@@ -314,9 +316,10 @@ fn refresh_display_layouts_inner(
         let changed_layout = (!wm.display_layout_inventory.is_empty() || monitor.display_layout_default != layout)
             && (monitor.display_layout_default.is_some() || layout.is_some())
             && monitor.install_display_layout_default(layout);
-        let retry = monitor.focused_workspace_mut().and_then(|w| w.drag_route_identity.get())
+        let retry = monitor.focused_workspace_mut().and_then(|w| w.placement_identity.get())
             .is_some_and(|id| pending.contains(&(handle, id)));
         if !changed_layout && !changed_geometry.contains(&handle) && !retry { continue; }
+        let placement = placement_for(handle);
         let retile = matches!(placement, DisplayPlacement::Now);
         if retile {
             monitor.update_workspace_globals(monitor.focused_workspace_idx(), monitor.work_area_offset.or(offset));
@@ -330,7 +333,7 @@ fn refresh_display_layouts_inner(
         } else if matches!(placement, DisplayPlacement::TopologyRetile) && !retry {
             continue; // The topology caller owns its own placement.
         }
-        if let Some(id) = workspace.drag_route_identity.capture() {
+        if let Some(id) = workspace.placement_identity.capture() {
             wm.display_layout_rules.pending_placements.push((handle, id));
         }
     }
@@ -419,13 +422,19 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
     let display_rules = if crate::niri::mode() { display_layout::Rules::default() } else { display_rules };
     let display_scoped = !manager.display_layout_rules.is_empty() || !display_rules.is_empty()
         || !manager.display_layout_rules.pending_placements.is_empty();
-    let apply_global = !display_scoped
-        || accepted.as_ref().is_none_or(|previous| NumberedWorkspaceDefaults::from_config(previous) != settings);
-    let apply_workspace_rules = apply_global
-        || accepted.as_ref().is_none_or(|previous| previous.workspaces != conf.workspaces);
+    // Workspace rule messages only contain surviving overrides. Restore the
+    // configured base first when those rules change, then replay the overrides.
+    let global_update = if !display_scoped || accepted.as_ref().is_none_or(|previous|
+        NumberedWorkspaceDefaults::from_config(previous) != settings) {
+        Some(settings)
+    } else if accepted.as_ref().is_some_and(|previous| previous.workspaces != conf.workspaces) {
+        // Gap overrides changed, not the global layout. Do not reset an
+        // unscoped peer's manual layout or its resize adjustments.
+        Some(NumberedWorkspaceDefaults { layout: WorkspaceLayoutDefaults::Unchanged, ..settings })
+    } else { None };
     manager.display_layout_rules.replace_config(display_rules);
     *NUMBERED_DEFAULTS.lock() = settings;
-    if numbered && (apply_workspace_rules || !numbered_workspaces()) {
+    if numbered && (global_update.is_some() || !numbered_workspaces()) {
         for rule in &workspace_rules {
             if let Some((m, w)) = ipc::workspace_of(rule.id)
                 && let Some(monitor) = manager.monitors_mut().get_mut(m)
@@ -434,11 +443,11 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
             }
         }
     }
-    if apply_global {
-        apply_workspace_settings(&mut manager, settings);
+    if let Some(update) = global_update {
+        apply_workspace_settings(&mut manager, update);
     }
     apply_layout_globals(&conf);
-    refresh_display_layouts(&mut manager, !apply_global || !needs_global_retile(settings));
+    refresh_display_layouts(&mut manager, !global_update.is_some_and(needs_global_retile));
     let count = rules::set_rules(&conf.window_rules, workspace_rules);
     let (changed, unknown) = {
         let mut configured = CONFIGURED_BINDS.lock();
@@ -453,14 +462,14 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
             }
         }
     }
-    if numbered && (changed || apply_workspace_rules) {
+    if numbered && (changed || global_update.is_some()) {
         manager.tidy_dynamic_workspaces();
     }
     if changed || numbered {
         ipc::on_state(&crate::state::State::from(&*manager));
     }
-    if apply_global {
-        retile_configured_workspaces(&mut manager, settings);
+    if let Some(update) = global_update {
+        retile_configured_workspaces(&mut manager, update);
     }
     let placement_pending = !manager.display_layout_rules.pending_placements.is_empty();
     *accepted = Some(conf.clone());
@@ -477,7 +486,7 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
     if count > 0 {
         tracing::info!("hypr: {count} window rules");
     }
-    if apply_workspace_rules || changed {
+    if global_update.is_some() || changed {
         for message in rules::workspace_rule_messages() {
             let _ = crate::process_command::run_command(wm, message);
         }

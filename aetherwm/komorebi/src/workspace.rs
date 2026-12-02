@@ -68,6 +68,10 @@ pub struct Workspace {
     /// Live modifier-drop incarnation. Moved workspaces keep it; cloned/restored ones do not.
     #[serde(skip)]
     pub(crate) drag_route_identity: WorkspaceRouteIdentity,
+    /// Receipt shared by display placement retries. A successful live placement
+    /// settles this generation; clones and retired slots never inherit it.
+    #[serde(skip)]
+    pub(crate) placement_identity: WorkspaceRouteIdentity,
     /// Independently stamped by launcher leases. Clones and restored workspaces carry no lease.
     #[serde(skip)]
     pub(crate) launch_identity: WorkspaceRouteIdentity,
@@ -150,6 +154,7 @@ impl Default for Workspace {
             numbered_persistent: false,
             numbered_overview_identity: Default::default(),
             drag_route_identity: WorkspaceRouteIdentity::default(),
+            placement_identity: WorkspaceRouteIdentity::default(),
             launch_identity: WorkspaceRouteIdentity::default(),
             containers: Ring::default(),
             monocle_container: None,
@@ -883,11 +888,17 @@ impl Workspace {
     }
 
     pub fn update(&mut self) -> eyre::Result<()> {
-        self.update_inner(true, None, false)
+        self.update_placement(false)
     }
 
     pub(crate) fn update_after_display_layout_change(&mut self) -> eyre::Result<()> {
-        self.update_inner(true, None, true)
+        self.update_placement(true)
+    }
+
+    fn update_placement(&mut self, preserve_resize: bool) -> eyre::Result<()> {
+        self.update_inner(true, None, preserve_resize)?;
+        self.placement_identity = Default::default();
+        Ok(())
     }
 
     pub(crate) fn update_overview_tiles(&mut self) -> eyre::Result<Vec<Option<Rect>>> {
@@ -1289,6 +1300,7 @@ impl Workspace {
         // is reclaimed: stale overview input must not follow a reused number.
         self.cancel_preselect();
         self.drag_route_identity = Default::default();
+        self.placement_identity = Default::default();
         self.latest_layout.clear();
         self.resize_dimensions.clear();
         self.monocle_container_restore_idx = None;

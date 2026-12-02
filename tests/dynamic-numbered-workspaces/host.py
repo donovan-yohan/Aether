@@ -50,7 +50,7 @@ source = '\n'.join([
     cut('hypr/mod.rs', 'pub(crate) fn check_numbered_workspace_slot', '/// re-reads hyprland.conf'),
     '''#[derive(Clone, Copy)] enum CycleDirection { Next, Previous }
     #[derive(Clone, Debug, PartialEq)] enum SocketMessage {
-        ContainerPadding(usize, usize, i32), WorkspacePadding(usize, usize, i32),
+        WorkspaceName(usize, usize, String), ContainerPadding(usize, usize, i32), WorkspacePadding(usize, usize, i32),
         WorkspaceLayout(usize, usize, DefaultLayout), Border(bool), BorderWidth(i32), BorderColour(WindowKind, u32, u32, u32),
         TogglePause, State, GlobalState, Stop,
         FocusWorkspaceNumber(usize), MoveContainerToWorkspaceNumber(usize), SendContainerToWorkspaceNumber(usize),
@@ -116,10 +116,10 @@ display_methods = {
     'SET_WORKSPACE_LAYOUT': methods('window_manager.rs', '    pub fn set_workspace_layout_default(', '    pub fn set_workspace_layout_custom<').rstrip().removesuffix('#[tracing::instrument(skip(self))]'),
 } if has_display_layouts else dict.fromkeys(('MONITOR_LOOKUP', 'SWAP_METHOD', 'RESTORE_METHOD', 'SET_WORKSPACE_LAYOUT'), '')
 fixture = Path(__file__).with_name('lifecycle.rs').read_text()
-# Keep placement fallible at the host boundary; production owns retry admission.
-placement = 'self.layout_retiles += 1; Ok(())'
-assert fixture.count(placement) == 1
-fixture = fixture.replace(placement, 'self.layout_retiles += 1; fixture_display_placement(self)')
+# Run the production placement entrypoints/acknowledgement. Only native update_inner is held.
+fixture = fixture.replace('WORKSPACE_UPDATE_METHODS',
+    cut('workspace.rs', '    pub fn update(&mut self)', '    pub(crate) fn update_overview_tiles(')
+    if has_display_layouts else 'fn update(&mut self) -> Result<()> { self.apply_layout_rules(); Ok(()) }')
 for token, body in {
     'WORKSPACE_METHODS': cut('workspace.rs', '    pub fn is_empty(', '    pub fn contains_window(')
         + cut('workspace.rs', '    pub(crate) fn member_windows(', '    pub fn visible_windows(')
@@ -166,6 +166,12 @@ initial = initial.replace(' = Layout::', ' = core::Layout::')
 after = ('    crate::apply_numbered_workspace_defaults(&mut workspace);\n'
          if 'crate::hypr::apply_numbered_workspace_defaults(&mut workspace);' in raw_default else '')
 source += '\n' + Path(__file__).with_name('config-fixture.rs').read_text().replace('FRESH_DEFAULT_FIELDS', initial + after)
+workspace_rules = 'hypr/rules.rs'
+source = source.replace('WORKSPACE_RULE_PRODUCERS', '\n'.join([
+    cut(workspace_rules, '#[derive(Debug, Clone, Default)]\npub struct WorkspaceRule', 'static RULES:'),
+    cut(workspace_rules, 'pub fn parse_workspace_rules(', '/// the effects of the rules'),
+    cut(workspace_rules, 'pub fn workspace_rule_messages()', 'pub(crate) fn has_workspace_rule('),
+]))
 source += '\n' + new_defaults + cut(hypr_mod, 'pub fn parse_colour(', 'static ALT_TOO:')
 if has_display_layouts:
     source += '\n' + Path(__file__).with_name('ownership.rs').read_text()

@@ -68,10 +68,13 @@ mod monitor_reconciliator {
 mod binds { pub(crate) use super::{alt_variants, current_binds, set_binds}; }
 mod conf { pub(crate) use super::{Bind, HyprConf}; }
 mod rules {
-    pub struct Rule { pub id: i64 }
-    pub fn parse_workspace_rules(_: &super::HyprConf) -> Vec<Rule> { vec![] }
-    pub fn set_rules(_: &[super::WindowRule], _: Vec<Rule>) -> usize { super::RULE_WRITES.fetch_add(1, super::Ordering::SeqCst); 0 }
-    pub fn workspace_rule_messages() -> Vec<super::SocketMessage> { vec![] }
+    use super::{HyprConf, SocketMessage};
+    static WORKSPACE_RULES: super::Lock<Vec<WorkspaceRule>> = super::Lock(super::RwLock::new(Vec::new()));
+    WORKSPACE_RULE_PRODUCERS
+    pub fn set_rules(_: &[super::WindowRule], workspace_rules: Vec<WorkspaceRule>) -> usize {
+        *WORKSPACE_RULES.write() = workspace_rules;
+        super::RULE_WRITES.fetch_add(1, super::Ordering::SeqCst); 0
+    }
     pub fn add_rules(_: &[super::WindowRule]) { unreachable!() }
 }
 mod komorebi_layouts { pub const MAX_RATIOS: usize = 4; }
@@ -105,6 +108,7 @@ impl WindowManager {
         match message {
             SocketMessage::ContainerPadding(m, w, value) => wm.monitors_mut()[m].workspaces_mut()[w].container_padding = Some(value),
             SocketMessage::WorkspacePadding(m, w, value) => wm.monitors_mut()[m].workspaces_mut()[w].workspace_padding = Some(value),
+            SocketMessage::WorkspaceName(m, w, name) => wm.monitors_mut()[m].workspaces_mut()[w].name = Some(name),
             SocketMessage::WorkspaceLayout(m, w, layout) => wm.monitors_mut()[m].workspaces_mut()[w].layout = core::Layout::Default(layout),
             _ => unreachable!("test config supplies only per-workspace messages"),
         }
@@ -334,6 +338,43 @@ fn display_reload_failed_removal_uses_current_manual_layout_and_never_retargets_
         assert_eq!(GLOBAL_RETILES.load(Ordering::SeqCst), global, "local recovery retiled an unrelated monitor");
         let manager = wm.lock();
         assert_eq!(manager.monitors()[1].workspaces()[0].layout, Layout::Default(DefaultLayout::HorizontalStack));
+    }
+}
+
+#[test]
+fn reload_removed_workspace_gap_restores_configured_global_gap() {
+    for scope in ["", ROWS_ON_A] {
+        #[cfg(not(display_layouts))] if !scope.is_empty() { continue; }
+        let wm = Arc::new(Mutex::new(fixture()));
+        #[cfg(display_layouts)] let wm = if scope.is_empty() { wm } else { physical_displays() };
+        let base = format!("{BASE_LAYOUTS}{scope}\ngeneral:gaps_out = 8");
+        let remaining = "\nworkspace = 11, gapsin:13";
+        let dir = temp_dir().join(format!("aether-gap-removal-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("hyprland.conf");
+        std::fs::write(&path, format!("{base}\nworkspace = 1, gapsin:21, gapsout:25{remaining}")).unwrap();
+        load_fixture(&wm, &HyprConf::load(&path)).unwrap();
+        let gaps = |manager: &WindowManager, m: usize| {
+            let w = &manager.monitors()[m].workspaces()[0];
+            (w.container_padding, w.workspace_padding)
+        };
+        assert_eq!(gaps(&wm.lock(), 0), (Some(21), Some(25)));
+        #[cfg(display_layouts)] if !scope.is_empty() {
+            let mut manager = wm.lock();
+            manager.set_workspace_layout_default(0, 0, DefaultLayout::HorizontalStack).unwrap();
+            manager.set_workspace_layout_default(1, 0, DefaultLayout::VerticalStack).unwrap();
+        }
+        std::fs::write(&path, format!("{base}{remaining}")).unwrap();
+        *RELOAD_CONFIG_INPUT.lock() = Some(HyprConf::load(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+        reload(&wm).unwrap();
+        let manager = wm.lock();
+        assert_eq!(gaps(&manager, 0), (Some(7), Some(8)), "removed gap on scope {scope:?}");
+        assert_eq!(gaps(&manager, 1), (Some(13), Some(8)));
+        #[cfg(display_layouts)] if !scope.is_empty() {
+            assert_eq!(manager.monitors()[0].workspaces()[0].layout, Layout::Default(DefaultLayout::HorizontalStack));
+            assert_eq!(manager.monitors()[1].workspaces()[0].layout, Layout::Default(DefaultLayout::VerticalStack));
+        }
     }
 }
 
