@@ -117,6 +117,15 @@ display_methods = {
 } if has_display_layouts else dict.fromkeys(('MONITOR_LOOKUP', 'SWAP_METHOD', 'RESTORE_METHOD', 'SET_WORKSPACE_LAYOUT'), '')
 fixture = Path(__file__).with_name('lifecycle.rs').read_text()
 # Run the production placement entrypoints/acknowledgement. Only native update_inner is held.
+combined = 'launcher: Option<LauncherTile' in (src / 'workspace.rs').read_text()
+if combined:
+    fixture += '\n#[derive(Clone, Copy)]\n' + cut('workspace.rs', "struct LauncherTile<'a>", '#[allow(clippy::struct_field_names)]')
+    fixture = fixture.replace('PARTIAL_PLACEMENTS',
+        cut('workspace.rs','    pub(crate) fn update_overview_tiles(', '    pub(crate) fn project_launcher_tile(')
+        + cut('workspace.rs','    pub(crate) fn update_launcher_tiles(', '    pub(crate) fn layout_rule('))
+    fixture = fixture.replace('INITIAL_CONFIG_CHECK', cut('workspace.rs', '        if !INITIAL_CONFIGURATION_LOADED.load(', '        // Aether: a minimized'))
+else:
+    fixture = fixture.replace('PARTIAL_PLACEMENTS', '').replace('INITIAL_CONFIG_CHECK', '')
 fixture = fixture.replace('WORKSPACE_UPDATE_METHODS',
     cut('workspace.rs', '    pub fn update(&mut self)', '    pub(crate) fn update_overview_tiles(')
     if has_display_layouts else 'fn update(&mut self) -> Result<()> { self.apply_layout_rules(); Ok(()) }')
@@ -275,6 +284,6 @@ with tempfile.TemporaryDirectory(prefix='aether-numbered-') as tmp:
     path = Path(tmp) / 'host.rs'
     path.write_text(source)
     binary = Path(tmp) / 'host'
-    cfg = (['--cfg', 'display_layouts'] if has_display_layouts else []) + (['--cfg', 'appearance'] if has_appearance else []) + (['--cfg', 'reconcile_cache'] if has_cache else [])
+    cfg = (['--cfg', 'launcher_placement'] if combined else []) + (['--cfg', 'display_layouts'] if has_display_layouts else []) + (['--cfg', 'appearance'] if has_appearance else []) + (['--cfg', 'reconcile_cache'] if has_cache else [])
     subprocess.run(['rustc', '--edition=2024', '-Awarnings', *cfg, '--test', str(path), '-o', str(binary)], check=True)
     raise SystemExit(subprocess.run([str(binary), '--test-threads=1', *selector]).returncode)

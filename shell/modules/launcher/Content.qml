@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import Quickshell
+import Quickshell.Windows as Win
 import Caelestia
 import Caelestia.Config
 import Caelestia.I18n
@@ -27,11 +28,50 @@ Item {
     implicitHeight: search.height + Math.max(listWrapper.height, resultMenu.opened ? resultMenu.implicitHeight + padding : 0)
                     + padding + search.anchors.bottomMargin
 
+    // Keep the invoking surface alive until the WM has captured and consumed its route.
+    property string openPending: ""
+
+    function openApp(entry, mode): void {
+        if (openPending || !screenState.launcher)
+            return;
+        const cfg = GlobalConfig.launcher;
+        if (Win.AppActions.openLauncherApp(entry.id, screen, root.Window.window, mode, cfg.closedAction,
+                                           cfg.multiWindowAction, cfg.singleInstanceAction))
+            openPending = entry.id;
+        else
+            Apps.openNotice("unavailable", mode === "here");
+    }
+
+    Connections {
+        target: Win.AppActions
+        function onLauncherOpenFinished(id, result, here): void {
+            if (root.openPending !== id)
+                return;
+            root.openPending = "";
+            if (result === "launched" || result === "visited" || result === "started")
+                root.screenState.launcher = false;
+            else if (result !== "unconfirmed")
+                Apps.openNotice(result, here);
+        }
+    }
+
+    function cancelOpen(): void {
+        if (openPending) {
+            Win.AppActions.cancelLauncherOpen(openPending);
+            openPending = "";
+        }
+    }
+    Component.onDestruction: cancelOpen()
+
     function launchApp(entry: DesktopEntry, normally: bool): void {
+        if (openPending || Win.AppActions.launcherBusy())
+            return;
         if (!normally && Apps.usesTemporaryWorkspace(entry)) {
             const targetScreen = screen;
             screenState.launcher = false;
             Apps.launch(entry, targetScreen, false);
+        } else if (!normally && !entry.runInTerminal) {
+            openApp(entry, "default");
         } else {
             Apps.launch(entry, screen, normally);
             screenState.launcher = false;
@@ -78,6 +118,10 @@ Item {
     }
 
     function handleSearchShortcut(event): bool {
+        if (event.isAutoRepeat && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+            event.accepted = true;
+            return true;
+        }
         const modifiers = event.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier | Qt.MetaModifier);
         if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && modifiers === Qt.ShiftModifier) {
             openResultMenu(list.currentList?.currentItem, null);
@@ -90,6 +134,7 @@ Item {
     ResultActions {
         id: actions
 
+        openApp: (entry, mode) => root.openApp(entry, mode)
         closeLauncher: () => root.screenState.launcher = false
     }
 
@@ -191,6 +236,7 @@ Item {
         Connections {
             function onLauncherChanged(): void {
                 if (!root.screenState.launcher) {
+                    root.cancelOpen();
                     resultMenu.close();
                     search.text = "";
                 }

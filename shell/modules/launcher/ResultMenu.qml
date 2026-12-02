@@ -124,6 +124,7 @@ FocusScope {
             break;
         case Qt.Key_Return:
         case Qt.Key_Enter:
+            if (event.isAutoRepeat) break;
             if (event.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier | Qt.MetaModifier)) {
                 shortcutPressed(event);
                 return;

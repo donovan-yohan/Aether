@@ -45,6 +45,7 @@ parts = {
     + cut(ws, '    pub(crate) fn layout_rule(', '    fn update_inner(')
     + cut(ws, '    pub(crate) fn effective_layout_options(', '    pub fn hide(')
     + cut(ws, '    fn constrain_arrangement_resize(', '    pub fn new_monocle_container('),
+    'LAUNCHER_PROJECTION': item(ws, '    pub(crate) fn project_launcher_tile('),
     'THRESHOLD': item(ws, 'fn resolve_threshold_match('),
     'ASSIGN': item(source('window_manager.rs'), '    pub(crate) fn assign_default_layout('),
     'SET_EXPLICIT_LAYOUT': item(ws, '    pub(crate) fn set_explicit_layout('),

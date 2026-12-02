@@ -4,6 +4,8 @@ import QtQuick
 import QtQuick.Layouts
 import Caelestia.Config
 import Caelestia.I18n
+import qs.components
+import qs.components.controls
 import qs.modules.nexus.common
 
 PageBase {
@@ -114,6 +116,42 @@ PageBase {
             subtext: Tr.tr("Allow actions that shut down or log out")
             checked: GlobalConfig.launcher.enableDangerousActions
             onToggled: GlobalConfig.launcher.enableDangerousActions = checked
+        }
+
+        SectionHeader { text: Tr.tr("Opening apps") }
+
+        SelectRow {
+            id: closedActionRow
+            label: Tr.tr("Closed app")
+            menuItems: [MenuItem { text: Tr.tr("Open here"); value: "here" }, MenuItem { text: Tr.tr("Open"); value: "open" }]
+            active: menuItems.find(i => i.value === GlobalConfig.launcher.closedAction) ?? menuItems[0]
+            onSelected: item => GlobalConfig.launcher.closedAction = item.value
+        }
+
+        SelectRow {
+            id: multiWindowActionRow
+            label: Tr.tr("Running multi-window app")
+            menuItems: [MenuItem { text: Tr.tr("Open here"); value: "here" }, MenuItem { text: Tr.tr("Open"); value: "open" }, MenuItem { text: Tr.tr("Go to existing"); value: "visit" }]
+            active: menuItems.find(i => i.value === GlobalConfig.launcher.multiWindowAction) ?? menuItems[0]
+            onSelected: item => GlobalConfig.launcher.multiWindowAction = item.value
+        }
+
+        SelectRow {
+            id: singleInstanceActionRow
+            label: Tr.tr("Running single-instance app")
+            menuItems: [MenuItem { text: Tr.tr("Go to existing"); value: "visit" }, MenuItem { text: Tr.tr("Open"); value: "open" }, MenuItem { text: Tr.tr("Open here"); value: "here" }]
+            active: menuItems.find(i => i.value === GlobalConfig.launcher.singleInstanceAction) ?? menuItems[0]
+            onSelected: item => GlobalConfig.launcher.singleInstanceAction = item.value
+        }
+
+        RowButton {
+            last: true
+            icon: "restart_alt"
+            text: Tr.tr("Reset opening defaults")
+            onClicked: {
+                for (const key of ["closedAction", "multiWindowAction", "singleInstanceAction"])
+                    GlobalConfig.launcher.resetOption(key);
+            }
         }
 
         // Fuzzy search

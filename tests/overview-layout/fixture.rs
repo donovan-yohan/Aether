@@ -107,6 +107,12 @@ struct Workspace {
     drag_route_identity: WorkspaceRouteIdentity, numbered_overview_identity: WorkspaceRouteIdentity,
 }
 impl Workspace {
+/* LAUNCHER_PROJECTION */
+    // This case appends to unlocked containers. Lock-aware insertion is a WM boundary.
+    fn insert_container_at_idx(&mut self, i:usize, c:Container)->usize {
+        assert!(self.containers.entries.iter().all(|c| !c.locked));
+        self.containers.entries.insert(i,c); self.resize_dimensions.insert(i,None); self.focus_container(i); i
+    }
 /* SET_EXPLICIT_LAYOUT */
 /* SET_LAYOUT_BASE */
     fn containers(&self) -> &VecDeque<Container> { self.containers.elements() }
@@ -209,6 +215,31 @@ fn queue(bind: &Bind) { DESKTOP_QUEUE.lock().push((bind.dispatcher.clone(), bind
 mod overview_edit {
     use super::*;
 /* NATIVE_PURE_TESTS */
+
+    #[test]
+    fn launcher_threshold_projection_uses_resulting_display_axes_without_touching_live_state() {
+        let base = Layout::Default(DefaultLayout::Columns);
+        let rows = Layout::Default(DefaultLayout::Rows);
+        let mut w = Workspace {layout:base.clone(), preserve_layout_base:true,
+            layout_source:hypr::display_layout::WorkspaceLayoutSource::DisplayDefault {fallback:base.clone()},
+            layout_rules:vec![(2,rows.clone())], ..Default::default()};
+        w.globals.work_area = Rect {left:0,top:0,right:800,bottom:600};
+        let mut a=Container::default(); a.add_window(Window{hwnd:41});
+        let mut b=Container::default(); b.add_window(Window{hwnd:42});
+        w.add_container_to_back(a);
+        let saved=vec![Some(Rect {right:40,bottom:56,..Default::default()})];
+        w.resize_dimensions=saved.clone();
+        let before=ACTUAL_PLACEMENTS.load(Ordering::SeqCst);
+        let actual=w.project_launcher_tile(&b);
+        // Independent explicit Rows control already on the effective axis.
+        let mut control=w.clone(); control.layout=rows; control.layout_rules.clear();
+        control.insert_container_at_idx(1,b); let expected=control.project_tiles()[1];
+        control.resize_dimensions.fill(None);
+        assert_ne!(expected,control.project_tiles()[1],"must distinguish losing the previously dormant axis");
+        assert_eq!(actual,expected);
+        assert_eq!((w.layout,w.resize_dimensions,w.containers.entries.len(),w.containers.idx),(base,saved,1,0));
+        assert_eq!(ACTUAL_PLACEMENTS.load(Ordering::SeqCst),before);
+    }
 
     #[test]
     fn scoped_resize_constraints_use_scratch_deltas_without_erasing_saved_axes() {

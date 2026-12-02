@@ -7,7 +7,9 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type Result<T> = color_eyre::Result<T>;
-mod eyre { pub type Result<T> = crate::Result<T>; }
+mod eyre { pub type Result<T> = crate::Result<T>; pub(crate) use bail; }
+#[cfg(launcher_placement)]
+static INITIAL_CONFIGURATION_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 trait OptionExt<T> { fn ok_or_eyre(self, message: &'static str) -> Result<T>; }
 impl<T> OptionExt<T> for Option<T> {
     fn ok_or_eyre(self, message: &'static str) -> Result<T> { self.ok_or_else(|| message.to_owned()) }
@@ -70,6 +72,22 @@ struct Workspace {
 impl Workspace {
     WORKSPACE_METHODS
     WORKSPACE_UPDATE_METHODS
+    PARTIAL_PLACEMENTS
+    // Keep historical --source controls on their original update ABI.
+    #[cfg(launcher_placement)]
+    fn update_inner(&mut self, animate: bool, projection: Option<&mut Vec<Option<Rect>>>, preserve_resize: bool, launcher: Option<LauncherTile<'_>>) -> Result<bool> {
+        INITIAL_CONFIG_CHECK
+        if let Some(target) = launcher {
+            assert!(!animate && projection.is_none() && !preserve_resize);
+            assert_eq!((target.hwnd, target.owner), (17, (19, 23)));
+            if !(target.consent)() { return Err("stale launcher owner".into()); }
+        } else if projection.is_some() { assert!(!animate && !preserve_resize); }
+        else { assert!(animate); }
+        self.apply_layout_rules();
+        if preserve_resize { self.layout_retiles += 1; fixture_display_placement(self)?; }
+        Ok(true)
+    }
+    #[cfg(not(launcher_placement))]
     fn update_inner(&mut self, _: bool, _: Option<&mut Vec<Option<Rect>>>, preserve_resize: bool) -> Result<()> {
         self.apply_layout_rules();
         if preserve_resize { self.layout_retiles += 1; fixture_display_placement(self)?; }

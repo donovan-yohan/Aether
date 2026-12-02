@@ -52,6 +52,12 @@ PageScroll {
 
     Loader {
         width: parent.width
+        active: page.pieceId === "launcher"
+        sourceComponent: LauncherOpenSection {}
+    }
+
+    Loader {
+        width: parent.width
         active: page.pieceId === "wallpaper" && Cae.Wallpapers.windowsSyncAvailable
         sourceComponent: WindowsBackgroundsSection {}
     }

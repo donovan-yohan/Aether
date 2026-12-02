@@ -32,6 +32,14 @@ Searcher {
             entry.execute();
     }
 
+    function openNotice(result: string, here: bool): void {
+        const alternative = here ? " Choose Open for the app’s own launch behavior." : " Choose Run normally for the app’s own launch behavior.";
+        const message = result === "unconfirmed" ? "Windows may already have acted. Check the app before trying again."
+            : result === "changed" ? "The launch location or foreground changed. Nothing else was requested." + (here ? alternative : "")
+            : "No eligible window could be opened or focused for this action." + alternative;
+        Toaster.toast(here ? "Open here" : "Launcher", message, "open_in_new");
+    }
+
     function temporaryWorkspaceNotice(result: string): void {
         const retry = "Use Run normally in the app’s actions.";
         const message = result === "already-running" ? "An app with this executable is already running. " + retry
@@ -45,6 +53,12 @@ Searcher {
 
     Connections {
         target: Win.AppActions
+        function onLauncherOpenFinished(entryId, result, here): void {
+            if (["launched", "started", "visited"].includes(result))
+                appDb.incrementFrequency(entryId);
+            else if (result === "unconfirmed")
+                root.openNotice(result, here);
+        }
         function onTemporaryWorkspaceFinished(entryId, result): void {
             if (result === "launched")
                 appDb.incrementFrequency(entryId);

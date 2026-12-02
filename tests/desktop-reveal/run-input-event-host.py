@@ -124,7 +124,7 @@ fixture = here.with_name('input-event-fixture.rs').read_text()
 parts = {'SHOW_MAPPING': show, 'MONITOR_FOLLOW': monitor_follow, 'RECONCILE': reconcile,
          'DUPLICATE_GUARD': duplicates, 'KEYBOARD': keyboard, 'OBSERVATION': observation,
          'CONSUMER_HELPERS': helper, 'ACTIVATION_SCOPE': scope, 'RESOLVE': resolve,
-         'NEEDS': needs, 'PERFORM': item(consume, '    fn perform_reconciliation('),
+         'NEEDS': needs, 'PERFORM': item(consume, '    pub(crate) fn perform_reconciliation(' if '    pub(crate) fn perform_reconciliation(' in consume else '    fn perform_reconciliation('),
          'SUBSCRIBER_MAP': subscriber, 'REVEAL': real_reveal + '\n' + setup_mode,
          'FOREGROUND': f'#[path = {focus_path}] mod desktop_foreground;', 'PREDECESSOR': compatibility,
          'LANE': f'#[path = {lane_path}] mod placement_lane;', 'PRESENTATION_API': presentation_api,

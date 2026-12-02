@@ -32,6 +32,11 @@ with tempfile.TemporaryDirectory(prefix='aether-overview-motion-') as scratch:
     (stage / 'hypr').mkdir()
     (stage / 'conf.rs').rename(stage / 'hypr/conf.rs')
     program = (Path(__file__).with_name('loop-fixture.rs')).read_text(encoding='utf-8')
+    # Motion uses the real config parser, not display layout resolution. Import
+    # just its production key prefix without a dependency on komorebi-core.
+    if 'super::display_layout::PREFIX' in (stage/'hypr/conf.rs').read_text():
+        prefix, = re.findall(r'^pub\(super\) const PREFIX: .*?;$', (SRC/'hypr/display_layout.rs').read_text(), re.M)
+        program = program.replace('mod hypr {', 'mod hypr {\n    mod display_layout { '+prefix+' }', 1)
     functions = '\n'.join(function(looks, name) for name in ('builtin_bezier', 'bezier', 'leaf', 'duration', 'resolve_overview_motion')
                           if re.search(rf'(?m)^fn {name}\b', looks))
     functions = functions.replace('super::conf::Animation', 'conf::Animation')
