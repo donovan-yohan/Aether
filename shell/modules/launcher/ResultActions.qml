@@ -59,12 +59,13 @@ QtObject {
 
     function appActions(entry, activate, runNormally) {
         const temporary = Apps.usesTemporaryWorkspace(entry);
-        const rows = [choice(temporary ? "Run in temporary workspace" : "Open", "play_arrow", Qt.Key_Return, activate)];
+        const rows = [choice(temporary ? "Run in temporary workspace" : "Use opening default", "play_arrow", Qt.Key_Return, activate)];
         const id = entry.id;
-        if (temporary)
-            rows.push(choice("Open", "play_arrow", 0, () => root.openApp(entry, false)));
+        rows.push(choice("Open", "play_arrow", 0, () => runNormally(entry)));
         if (!entry.runInTerminal)
-            rows.push(choice("Open here", "open_in_new", 0, () => root.openApp(entry, true)));
+            rows.push(choice("Open here", "open_in_new", 0, () => root.openApp(entry, "here")));
+        if (!entry.runInTerminal)
+            rows.push(choice("Go to existing", "switch_access_shortcut", 0, () => root.openApp(entry, "visit")));
         if (!entry.runInTerminal || temporary)
             rows.push(choice("Run normally", "play_arrow", 0, () => runNormally(entry)));
         if (id && (temporary || (!entry.runInTerminal && Win.AppActions.temporaryWorkspaceCandidate(id)))) {

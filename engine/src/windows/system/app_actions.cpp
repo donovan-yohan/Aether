@@ -381,8 +381,8 @@ bool AppActions::launchInTemporaryWorkspace(const QString& entryId, QuickshellSc
 	return true;
 }
 
-bool AppActions::openLauncherApp(const QString& entryId, QuickshellScreenInfo* screen, QWindow* launcher, bool here,
-                                 bool closedHere, bool multiNewHere, bool singleVisit) {
+bool AppActions::openLauncherApp(const QString& entryId, QuickshellScreenInfo* screen, QWindow* launcher, const QString& mode,
+	                                 const QString& closed, const QString& multi, const QString& single) {
 	if (temporaryLaunchPending) return false;
 	const auto monitor = temporaryAppLaunch::selectedMonitor(screen);
 	const auto source = WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId);
@@ -391,21 +391,34 @@ bool AppActions::openLauncherApp(const QString& entryId, QuickshellScreenInfo* s
 	if (!monitor.handle || !launcher || !launcher->isVisible() || !foreground
 	    || reinterpret_cast<HWND>(launcher->winId()) != foreground || launcher->screen() != screen->screen
 	    || !GetWindowThreadProcessId(foreground, &pid)
-	    || pid != GetCurrentProcessId() || !temporaryAppLaunch::candidate(source)) return false;
+	    || pid != GetCurrentProcessId() || (mode != "default" && mode != "here" && mode != "visit")) return false;
 	auto options = std::shared_ptr<temporaryAppLaunch::OpenOptions>(new temporaryAppLaunch::OpenOptions {
-	    here, closedHere, multiNewHere, singleVisit, reinterpret_cast<quintptr>(foreground)});
+	    mode, closed, multi, single, reinterpret_cast<quintptr>(foreground)});
+	auto entry = QPointer<DesktopEntry>(DesktopEntryManager::instance()->byId(entryId));
+	if (!entry) return false;
 	openOptions = options;
 	openEntry = entryId;
 	temporaryLaunchPending = true;
-	temporaryLaunchWorker.start([self = QPointer<AppActions>(this), entryId, source, monitor, options]() {
+	temporaryLaunchWorker.start([self = QPointer<AppActions>(this), entryId, source, monitor, options, entry]() {
 		const auto result = temporaryAppLaunch::launch(entryId, source, monitor, options.get());
 		if (!self) return;
-		QMetaObject::invokeMethod(self.data(), [self, entryId, result, options]() {
+		QMetaObject::invokeMethod(self.data(), [self, entryId, result, options, source, monitor, entry]() {
 			if (!self) return;
 			self->openOptions.reset();
 			self->openEntry.clear();
 			self->temporaryLaunchPending = false;
-			emit self->launcherOpenFinished(entryId, result, options->here);
+			auto outcome = result;
+			// Ordinary is a *pre-dispatch decision*, never recovery from a lost acknowledgement.
+			if (result == "ordinary") {
+				outcome = "changed";
+				if (entry && entry == DesktopEntryManager::instance()->byId(entryId)
+				    && WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId) == source
+				    && temporaryAppLaunch::ordinaryStillCurrent(monitor, *options)) {
+					entry->execute();
+					outcome = "started";
+				}
+			}
+			emit self->launcherOpenFinished(entryId, outcome, options->mode == "here");
 		}, Qt::QueuedConnection);
 	});
 	return true;

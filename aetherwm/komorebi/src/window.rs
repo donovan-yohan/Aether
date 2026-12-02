@@ -812,6 +812,11 @@ impl Window {
             .then_some(owner)
     }
 
+    pub(crate) fn launcher_owns_hidden_window(self, owner: (u32, u32)) -> bool {
+        HIDDEN_HWNDS.lock().contains(&self.hwnd) && !DESKTOP_HIDDEN.lock().contains_key(&self.hwnd)
+            && WindowsApi::window_thread_process_id(self.hwnd) == owner
+    }
+
     pub(crate) fn restore_for_workspace_owner(self, owner: (u32, u32)) {
         // The asynchronous border lookup does not carry this HWND's original owner.
         self.restore_visibility_for_owner(false, true, None, false, None, Some(owner));

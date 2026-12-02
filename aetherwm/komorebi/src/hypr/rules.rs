@@ -289,6 +289,19 @@ fn class_candidates(window: Window) -> Vec<String> {
     out
 }
 
+/// A launcher move must not override either rules engine's placement decision.
+pub(super) fn launcher_allows_transfer(window: Window) -> bool {
+    let (Ok(title), Ok(exe), Ok(class), Ok(path)) = (window.title(), window.exe(), window.class(), window.path()) else { return false; };
+    let stem = exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(&exe);
+    if effects_for(&[stem.to_lowercase(), stem.to_string(), class.clone()], &title).iter().any(|effect| !is_passive(effect)) {
+        return false;
+    }
+    let rules = crate::WORKSPACE_MATCHING_RULES.lock();
+    let regex = crate::REGEX_IDENTIFIERS.lock();
+    !rules.iter().any(|rule| crate::window::should_act(&title, &exe, &class, &path,
+        std::slice::from_ref(&rule.matching_rule), &regex).is_some())
+}
+
 /// Aether: a window's own animation rules (Hyprland's `windowrule = noanim` / `animation <style>`, plus Aether's
 /// `animspeed <x>`: x times faster opening / closing for that app, eg. 2 = twice as fast, 0.5 = half)
 #[derive(Debug, Clone, Default, PartialEq)]

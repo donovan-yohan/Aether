@@ -21,6 +21,9 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
     out = Path(private)
     src = (engine / 'temporary_app_launch.cpp').read_text()
     client = (fixtures / 'open-client.cpp').read_text().replace('\n// ADAPTER\n', '\n'+region(src, 'using launcherOpen::Action;', '// Retain query')+'\n').replace('\n// TRANSMITTER\n', '\n'+region(src, 'QString launch(', '\n} // namespace')+'\n')
+    gui = (engine/'app_actions.cpp').read_text()
+    client = client.replace('// GUI_COMPLETION', region(gui,'auto outcome = result;', 'emit self->launcherOpenFinished'))
+    client = client.replace('// CURRENT', region(src,'bool ordinaryStillCurrent(', 'bool candidate('))
     (out/'client.cpp').write_text(client)
     sp.run(['c++','-std=c++20',f'-F{lib}',f'-I{lib}/QtCore.framework/Headers',f'-I{engine}',str(out/'client.cpp'),'-framework','QtCore',f'-Wl,-rpath,{lib}','-o',str(out/'client')],check=True)
     server = (fixtures/'open-server.rs').read_text()
@@ -31,22 +34,30 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
     cases = {
         # client result, creates, releases, WM resumes, reconciliations, destination
         'cold': ('launched',1,1,1,0,'Some((1, 1))'),
-        'cold-normal': ('started',1,1,1,0,'Some((0, 0))'),
+        **{f'unknown-{v}': ('ordinary',0,0,0,0,'None') for v in ['cancelled','entrychanged','sourcechanged','lostmonitor','expired']},
+        'cold-normal': ('ordinary',0,0,0,0,'None'),
         'cold-here-normal': ('launched',1,1,1,0,'Some((1, 1))'),
         'multi': ('launched',1,1,1,0,'Some((1, 1))'),
         'multi-visit': ('visited',0,1,0,1,'None'),
         'multi-here-visit': ('launched',1,1,1,0,'Some((1, 1))'),
+        **{name: ('unsupported',0,0,0,0,'None') for name in ['single-tray-here','single-here-secondpid']},
         'single': ('visited',0,1,0,1,'None'),
-        'single-stay': ('stay',0,0,0,0,'None'),
-        'single-here-stay': ('unsupported',0,0,0,0,'None'),
+        **{name: ('ordinary',0,0,0,0,'None') for name in ['multi-normal','single-normal','cold-unknown','unknown-default']},
+        **{name: ('visited',0,1,0,0,'None') for name in ['single-here-xfer','single-bring-xfer','single-cross-here-xfer','single-cross-deferred-here-xfer','single-cross-float-here-xfer']},
+        'single-here-xfer-loss': ('unconfirmed',0,1,0,0,'None'),
+        'single-here-xfer-lateclick': ('unconfirmed',0,1,0,0,'None'),
+        **{name: ('unconfirmed',0,1,0,0,'None') for name in ['single-cross-here-xfer-unsettled','single-cross-deferred-newinput-here-xfer']},
+        'single-here-xfer-denied': ('unconfirmed',0,1,0,0,'None'),
+        **{f'single-here-{why}': ('unsupported',0,1,0,0,'None') for why in ['stack','owner','rule','unownedhide']},
+        **{f'single-here-{why}': ('changed',0,1,0,0,'None') for why in ['foreground','navigate','unplug','retire','replace','ambiguous','canvas']},
+        'single-namedvisit': ('visited',0,1,0,1,'None'),
+        'cold-namedvisit': ('unsupported',0,0,0,0,'None'),
         'single-alreadyhere': ('visited',0,1,0,0,'None'),
         'single-alreadyhere-ambiguous': ('changed',0,1,0,0,'None'),
         'unknown-alreadyhere': ('visited',0,1,0,0,'None'),
         'cold-unreadable': ('unsupported',0,0,0,0,'None'),
-        'unknown-stay': ('visited',0,1,0,1,'None'),
         'unknown-here': ('unsupported',0,0,0,0,'None'),
         'cold-unknown-here': ('unsupported',0,0,0,0,'None'),
-        'cold-unknown': ('launched',1,1,1,0,'Some((1, 1))'),
         'cold-race': ('changed',1,0,0,0,'None'),
         'multi-rule': ('unconfirmed',1,1,1,0,'Some((0, 0))'),
         'multi-loss': ('unconfirmed',1,1,1,0,'Some((1, 1))'),
@@ -68,10 +79,17 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         c,s=client.stderr.read().decode(),server.stderr.read().decode()
         assert client.returncode==server.returncode==0,(case,c,s)
         assert f'result={result} creates={creates} released={grants}' in c,(case,c,s)
+        invalid = any(v in case for v in ['cancelled','entrychanged','sourcechanged','lostmonitor','expired'])
+        ordinary = int(result=='ordinary' and not invalid)
+        outcome = ('started' if ordinary else 'changed') if result=='ordinary' else result
+        assert f'outcome={outcome} ordinary={ordinary}' in c,(case,c,s)
         assert f'starts={resumes} visits={visits}' in s and f'child={dest}' in s,(case,c,s)
         if case=='multi-canvas': assert 'current=0:1' in s, (case,c,s)
         if visits: assert 'current=1:0' in s and 'foreground=11' in s,(case,c,s)
-        if 'alreadyhere' in case and result=='visited': assert 'current=0:1' in s and 'foreground=11' in s,(case,c,s)
+        if 'xfer' in case and (result=='visited' or 'loss' in case): assert 'current=1:1' in s and 'foreground=11' in s,(case,c,s)
+        if 'lateclick' in case: assert 'foreground=99' in s,(case,c,s)
+        if any(v in case for v in ['denied','unsettled','newinput']): assert 'foreground=21' in s,(case,c,s)
+        if 'alreadyhere' in case and result=='visited': assert 'current=1:1' in s and 'foreground=11' in s,(case,c,s)
         if 'ambiguous' in case: assert 'current=0:1' in s and 'foreground=21' in s,(case,c,s)
         if result=='launched' and 'unknown' not in case: assert ' -multiInst -nosession' in c,(case,c)
         if 'unknown' in case or case=='cold-normal': assert '-multiInst' not in c,(case,c)

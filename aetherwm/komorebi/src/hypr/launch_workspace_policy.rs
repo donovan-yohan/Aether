@@ -71,7 +71,7 @@ pub(super) fn request(line: &str) -> Option<Request> {
     request_fields(line.strip_prefix(REQUEST_PREFIX)?)
 }
 
-pub(crate) const OPEN_PREFIX: &str = "aether-open-v1 ";
+pub(crate) const OPEN_PREFIX: &str = "aether-open-v2 ";
 pub(super) fn open_request(line: &str) -> Option<(isize, Request)> {
     let (foreground, rest) = line.strip_prefix(OPEN_PREFIX)?.split_once(' ')?;
     Some((positive_handle(foreground)?, request_fields(rest)?))

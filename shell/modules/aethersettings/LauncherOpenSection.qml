@@ -2,26 +2,31 @@ import QtQuick
 import Caelestia.Config
 
 Column {
+    function resetChoices(): void {
+        for (const key of ["closedAction", "multiWindowAction", "singleInstanceAction"])
+            GlobalConfig.launcher.resetOption(key);
+    }
     SectionTitle {
         text: "Opening apps"
-        sub: "Enter or click an app in the Caelestia launcher. Open here applies only to one launch."
+        sub: "Enter or click uses these defaults. Open uses the app’s own behavior. Open here brings a verified single window here."
     }
     SegRow {
         label: "Closed app"
-        options: [{ value: "here", label: "Open here" }, { value: "normal", label: "Normal placement" }]
-        current: GlobalConfig.launcher.openClosedHere ? "here" : "normal"
-        onChosen: v => GlobalConfig.launcher.openClosedHere = v === "here"
+        options: [{ value: "here", label: "Open here" }, { value: "open", label: "Open" }]
+        current: GlobalConfig.launcher.closedAction
+        onChosen: v => GlobalConfig.launcher.closedAction = v
     }
     SegRow {
         label: "Running multi-window app"
-        options: [{ value: "new", label: "New here" }, { value: "visit", label: "Visit existing" }]
-        current: GlobalConfig.launcher.openMultiNewHere ? "new" : "visit"
-        onChosen: v => GlobalConfig.launcher.openMultiNewHere = v === "new"
+        options: [{ value: "here", label: "Open here" }, { value: "open", label: "Open" }, { value: "visit", label: "Go to existing" }]
+        current: GlobalConfig.launcher.multiWindowAction
+        onChosen: v => GlobalConfig.launcher.multiWindowAction = v
     }
     SegRow {
         label: "Running single-instance app"
-        options: [{ value: "visit", label: "Visit existing" }, { value: "stay", label: "Stay and notify" }]
-        current: GlobalConfig.launcher.openSingleVisit ? "visit" : "stay"
-        onChosen: v => GlobalConfig.launcher.openSingleVisit = v === "visit"
+        options: [{ value: "visit", label: "Go to existing" }, { value: "open", label: "Open" }, { value: "here", label: "Open here" }]
+        current: GlobalConfig.launcher.singleInstanceAction
+        onChosen: v => GlobalConfig.launcher.singleInstanceAction = v
     }
+    Btn { objectName: "resetOpeningDefaults"; text: "Reset opening defaults"; onClicked: parent.resetChoices() }
 }

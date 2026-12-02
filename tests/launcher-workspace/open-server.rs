@@ -44,6 +44,11 @@ mod special {
         false
     }
 }
+mod rules {
+    pub fn launcher_allows_transfer(_: super::Window) -> bool {
+        !super::case().contains("rule")
+    }
+}
 mod quit {
     pub fn requested() -> bool {
         false
@@ -61,7 +66,26 @@ mod window {
     }
 }
 use window::Window;
+mod workspace {
+    #[derive(Default)]
+    pub enum WorkspaceLayer {
+        #[default]
+        Tiling,
+        Floating,
+    }
+}
 impl Window {
+    fn launcher_owns_hidden_window(self, owner: (u32, u32)) -> bool {
+        !case().contains("unownedhide") && owner == WindowsApi::window_thread_process_id(self.hwnd)
+    }
+    fn restore_for_workspace_owner(self, owner: (u32, u32)) {
+        assert_eq!(owner, WindowsApi::window_thread_process_id(self.hwnd));
+    }
+    fn move_to_area(&mut self, from: &usize, to: &usize) -> Result<(), ()> {
+        assert_eq!(PHYSICAL.load(SeqCst), *from as isize);
+        PHYSICAL.store(*to as isize, SeqCst);
+        Ok(())
+    }
     fn visible_workspace_owner(self) -> Option<(u32, u32)> {
         Some(WindowsApi::window_thread_process_id(self.hwnd))
     }
@@ -73,13 +97,51 @@ impl Window {
         Ok(())
     }
 }
+static PHYSICAL: AtomicIsize = AtomicIsize::new(2);
+static INPUT: AtomicU64 = AtomicU64::new(41);
+fn exact_window_monitor(h: isize) -> isize {
+    if h == 11 { PHYSICAL.load(SeqCst) } else { 2 }
+}
+fn publish_launcher_membership(_: &WindowManager) {}
 struct WindowsApi;
 impl WindowsApi {
+    fn launcher_input_tick() -> Option<u32> {
+        Some(INPUT.load(SeqCst) as u32)
+    }
     fn window_thread_process_id(h: isize) -> (u32, u32) {
         (if h == 12 { 11 } else { h as u32 }, 1)
     }
+    fn activate_launcher_window(h: isize, eligible: impl Fn() -> bool) -> bool {
+        if !eligible() {
+            return false;
+        }
+        if case().contains("lateclick") {
+            FG.store(99, SeqCst);
+        }
+        if !eligible() || case().contains("denied") {
+            return false;
+        }
+        FG.store(h, SeqCst);
+        true
+    }
     fn monitor_from_window(_: isize) -> isize {
         2
+    }
+}
+struct Container {
+    locked: bool,
+    wins: Vec<Window>,
+}
+impl Container {
+    fn windows(&self) -> &Vec<Window> {
+        &self.wins
+    }
+}
+#[derive(Default)]
+struct Reveal;
+impl Reveal {
+    fn is_active(&self) -> bool {
+        false
     }
 }
 #[derive(Default)]
@@ -87,18 +149,79 @@ struct Ws {
     launch_identity: WorkspaceRouteIdentity,
     drag_route_identity: WorkspaceRouteIdentity,
     members: Vec<Window>,
+    tiles: Vec<Container>,
+    floats: std::collections::VecDeque<Window>,
+    focus: usize,
+    tile: bool,
+    monocle_container: Option<()>,
+    maximized_window: Option<()>,
+    preselected_container_idx: Option<usize>,
+    layer: workspace::WorkspaceLayer,
 }
 impl Ws {
+    fn containers(&self) -> &Vec<Container> {
+        &self.tiles
+    }
+    fn floating_windows(&self) -> &std::collections::VecDeque<Window> {
+        &self.floats
+    }
+    fn floating_windows_mut(&mut self) -> &mut std::collections::VecDeque<Window> {
+        &mut self.floats
+    }
+    fn container_idx_for_window(&self, h: isize) -> Option<usize> {
+        self.tiles
+            .iter()
+            .position(|c| c.wins.iter().any(|w| w.hwnd == h))
+    }
+    fn focused_container_idx(&self) -> usize {
+        self.focus
+    }
+    fn focus_container(&mut self, i: usize) {
+        self.focus = i;
+    }
+    fn remove_container_by_idx(&mut self, i: usize) -> Option<Container> {
+        Some(self.tiles.remove(i))
+    }
+    fn insert_container_at_idx(&mut self, i: usize, c: Container) {
+        self.tiles.insert(i, c);
+        self.focus = i;
+    }
+    fn update_overview_tiles(&mut self) -> Result<(), ()> {
+        if self.container_idx_for_window(11).is_some() {
+            if case().contains("unsettled") {
+                return Ok(());
+            }
+            if case().contains("deferred") {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(45));
+                    if case().contains("newinput") {
+                        INPUT.fetch_add(1, SeqCst);
+                    }
+                    PHYSICAL.store(2, SeqCst);
+                });
+            } else {
+                PHYSICAL.store(2, SeqCst);
+            }
+        }
+        Ok(())
+    }
     fn member_windows(&self) -> impl Iterator<Item = Window> + '_ {
-        self.members.iter().copied()
+        self.members
+            .iter()
+            .chain(&self.floats)
+            .chain(self.tiles.iter().flat_map(|c| &c.wins))
+            .copied()
     }
 }
 struct Monitor {
+    desktop_reveal: Reveal,
+    work_area_size: usize,
     id: isize,
     sel: usize,
     ws: Vec<Ws>,
 }
 impl Monitor {
+    fn update_workspace_globals(&mut self, _: usize, _: usize) {}
     fn focused_workspace_idx(&self) -> usize {
         self.sel
     }
@@ -110,12 +233,27 @@ impl Monitor {
     }
 }
 struct WindowManager {
+    desktop_presentation_owners: Option<HashMap<isize, (u32, u32)>>,
+    work_area_offset: usize,
     is_paused: bool,
     known_hwnds: HashMap<isize, (usize, usize)>,
     ms: Vec<Monitor>,
     sel: usize,
 }
 impl WindowManager {
+    fn update_known_hwnds(&mut self) {
+        self.known_hwnds.clear();
+        for (i, m) in self.ms.iter().enumerate() {
+            for (j, ws) in m.ws.iter().enumerate() {
+                for w in ws.member_windows() {
+                    self.known_hwnds.insert(w.hwnd, (i, j));
+                }
+            }
+        }
+    }
+    fn update_focused_workspace_by_monitor_idx(&mut self, _: usize) -> Result<(), ()> {
+        Ok(())
+    }
     fn monitors(&self) -> &Vec<Monitor> {
         &self.ms
     }
@@ -193,7 +331,7 @@ fn foreground_witness() -> Option<F> {
     let h = FG.load(SeqCst);
     Some(F {
         hwnd: HWND(h),
-        monitor: 2,
+        monitor: exact_window_monitor(h),
         owner: (h as u32, 1),
     })
 }
@@ -240,7 +378,7 @@ fn placed_window(w: &WindowManager, t: Location, d: &str, p: u32) -> Option<isiz
         .then_some(p as isize)
 }
 fn reply(_: u32, s: &str) -> bool {
-    if case().contains("loss") && s == "launched\n" {
+    if case().contains("loss") && matches!(s, "launched\n" | "visited\n") {
         return false;
     }
     print!("{s}");
@@ -289,17 +427,48 @@ mod host {
         let mut ms: Vec<_> = (1..=2)
             .map(|id| Monitor {
                 id,
+                desktop_reveal: Reveal,
+                work_area_size: id as usize,
                 sel: (id == 2) as usize,
                 ws: vec![Ws::default(), Ws::default()],
             })
             .collect();
         let prior = if case().contains("alreadyhere") {
             (1, 1)
+        } else if case().contains("cross") {
+            (0, 0)
         } else {
             (1, 0)
         };
-        ms[1].ws[prior.1].members.push(Window::from(11));
-        let s = receive_line(0, Instant::now()).unwrap();
+        for m in &mut ms {
+            for w in &mut m.ws {
+                w.tile = true;
+            }
+        }
+        PHYSICAL.store((prior.0 + 1) as isize, SeqCst);
+        let group = |h| Container {
+            locked: false,
+            wins: vec![Window::from(h)],
+        };
+        let src = &mut ms[prior.0].ws[prior.1];
+        src.tiles.push(group(81));
+        if case().contains("float") {
+            src.floats.push_back(Window::from(11));
+        } else {
+            let mut tile = group(if case().contains("tray") { 84 } else { 11 });
+            if case().contains("stack") {
+                tile.wins.push(Window::from(83));
+            }
+            src.tiles.push(tile);
+        }
+        ms[1].ws[1].tiles.push(group(82));
+        let s = receive_line(0, Instant::now());
+        if s.is_none() {
+            assert!(case().contains("unknown"));
+            eprintln!("starts=0 visits=0 child=None no-wire");
+            return;
+        }
+        let s = s.unwrap();
         let (fg, req) = policy::open_request(&s).expect("shipping client header");
         assert_eq!(
             (fg, req.monitor, req.click_tick, req.job, req.done),
@@ -310,10 +479,20 @@ mod host {
         let origin = location(&ms[1], 1).unwrap();
         let wm = Arc::new(Mutex::new(WindowManager {
             is_paused: false,
+            work_area_offset: 0,
+            desktop_presentation_owners: Some(HashMap::from([(
+                11,
+                if case().contains("owner") {
+                    (31, 1)
+                } else {
+                    (11, 1)
+                },
+            )])),
             known_hwnds: HashMap::from([(11, prior)]),
             ms,
             sel: 0,
         }));
+        wm.lock().update_known_hwnds();
         WM.set(wm.clone()).ok().unwrap();
         reply(0, "observed\n");
         open::serve(
@@ -338,7 +517,27 @@ mod host {
             }
         }
         let w = wm.lock();
-        assert_eq!(w.known_hwnds[&11], prior);
+        let moved = case().contains("xfer");
+        let expected = if moved { (1, 1) } else { prior };
+        assert_eq!(
+            w.known_hwnds.get(&11).copied(),
+            (!case().contains("tray")).then_some(expected)
+        );
+        assert_eq!(w.known_hwnds[&81], prior);
+        assert_eq!(w.known_hwnds[&82], (1, 1));
+        if case().contains("stack") {
+            assert_eq!(w.known_hwnds[&83], prior);
+        }
+        for (i, m) in w.ms.iter().enumerate() {
+            for (j, ws) in m.ws.iter().enumerate() {
+                for (h, pair) in [(11, expected), (81, prior), (82, (1, 1))] {
+                    assert_eq!(
+                        ws.member_windows().filter(|v| v.hwnd == h).count(),
+                        usize::from(pair == (i, j) && !(h == 11 && case().contains("tray")))
+                    );
+                }
+            }
+        }
         assert_eq!(w.ms[1].ws.len(), 2);
         assert!(!open::owns_placement(&w, 40));
         eprintln!(

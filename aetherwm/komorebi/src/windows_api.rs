@@ -1288,6 +1288,20 @@ impl WindowsApi {
         unsafe { GetForegroundWindow() }.process()
     }
 
+    pub(crate) fn launcher_input_tick() -> Option<u32> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut input = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        unsafe { GetLastInputInfo(&mut input) }.as_bool().then_some(input.dwTime)
+    }
+
+    // One foreground attempt only. No posted SWP_SHOWWINDOW and no later focus worker.
+    pub(crate) fn activate_launcher_window(hwnd: isize, eligible: impl Fn() -> bool) -> bool {
+        if !eligible() { return false; }
+        crate::hypr::special::ordinary_focus_requested();
+        Self::unlock_foreground();
+        eligible() && unsafe { SetForegroundWindow(HWND(as_ptr!(hwnd))) }.as_bool()
+    }
+
     pub fn raise_and_focus_window(hwnd: isize) -> eyre::Result<()> {
         crate::hypr::special::ordinary_focus_requested();
         Self::unlock_foreground();

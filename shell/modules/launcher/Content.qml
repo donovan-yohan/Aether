@@ -31,15 +31,15 @@ Item {
     // Keep the invoking surface alive until the WM has captured and consumed its route.
     property string openPending: ""
 
-    function openApp(entry, here): void {
+    function openApp(entry, mode): void {
         if (openPending || !screenState.launcher)
             return;
         const cfg = GlobalConfig.launcher;
-        if (Win.AppActions.openLauncherApp(entry.id, screen, root.Window.window, here, cfg.openClosedHere,
-                                           cfg.openMultiNewHere, cfg.openSingleVisit))
+        if (Win.AppActions.openLauncherApp(entry.id, screen, root.Window.window, mode, cfg.closedAction,
+                                           cfg.multiWindowAction, cfg.singleInstanceAction))
             openPending = entry.id;
         else
-            Apps.openNotice("unavailable", here);
+            Apps.openNotice("unavailable", mode === "here");
     }
 
     Connections {
@@ -71,7 +71,7 @@ Item {
             screenState.launcher = false;
             Apps.launch(entry, targetScreen, false);
         } else if (!normally && !entry.runInTerminal) {
-            openApp(entry, false);
+            openApp(entry, "default");
         } else {
             Apps.launch(entry, screen, normally);
             screenState.launcher = false;
@@ -134,7 +134,7 @@ Item {
     ResultActions {
         id: actions
 
-        openApp: (entry, here) => root.openApp(entry, here)
+        openApp: (entry, mode) => root.openApp(entry, mode)
         closeLauncher: () => root.screenState.launcher = false
     }
 

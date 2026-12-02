@@ -4,6 +4,8 @@ import QtQuick
 import QtQuick.Layouts
 import Caelestia.Config
 import Caelestia.I18n
+import qs.components
+import qs.components.controls
 import qs.modules.nexus.common
 
 PageBase {
@@ -118,27 +120,38 @@ PageBase {
 
         SectionHeader { text: Tr.tr("Opening apps") }
 
-        ToggleRow {
-            first: true
-            text: Tr.tr("Closed apps: open here")
-            subtext: Tr.tr("Off: use normal window placement.")
-            checked: GlobalConfig.launcher.openClosedHere
-            onToggled: GlobalConfig.launcher.openClosedHere = checked
+        SelectRow {
+            id: closedActionRow
+            label: Tr.tr("Closed app")
+            menuItems: [MenuItem { text: Tr.tr("Open here"); value: "here" }, MenuItem { text: Tr.tr("Open"); value: "open" }]
+            active: menuItems.find(i => i.value === GlobalConfig.launcher.closedAction) ?? menuItems[0]
+            onSelected: item => GlobalConfig.launcher.closedAction = item.value
         }
 
-        ToggleRow {
-            text: Tr.tr("Running multi-window apps: new window here")
-            subtext: Tr.tr("Off: visit an existing window.")
-            checked: GlobalConfig.launcher.openMultiNewHere
-            onToggled: GlobalConfig.launcher.openMultiNewHere = checked
+        SelectRow {
+            id: multiWindowActionRow
+            label: Tr.tr("Running multi-window app")
+            menuItems: [MenuItem { text: Tr.tr("Open here"); value: "here" }, MenuItem { text: Tr.tr("Open"); value: "open" }, MenuItem { text: Tr.tr("Go to existing"); value: "visit" }]
+            active: menuItems.find(i => i.value === GlobalConfig.launcher.multiWindowAction) ?? menuItems[0]
+            onSelected: item => GlobalConfig.launcher.multiWindowAction = item.value
         }
 
-        ToggleRow {
+        SelectRow {
+            id: singleInstanceActionRow
+            label: Tr.tr("Running single-instance app")
+            menuItems: [MenuItem { text: Tr.tr("Go to existing"); value: "visit" }, MenuItem { text: Tr.tr("Open"); value: "open" }, MenuItem { text: Tr.tr("Open here"); value: "here" }]
+            active: menuItems.find(i => i.value === GlobalConfig.launcher.singleInstanceAction) ?? menuItems[0]
+            onSelected: item => GlobalConfig.launcher.singleInstanceAction = item.value
+        }
+
+        RowButton {
             last: true
-            text: Tr.tr("Running single-instance apps: visit existing")
-            subtext: Tr.tr("Off: stay here and show a notice.")
-            checked: GlobalConfig.launcher.openSingleVisit
-            onToggled: GlobalConfig.launcher.openSingleVisit = checked
+            icon: "restart_alt"
+            text: Tr.tr("Reset opening defaults")
+            onClicked: {
+                for (const key of ["closedAction", "multiWindowAction", "singleInstanceAction"])
+                    GlobalConfig.launcher.resetOption(key);
+            }
         }
 
         // Fuzzy search

@@ -21,15 +21,13 @@ struct Monitor {
 };
 
 struct OpenOptions {
-    bool here;
-    bool closedHere;
-    bool multiNewHere;
-    bool singleVisit;
+    QString mode, closed, multi, single;
     quintptr foreground;
     std::atomic_bool cancelled {false};
 };
 
 Monitor selectedMonitor(QuickshellScreenInfo* screen);
+bool ordinaryStillCurrent(const Monitor& monitor, const OpenOptions& options);
 bool candidate(const QPair<QString, QString>& source);
 QString launch(const QString& entryId, const QPair<QString, QString>& source, const Monitor& monitor,
                const OpenOptions* open = nullptr);

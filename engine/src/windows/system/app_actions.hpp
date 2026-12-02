@@ -37,8 +37,8 @@ public:
 	Q_INVOKABLE QVariantMap info(const QString& entryId);
 	Q_INVOKABLE bool temporaryWorkspaceCandidate(const QString& entryId) const;
 	Q_INVOKABLE bool launchInTemporaryWorkspace(const QString& entryId, QuickshellScreenInfo* screen);
-	Q_INVOKABLE bool openLauncherApp(const QString& entryId, QuickshellScreenInfo* screen, QWindow* launcher, bool here,
-	                                 bool closedHere, bool multiNewHere, bool singleVisit);
+	Q_INVOKABLE bool openLauncherApp(const QString& entryId, QuickshellScreenInfo* screen, QWindow* launcher, const QString& mode,
+	                                 const QString& closed, const QString& multi, const QString& single);
 	Q_INVOKABLE void cancelLauncherOpen(const QString& entryId);
 	Q_INVOKABLE bool launcherBusy() const { return temporaryLaunchPending; }
 	Q_INVOKABLE bool runAsAdmin(const QString& entryId);

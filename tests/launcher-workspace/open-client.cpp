@@ -35,6 +35,12 @@ QString scenario, image;
 int creates = 0;
 bool released = false;
 using Source = QPair<QString, QString>;
+struct Entry { void execute() { ++ordinaryCalls; } static inline int ordinaryCalls=0; };
+Entry original, replacement;
+struct DesktopEntryManager {
+  static DesktopEntryManager* instance() {static DesktopEntryManager manager; return &manager;}
+  Entry* byId(QString) {return scenario.contains("entrychanged") ? &replacement : &original;}
+};
 struct WindowsDesktopEntryBackend {
   static Source temporaryLaunchSourceForId(QString) { return {image, image}; }
 };
@@ -48,7 +54,8 @@ bool IsProcessInJob(void *, void *, int *in) {
   return true;
 }
 void *GetForegroundWindow() { return reinterpret_cast<void *>(21); }
-bool sameMonitor(const Monitor &) { return true; }
+bool sameMonitor(const Monitor &) { return !scenario.contains("lostmonitor"); }
+quint64 GetTickCount64() {return scenario.contains("expired") ? 9999 : 102;}
 QString requestPipe() { return "private"; }
 struct QLocalSocket {};
 bool openRequest(QLocalSocket &, QString) { return true; }
@@ -86,6 +93,7 @@ bool inventory(QString, std::vector<Handle> &instances, DWORD ignored = 0) {
     return false;
   if (!ignored && !scenario.startsWith("cold"))
     instances.push_back({7});
+  if (!ignored && scenario.contains("secondpid")) instances.push_back({8});
   if (ignored && scenario == "cold-race")
     instances.push_back({7});
   return true;
@@ -105,6 +113,7 @@ QByteArray receive(QLocalSocket &, int) {
   return QByteArray::fromStdString(line + '\n');
 }
 namespace qs::windows::sys::temporaryAppLaunch {
+// CURRENT
 // ADAPTER
 // TRANSMITTER
 }
@@ -116,10 +125,21 @@ int main(int argc, char **argv) {
           : scenario.contains("unknown")
               ? "C:\\Other\\notepad++.exe"
               : "C:\\Program Files\\Notepad++\\notepad++.exe";
-  OpenOptions opts{scenario.contains("here"), !scenario.contains("normal"),
-                   !scenario.contains("visit"), !scenario.contains("stay"), 21};
+  OpenOptions opts{scenario.contains("here") ? "here" : scenario.contains("namedvisit") ? "visit" : "default",
+                   scenario.contains("normal") ? "open" : "here",
+                   scenario.contains("normal") ? "open" : scenario.contains("visit") ? "visit" : "here",
+                   scenario.contains("bring") ? "here" : scenario.contains("normal") ? "open" : "visit", 21};
   Monitor m{2, QStringLiteral("\\\\?\\DISPLAY#2"), 101, {}};
   auto result = launch("entry", {image, image}, m, &opts);
+  auto entry=&original;
+  auto options=&opts;
+  auto monitor=m;
+  auto source=WindowsDesktopEntryBackend::temporaryLaunchSourceForId("entry");
+  if (scenario.contains("sourcechanged")) source.first.clear();
+  if (scenario.contains("cancelled")) opts.cancelled.store(true);
+  const QString entryId="entry";
+// GUI_COMPLETION
+  std::cerr << "outcome=" << outcome.toStdString() << " ordinary=" << Entry::ordinaryCalls << "\n";
   std::cerr << "result=" << result.toStdString() << " creates=" << creates
             << " released=" << released << "\n";
 }

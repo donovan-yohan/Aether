@@ -1,21 +1,21 @@
 #pragma once
+#include <QString>
 
 namespace qs::windows::sys::launcherOpen {
 enum class Capability { Unknown, IndependentWindow, SingleInstance };
-enum class Action { NewHere, NewNormal, DuplicateHere, Visit, FocusOnlyHere, Stay, Refuse };
+enum class Action { Ordinary, NewHere, DuplicateHere, Visit, Bring, FocusOnlyHere, Refuse };
 
-constexpr Action decide(Capability capability, bool running, bool here, bool closedHere,
-                        bool multiNewHere, bool singleVisit) {
-    // An unclassified cold executable can itself be a broker for another image.
-    // Never make that activation as the explicit, location-preserving action.
-    if (!running && here && capability == Capability::Unknown) return Action::Refuse;
-    if (!running) return here || closedHere ? Action::NewHere : Action::NewNormal;
-    if (capability == Capability::IndependentWindow)
-        return here || multiNewHere ? Action::DuplicateHere : Action::Visit;
-    if (here) return Action::FocusOnlyHere;
-    if (capability == Capability::SingleInstance && !singleVisit) return Action::Stay;
-    // Unknown has no duplicate verb. Open can visit a proven running window,
-    // independently of the single-instance preference. Never guess a launch.
-    return Action::Visit;
+inline Action decide(Capability capability, bool running, const QString& mode, const QString& closed,
+                     const QString& multi, const QString& single) {
+    const bool primary = mode == "default";
+    if (primary && capability == Capability::Unknown) return Action::Ordinary;
+    const auto choice = primary ? (!running ? closed : capability == Capability::IndependentWindow ? multi : single) : mode;
+    if (choice == "open") return Action::Ordinary;
+    if (choice == "visit") return running ? Action::Visit : Action::Refuse;
+    if (choice != "here") return Action::Refuse;
+    if (!running) return capability == Capability::Unknown ? Action::Refuse : Action::NewHere;
+    if (capability == Capability::IndependentWindow) return Action::DuplicateHere;
+    if (capability == Capability::SingleInstance) return Action::Bring;
+    return Action::FocusOnlyHere;
 }
 } // namespace qs::windows::sys::launcherOpen

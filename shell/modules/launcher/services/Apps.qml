@@ -33,12 +33,11 @@ Searcher {
     }
 
     function openNotice(result: string, here: bool): void {
-        const alternative = here ? " Choose Open to use your usual action." : " Choose Run normally for the app’s own launch behavior.";
+        const alternative = here ? " Choose Open for the app’s own launch behavior." : " Choose Run normally for the app’s own launch behavior.";
         const message = result === "unconfirmed" ? "Windows may already have acted. Check the app before trying again."
-            : result === "stay" ? "The app is already running. You’re still on this workspace."
             : result === "changed" ? "The launch location or foreground changed. Nothing else was requested." + (here ? alternative : "")
-            : "A window could not be opened safely here." + alternative;
-        Toaster.toast(here ? "Open here" : "Open", message, "open_in_new");
+            : "No eligible window could be opened or focused for this action." + alternative;
+        Toaster.toast(here ? "Open here" : "Launcher", message, "open_in_new");
     }
 
     function temporaryWorkspaceNotice(result: string): void {

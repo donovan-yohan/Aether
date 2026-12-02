@@ -1,6 +1,6 @@
 # Temporary workspace launcher checks
 
-For Open / Open here, its three settings, supported apps and additional test commands, see [OPEN.md](OPEN.md).
+For Open, Open here, Go to existing, the three Enter/click defaults, supported apps and additional test commands, see [OPEN.md](OPEN.md).
 
 Run from the repository root with an existing private scratch directory:
 

@@ -62,6 +62,9 @@ fn alive(process: &OwnedHandle) -> bool {
     unsafe { WaitForSingleObject(raw(process), 0) == WAIT_TIMEOUT }
 }
 
+#[path = "launcher_bring.rs"]
+mod bring;
+
 struct Existing {
     window: Window,
     owner: (u32, u32),
@@ -72,15 +75,8 @@ struct Existing {
 }
 
 impl Existing {
-    fn capture(
-        wm: &mut WindowManager,
-        pid: u32,
-        local: bool,
-        here: (usize, usize),
-    ) -> Option<Self> {
-        // Known membership plus the live root owner, not a title, native rectangle or exe name.
-        let mut windows: Vec<_> = wm
-            .known_hwnds
+    fn roots(wm: &WindowManager, pid: u32) -> Vec<((usize, usize), isize, (u32, u32))> {
+        wm.known_hwnds
             .iter()
             .filter_map(|(&hwnd, &pair)| {
                 let native = HWND(hwnd as _);
@@ -93,10 +89,21 @@ impl Existing {
                     })
                 .then_some((pair, hwnd, owner))
             })
-            .collect();
+            .collect()
+    }
+
+    fn capture(
+        wm: &mut WindowManager,
+        pid: u32,
+        unique: bool,
+        local: bool,
+        here: (usize, usize),
+    ) -> Option<Self> {
+        // Known membership plus the live root owner, not a title, native rectangle or exe name.
+        let mut windows = Self::roots(wm, pid);
         windows.sort_by_key(|&(pair, hwnd, _)| (pair != here, pair, hwnd));
         let &(pair, hwnd, owner) = windows.first()?;
-        if local && (windows.len() != 1 || pair != here) {
+        if (unique && windows.len() != 1) || (local && pair != here) {
             return None;
         }
         let m = wm.monitors_mut().get_mut(pair.0)?;
@@ -132,7 +139,7 @@ impl Existing {
             && (!local
                 || (m.focused_workspace_idx() == self.pair.1
                     && self.window.visible_workspace_owner() == Some(self.owner)
-                    && WindowsApi::monitor_from_window(self.window.hwnd) == self.display))
+                    && exact_window_monitor(self.window.hwnd) == self.display))
     }
 }
 
@@ -146,13 +153,16 @@ fn visit(
     target: &Target,
     custody: &CreationCustody,
     process: OwnedHandle,
-    local: bool,
+    verb: &str,
     deadline: Instant,
 ) -> &'static str {
+    let local = verb == "local";
+    let unique = verb != "visit";
     let pid = unsafe { GetProcessId(raw(&process)) };
     if pid == 0 || !alive(&process) {
         return "unsupported\n";
     }
+    let input = WindowsApi::launcher_input_tick();
     let existing = {
         let Some(mut wm) = shared.try_lock_until(deadline) else {
             return "changed\n";
@@ -160,7 +170,7 @@ fn visit(
         let Some(here) = target.route(&wm) else {
             return "changed\n";
         };
-        let Some(window) = Existing::capture(&mut wm, pid, local, here) else {
+        let Some(window) = Existing::capture(&mut wm, pid, unique, local, here) else {
             return "unsupported\n";
         };
         window
@@ -181,18 +191,108 @@ fn visit(
         return "changed\n";
     }
     // A second eligible HWND can appear without changing navigation or the first HWND's owner.
-    if local
-        && !Existing::capture(&mut wm, pid, true, existing.pair).is_some_and(|only| {
+    if unique
+        && !Existing::capture(&mut wm, pid, true, local, existing.pair).is_some_and(|only| {
             only.window.hwnd == existing.window.hwnd && only.owner == existing.owner
         })
     {
         return "changed\n";
     }
-    // Local focus must never call reconciliation: that path can select a different workspace.
-    if !local
-        && wm
-            .perform_reconciliation(existing.window, existing.pair)
-            .is_err()
+    if unique {
+        let Some(here) = target.route(&wm) else {
+            return "changed\n";
+        };
+        if existing.pair != here {
+            if verb != "bring" {
+                return "unsupported\n";
+            }
+            let consent = || {
+                input.is_some()
+                    && WindowsApi::launcher_input_tick() == input
+                    && native_device(existing.display).as_deref() == Some(&existing.device)
+                    && native_device(target.origin.monitor).as_deref()
+                        == Some(target.device.as_ref())
+                    && target.launcher_active()
+                    && alive(&process)
+                    && alive(&custody.peer)
+                    && Instant::now() < deadline
+            };
+            let result = bring::transfer(&mut wm, &existing, here, consent);
+            if wm.known_hwnds.get(&existing.window.hwnd) == Some(&here) {
+                publish_launcher_membership(&wm);
+            }
+            if result != "placed\n" {
+                return result;
+            }
+        }
+        // A layout can settle asynchronously. While this *same request* is live, allow a
+        // short read-only presentation wait outside the WM lock. New input, foreground,
+        // route or owner ends consent. No focus job is enqueued, including on timeout.
+        let until = deadline.min(Instant::now() + Duration::from_millis(240));
+        let owned = |wm: &WindowManager| {
+            target.route(wm) == Some(here)
+                && target.launcher_active()
+                && Instant::now() < deadline
+                && alive(&process)
+                && alive(&custody.peer)
+                && wm
+                    .desktop_presentation_owners
+                    .as_ref()
+                    .and_then(|m| m.get(&existing.window.hwnd))
+                    == Some(&existing.owner)
+                && wm.known_hwnds.get(&existing.window.hwnd) == Some(&here)
+                && wm.monitors()[here.0].workspaces()[here.1]
+                    .member_windows()
+                    .any(|w| w.hwnd == existing.window.hwnd)
+                && WindowsApi::window_thread_process_id(existing.window.hwnd) == existing.owner
+        };
+        let presented = || {
+            existing.window.visible_workspace_owner() == Some(existing.owner)
+                && exact_window_monitor(existing.window.hwnd) == target.origin.monitor
+        };
+        loop {
+            if !owned(&wm)
+                || input.is_none()
+                || WindowsApi::launcher_input_tick() != input
+                || Instant::now() >= until
+            {
+                return "unconfirmed\n";
+            }
+            if presented() {
+                break;
+            }
+            if existing.pair == here {
+                return "unsupported\n";
+            }
+            drop(wm);
+            std::thread::sleep(Duration::from_millis(8));
+            let Some(next) = shared.try_lock_until(until) else {
+                return "unconfirmed\n";
+            };
+            wm = next;
+        }
+        if Existing::roots(&wm, pid) != [(here, existing.window.hwnd, existing.owner)] {
+            return "unconfirmed\n";
+        }
+        if WindowsApi::activate_launcher_window(existing.window.hwnd, || {
+            Instant::now() < until && owned(&wm) && presented()
+        }) && foreground_witness().is_some_and(|f| {
+            f.hwnd.0 as isize == existing.window.hwnd
+                && f.owner == existing.owner
+                && f.monitor == target.origin.monitor
+        }) && presented()
+            && target.route(&wm) == Some(here)
+        {
+            wm.focus_existing_monitor(here.0);
+            publish_launcher_membership(&wm);
+            return "visited\n";
+        }
+        return "unconfirmed\n";
+    }
+    // Only the explicit visit route may reconcile to another workspace.
+    if wm
+        .perform_reconciliation(existing.window, existing.pair)
+        .is_err()
     {
         return "unconfirmed\n";
     }
@@ -222,28 +322,18 @@ pub(super) fn serve(
     let Some((verb, fields)) = line.strip_suffix('\n').and_then(|s| s.split_once(' ')) else {
         return;
     };
-    if verb == "local" || verb == "visit" {
+    if matches!(verb, "local" | "visit" | "bring") {
         let result = policy::parse_handle(fields)
             .and_then(|h| from_peer(&custody.peer, h))
             .map_or("unsupported\n", |p| {
-                visit(
-                    pipe,
-                    shared,
-                    &target,
-                    &custody,
-                    p,
-                    verb == "local",
-                    deadline,
-                )
+                visit(pipe, shared, &target, &custody, p, verb, deadline)
             });
         reply(pipe, result);
         return;
     }
-    let here = match verb {
-        "prepared" => true,
-        "normal" => false,
-        _ => return,
-    };
+    if verb != "prepared" {
+        return;
+    }
     let Some((pid, process, child)) = policy::prepared_handles(&format!("prepared {fields}\n"))
         .and_then(|h| duplicate_child(&custody, target.parent, h, earliest))
     else {
@@ -273,19 +363,17 @@ pub(super) fn serve(
             return;
         }
         let mut slot = STARTUP.lock();
-        if here {
-            if slot.is_some() {
-                reply(pipe, "unsupported\n");
-                return;
-            }
-            // Select the monitor only, never allocate/switch its workspace. Install
-            // exact child placement before resume while the event owner is excluded.
-            *slot = Some(Startup {
-                target: target.clone(),
-                pid,
-                process: process.clone(),
-            });
+        if slot.is_some() {
+            reply(pipe, "unsupported\n");
+            return;
         }
+        // Select the monitor only, never allocate/switch its workspace. Install
+        // exact child placement before resume while the event owner is excluded.
+        *slot = Some(Startup {
+            target: target.clone(),
+            pid,
+            process: process.clone(),
+        });
         let resumed = super::super::special::with_canvas_selection(|canvas| {
             canvas.is_none_or(|(m, _)| m != i)
                 && !crate::quit::requested()
@@ -294,25 +382,15 @@ pub(super) fn serve(
                 && Instant::now() < deadline
                 && child.release(&custody.job)
         });
-        if here {
-            if resumed {
-                // The WM still owns the event lock. Do not change even model monitor
-                // selection for a refused launch or a child which failed to resume.
-                wm.focus_existing_monitor(i);
-                slot.as_mut().unwrap().target.navigation = observe_wm(&wm);
-            } else {
-                slot.take();
-            }
-        }
         if !resumed {
+            slot.take();
             return;
         }
+        // Resume succeeded while the event lock is held; select only the monitor.
+        wm.focus_existing_monitor(i);
+        slot.as_mut().unwrap().target.navigation = observe_wm(&wm);
     }
     drop(custody);
-    if !here {
-        reply(pipe, "started\n");
-        return;
-    }
     let until = Instant::now() + SHOW_DEADLINE;
     let mut witness = StartupWitness::default();
     let mut outcome = "unconfirmed\n";

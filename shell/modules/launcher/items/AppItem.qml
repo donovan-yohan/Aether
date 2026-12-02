@@ -56,7 +56,7 @@ Item {
             StyledText {
                 id: comment
 
-                text: (root.modelData?.comment || root.modelData?.genericName || root.modelData?.name) ?? ""
+                text: root.modelData && !root.modelData.runInTerminal && GlobalConfig.launcher.temporaryWorkspaceApps.includes(root.modelData.id) ? "Run in temporary workspace" : (root.modelData?.comment || root.modelData?.genericName || root.modelData?.name) ?? ""
                 font: Tokens.font.body.small
                 color: Colours.palette.m3outline
 

@@ -416,6 +416,11 @@ Monitor selectedMonitor(QuickshellScreenInfo* requested) {
 	return {reinterpret_cast<quintptr>(handle), device, GetTickCount64(), std::move(lifetime)};
 }
 
+bool ordinaryStillCurrent(const Monitor& monitor, const OpenOptions& options) {
+	return !options.cancelled.load() && sameMonitor(monitor) && GetTickCount64() - monitor.clickTick < 2500
+	    && reinterpret_cast<quintptr>(GetForegroundWindow()) == options.foreground;
+}
+
 bool candidate(const QPair<QString, QString>& source) {
 	const auto& path = source.first;
 	return path.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)
@@ -425,6 +430,11 @@ bool candidate(const QPair<QString, QString>& source) {
 QString launch(const QString& entryId, const QPair<QString, QString>& source, const Monitor& monitor, const OpenOptions* open) {
 	const auto current = [&] { return sameMonitor(monitor) && (!open || (!open->cancelled.load()
 	    && reinterpret_cast<quintptr>(GetForegroundWindow()) == open->foreground)); };
+	// Unknown primary uses the desktop entry directly, even without a WM pipe.
+	if (open && open->mode == "default") {
+		auto registeredImage = source.second.isEmpty() ? source.first : source.second;
+		if (capabilityFor(registeredImage.replace('/', '\\')) == Capability::Unknown) return QStringLiteral("ordinary");
+	}
 	if (unelevated::shellIsElevated()) return QStringLiteral("unsupported");
 	// Do not inherit unrelated job policy, including a second kill-on-close owner.
 	BOOL inJob = FALSE;
@@ -440,7 +450,7 @@ QString launch(const QString& entryId, const QPair<QString, QString>& source, co
 	if (!server || !sameMonitor(monitor)) return QStringLiteral("unavailable");
 	CreationFence creation;
 	if (!creation.arm()) return QStringLiteral("failed");
-	const auto prefix = open ? QByteArray("aether-open-v1 ") + QByteArray::number(static_cast<qulonglong>(open->foreground), 16) + ' '
+	const auto prefix = open ? QByteArray("aether-open-v2 ") + QByteArray::number(static_cast<qulonglong>(open->foreground), 16) + ' '
 	                         : QByteArray("aether-launch-v4 ");
 	if (!current() || !send(handoff, prefix + monitorId + ' ' + click + ' ' + device + ' '
 	                   + wireHandle(creation.job) + ' ' + wireHandle(creation.done) + '\n')) {
@@ -452,26 +462,26 @@ QString launch(const QString& entryId, const QPair<QString, QString>& source, co
 	QElapsedTimer preparation;
 	preparation.start();
 	const auto app = resolveDirect(source);
-	if (app.image.isEmpty()) return QStringLiteral("unsupported");
+	if (app.image.isEmpty()) return open && open->mode == "default" ? QStringLiteral("ordinary") : QStringLiteral("unsupported");
 	Action action = Action::NewHere;
 	if (open) {
 		std::vector<Handle> instances;
 		if (!inventory(app.image, instances)) return QStringLiteral("unsupported");
-		action = launcherOpen::decide(capabilityFor(app.image), !instances.empty(), open->here,
-		                             open->closedHere, open->multiNewHere, open->singleVisit);
+		action = launcherOpen::decide(capabilityFor(app.image), !instances.empty(), open->mode,
+		                             open->closed, open->multi, open->single);
 		if (!current() || !server->stillOn(handoff) || preparation.elapsed() >= 1750
 		    || WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId) != source) return QStringLiteral("changed");
 		if (action == Action::Refuse) return QStringLiteral("unsupported");
-		if (action == Action::Stay) return QStringLiteral("stay");
-		if (action == Action::Visit || action == Action::FocusOnlyHere) {
-			if (instances.empty() || (action == Action::FocusOnlyHere && instances.size() != 1)) return QStringLiteral("unsupported");
-			const auto verb = action == Action::Visit ? QByteArray("visit ") : QByteArray("local ");
+		if (action == Action::Ordinary) return QStringLiteral("ordinary");
+		if (action == Action::Visit || action == Action::FocusOnlyHere || action == Action::Bring) {
+			if (instances.empty() || (action != Action::Visit && instances.size() != 1)) return QStringLiteral("unsupported");
+			const auto verb = action == Action::Visit ? QByteArray("visit ") : action == Action::Bring ? QByteArray("bring ") : QByteArray("local ");
 			if (!send(handoff, verb + wireHandle(instances.front()) + '\n')) return QStringLiteral("unconfirmed");
 			const auto ready = receive(handoff, 900);
 			if (ready != "commit\n") return ready == "changed\n" ? QStringLiteral("changed") : QStringLiteral("unsupported");
 			if (!current() || !server->stillOn(handoff) || preparation.elapsed() >= 1750
 			    || WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId) != source) return QStringLiteral("changed");
-			if (action == Action::FocusOnlyHere) {
+			if (action != Action::Visit) {
 				std::vector<Handle> now;
 				if (!inventory(app.image, now) || now.size() != 1
 				    || GetProcessId(now.front().value) != GetProcessId(instances.front().value)
@@ -503,10 +513,7 @@ QString launch(const QString& entryId, const QPair<QString, QString>& source, co
 	auto child = PreparedChild(started);
 	if (!isExpectedImage(child.process.value, app.image) || !sameMonitor(monitor)
 	    || !server->stillOn(handoff) || preparation.elapsed() >= 1750) return QStringLiteral("changed");
-	if (action == Action::NewNormal) {
-		if (!send(handoff, "normal " + wireHandle(child.process) + ' ' + wireHandle(child.thread) + '\n'))
-			return QStringLiteral("unavailable");
-	} else if (!send(handoff, "prepared " + wireHandle(child.process) + ' ' + wireHandle(child.thread) + '\n'))
+	if (!send(handoff, "prepared " + wireHandle(child.process) + ' ' + wireHandle(child.thread) + '\n'))
 		return QStringLiteral("unavailable");
 	const auto left = 1750 - preparation.elapsed();
 	const auto commit = left > 0 ? receive(handoff, static_cast<int>(left)) : QByteArray();
@@ -514,7 +521,7 @@ QString launch(const QString& entryId, const QPair<QString, QString>& source, co
 	if (WindowsDesktopEntryBackend::temporaryLaunchSourceForId(entryId) != source || !server->stillOn(handoff)
 	    || !sameMonitor(monitor) || preparation.elapsed() >= 1750) return QStringLiteral("changed");
 	if (!current()) return QStringLiteral("changed");
-	if (open && (action == Action::NewHere || action == Action::NewNormal)) {
+	if (open && action == Action::NewHere) {
 		std::vector<Handle> others;
 		if (!inventory(app.image, others, started.dwProcessId) || !others.empty() || !current()
 		    || preparation.elapsed() >= 1750) return QStringLiteral("changed");
@@ -525,7 +532,6 @@ QString launch(const QString& entryId, const QPair<QString, QString>& source, co
 	const auto outcome = receive(handoff, 10000);
 	if (open && outcome == "changed\n") return QStringLiteral("changed");
 	if (open && outcome == "unsupported\n") return QStringLiteral("unsupported");
-	if (outcome == "started\n" && action == Action::NewNormal) return QStringLiteral("started");
 	return outcome == "launched\n" ? QStringLiteral("launched") : QStringLiteral("unconfirmed");
 }
 

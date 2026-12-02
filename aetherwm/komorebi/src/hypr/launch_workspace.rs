@@ -1041,6 +1041,14 @@ fn cleanup(wm: &mut WindowManager, lease: Lease, device: &str) {
     });
 }
 
+fn exact_window_monitor(hwnd: isize) -> isize {
+    unsafe { MonitorFromWindow(HWND(hwnd as _), MONITOR_DEFAULTTONULL) }.0 as isize
+}
+
+fn publish_launcher_membership(wm: &WindowManager) {
+    super::ipc::on_state(&crate::state::State::from(wm));
+}
+
 fn placed_window(wm: &WindowManager, target: Location, device: &str, pid: u32) -> Option<isize> {
     let index = monitor_index(wm, target.monitor, device)?;
     let slot = index_of(&wm.monitors()[index], target)?;
