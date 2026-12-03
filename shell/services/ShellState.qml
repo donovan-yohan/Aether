@@ -21,17 +21,17 @@ Singleton {
         return null;
     }
 
-    // the screen under the mouse (the monitor you clicked on), not the one with the focused app
-    function forCursor(): ScreenState {
-        for (const o of states.instances)   // already open somewhere: that one, so the key closes it
-            if (o.launcher)
-                return o;
-        const c = QW.Input.cursorPosition();
-        if (c && c.screen)
-            for (const s of states.instances)
-                if (s.modelData.name === c.screen)
-                    return s;
-        return forActive();
+    // Launcher intent is not WM/keyboard focus; the pointer may be on an empty desktop.
+    function launcherTarget(): ScreenState {
+        for (const s of states.instances)
+            if (s.launcher)
+                return s; // A second invocation closes the actual open drawer.
+        const screen = QW.Input.cursorScreen();
+        // A known output with no drawer (e.g. excluded in GlobalConfig) does
+        // not grant permission to open the launcher on a different screen.
+        if (screen)
+            return forScreen(screen);
+        return Hypr.focusedMonitor ? forActive() : null;
     }
 
     function forActive(): ScreenState {
