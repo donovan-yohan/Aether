@@ -645,11 +645,23 @@ fn pid_of(hwnd: HWND) -> u32 {
     pid
 }
 
-/// Only the initializing app can bypass a geometry-derived monitor guess. Its first
+pub(crate) type ExistingWorkspacePlacement = ((usize, usize), (u32, u32));
+
+pub(crate) fn existing_workspace_placement(
+    wm: &WindowManager,
+    hwnd: isize,
+) -> Option<ExistingWorkspacePlacement> {
+    launcher_open::initial_placement(wm, hwnd)
+}
+
+pub(crate) fn existing_workspace_placement_failed(hwnd: isize, owner: (u32, u32)) {
+    launcher_open::placement_failed(hwnd, owner);
+}
+
+/// Only the initializing temporary app can bypass a geometry-derived monitor guess. Its first
 /// managed HWND can issue FocusChange while its selected-monitor placement is still queued.
 /// Never override a known HWND assigned elsewhere or an ordinary move/resize event.
 pub(crate) fn owns_initial_placement(wm: &WindowManager, hwnd: isize) -> bool {
-    if launcher_open::owns_placement(wm, hwnd) { return true; }
     let pending = {
         let sessions = ACTIVE.lock();
         if !sessions.iter().any(|s| s.awaiting_window) {
@@ -1052,21 +1064,30 @@ fn publish_launcher_membership(wm: &WindowManager) {
 fn placed_window(wm: &WindowManager, target: Location, device: &str, pid: u32) -> Option<isize> {
     let index = monitor_index(wm, target.monitor, device)?;
     let slot = index_of(&wm.monitors()[index], target)?;
-    wm.known_hwnds.iter().find_map(|(&hwnd, &placement)| {
-        if placement != (index, slot) {
-            return None;
-        }
-        let native = HWND(hwnd as _);
-        let owns_window = unsafe {
-            pid_of(native) == pid
-                && IsWindowVisible(native).as_bool()
-                && GetAncestor(native, GA_ROOT) == native
-                && GetWindow(native, GW_OWNER).is_err()
-                && MonitorFromWindow(native, MONITOR_DEFAULTTONULL).0 as isize
-                    == target.monitor
-        };
-        owns_window.then_some(hwnd)
-    })
+    wm.known_hwnds
+        .keys()
+        .copied()
+        .find(|&hwnd| window_matches_slot(wm, (index, slot), target.monitor, pid, hwnd))
+}
+
+fn window_matches_slot(
+    wm: &WindowManager,
+    pair: (usize, usize),
+    monitor: isize,
+    pid: u32,
+    hwnd: isize,
+) -> bool {
+    if wm.known_hwnds.get(&hwnd) != Some(&pair) {
+        return false;
+    }
+    let native = HWND(hwnd as _);
+    unsafe {
+        pid_of(native) == pid
+            && IsWindowVisible(native).as_bool()
+            && GetAncestor(native, GA_ROOT) == native
+            && GetWindow(native, GW_OWNER).is_err()
+            && MonitorFromWindow(native, MONITOR_DEFAULTTONULL).0 as isize == monitor
+    }
 }
 
 fn finish(

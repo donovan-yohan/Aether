@@ -81,6 +81,15 @@ fn open_selected<E>(
     Ok(())
 }
 
+pub fn wait_for_chooser_parent(mut input: impl std::io::Read) -> std::io::Result<()> {
+    // The WM closes its sole pipe writer after attempting the foreground grant.
+    if input.read(&mut [0])? == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unexpected chooser handoff"))
+    }
+}
+
 pub fn run_chooser() -> eyre::Result<()> {
     let result = open_selected(
         || choose_executable().map_err(|error| eyre::eyre!("Not launched: {error}")),
@@ -206,6 +215,12 @@ pub fn run(path: &Path) -> eyre::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chooser_parent_handoff_accepts_eof_only() {
+        assert!(wait_for_chooser_parent(&b""[..]).is_ok());
+        assert!(wait_for_chooser_parent(&b"unexpected"[..]).is_err());
+    }
 
     #[test]
     fn cancelling_selection_has_no_dispatch() {

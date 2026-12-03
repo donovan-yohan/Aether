@@ -16,6 +16,24 @@ mod identity;
 mod policy;
 use identity::WorkspaceRouteIdentity;
 use policy::{Location, StartupWitness};
+type ExistingWorkspacePlacement = ((usize, usize), (u32, u32));
+#[derive(Clone, Copy)]
+enum WindowManagerEvent {
+    Show(u32, Window),
+    FocusChange(u32, Window),
+    Uncloak(u32, Window),
+    Manage(Window),
+    MoveResizeEnd(u32, Window),
+}
+mod hypr {
+    pub mod launch_workspace {
+        use crate::WindowManager;
+        pub(crate) type ExistingWorkspacePlacement = crate::ExistingWorkspacePlacement;
+        pub(crate) fn existing_workspace_placement(wm: &WindowManager, hwnd: isize) -> Option<ExistingWorkspacePlacement> {
+            crate::host::placement(wm, hwnd)
+        }
+    }
+}
 fn case() -> String {
     std::env::args().nth(1).unwrap()
 }
@@ -48,6 +66,9 @@ mod rules {
     pub fn launcher_allows_transfer(_: super::Window) -> bool {
         !super::case().contains("rule")
     }
+    pub fn launcher_allows_new_window(window: super::Window) -> bool {
+        launcher_allows_transfer(window)
+    }
 }
 mod quit {
     pub fn requested() -> bool {
@@ -75,6 +96,9 @@ mod workspace {
     }
 }
 impl Window {
+    fn is_visible(self) -> bool {
+        self.hwnd != 42
+    }
     fn launcher_owns_hidden_window(self, owner: (u32, u32)) -> bool {
         !case().contains("unownedhide") && owner == WindowsApi::window_thread_process_id(self.hwnd)
     }
@@ -98,6 +122,7 @@ impl Window {
     }
 }
 static PHYSICAL: AtomicIsize = AtomicIsize::new(2);
+static CHILD_PHYSICAL: AtomicIsize = AtomicIsize::new(1);
 static INPUT: AtomicU64 = AtomicU64::new(41);
 fn exact_window_monitor(h: isize) -> isize {
     if h == 11 { PHYSICAL.load(SeqCst) } else { 2 }
@@ -216,7 +241,7 @@ impl WindowsApi {
     }
     fn window_thread_process_id(h: isize) -> (u32, u32) {
         (
-            if h == 12 { 11 } else { h as u32 },
+            match h { 12 => 11, 41 | 42 => 40, _ => h as u32 },
             if h == 11 {
                 OWNER_TID.load(SeqCst) as u32
             } else {
@@ -389,6 +414,7 @@ struct WindowManager {
     sel: usize,
 }
 impl WindowManager {
+    // LAUNCHER_OBSERVATION
     fn update_known_hwnds(&mut self) {
         self.known_hwnds.clear();
         for (i, m) in self.ms.iter().enumerate() {
@@ -468,14 +494,14 @@ const SHOW_DEADLINE: Duration = Duration::from_millis(550);
 fn raw(h: &u32) -> u32 {
     *h
 }
-unsafe fn WaitForSingleObject(_: u32, _: u32) -> u32 {
-    WAIT_TIMEOUT
+unsafe fn WaitForSingleObject(handle: u32, _: u32) -> u32 {
+    if handle == 40 && STARTS.load(SeqCst) > 0 && case().contains("broker") { 0 } else { WAIT_TIMEOUT }
 }
 unsafe fn GetProcessId(h: u32) -> u32 {
     h
 }
 fn pid_of(h: HWND) -> u32 {
-    h.0 as u32
+    WindowsApi::window_thread_process_id(h.0).0
 }
 unsafe fn GetAncestor(h: HWND, _: u32) -> HWND {
     h
@@ -516,28 +542,60 @@ fn duplicate_child(
 impl Child {
     fn release(self, _: &u32) -> bool {
         assert_eq!(STARTS.fetch_add(1, SeqCst), 0);
+        if case().contains("broker") {
+            return true; // The new process exits without owning a root; HWND 11 is still on A.
+        }
         std::thread::spawn(|| {
             let mut w = WM.get().unwrap().lock();
-            assert!(!host::owns(&w, 11));
-            let route = host::owns(&w, 40);
-            let i = if route && !case().contains("rule") {
-                w.sel
+            if case().contains("aftergrant-focus") {
+                w.sel = 0;
+                EPOCH.fetch_add(1, SeqCst);
+                FG.store(99, SeqCst);
+            }
+            if case().contains("aftergrant-retire") {
+                w.ms[1].sel = 0;
+                EPOCH.fetch_add(1, SeqCst);
+            }
+            assert_eq!(host::placement(&w, 11), None);
+            assert_eq!(host::placement(&w, 42), None);
+            assert!(w.launcher_observation(WindowManagerEvent::MoveResizeEnd(1, Window::from(40)), None).2.is_none());
+            let event = if case().contains("firstactivate") {
+                WindowManagerEvent::FocusChange(1, Window::from(40))
             } else {
-                0
+                WindowManagerEvent::Show(1, Window::from(40))
             };
-            let slot = w.ms[i].sel;
+            let (observed, first_show, placement) = w.launcher_observation(event, None);
+            if case().contains("firstactivate") {
+                assert!(matches!(observed, WindowManagerEvent::Show(1, Window{hwnd:40})));
+                assert_eq!(first_show, Some((40,1)));
+            }
+            let route = placement.map(|(pair, _)| pair);
+            assert_eq!(host::placement(&w, 41), None);
+            let (i, slot) = route.filter(|_| !case().contains("rule")).unwrap_or((0, w.ms[0].sel));
             w.known_hwnds.insert(40, (i, slot));
             w.ms[i].ws[slot].members.push(Window::from(40));
+            if !case().contains("wronggeometry") {
+                CHILD_PHYSICAL.store(w.ms[i].id, SeqCst);
+            }
+            if case().contains("failedtile") {
+                host::placement_failed(40, (40, 1));
+            }
+            if case().contains("secondroot") {
+                w.known_hwnds.insert(41, (1, 1));
+                w.ms[1].ws[1].members.push(Window::from(41));
+            }
         });
         true
     }
 }
-fn placed_window(w: &WindowManager, t: Location, d: &str, p: u32) -> Option<isize> {
-    let i = monitor_index(w, t.monitor, d)?;
-    let slot = w.ms[i].sel;
-    (location(&w.ms[i], slot) == Some(t) && w.known_hwnds.get(&(p as isize)) == Some(&(i, slot)))
-        .then_some(p as isize)
+struct NativeBool(bool);
+impl NativeBool { fn as_bool(self) -> bool { self.0 } }
+const MONITOR_DEFAULTTONULL: u32 = 0;
+unsafe fn IsWindowVisible(h: HWND) -> NativeBool { NativeBool(Window::from(h.0).is_visible()) }
+unsafe fn MonitorFromWindow(h: HWND, _: u32) -> HWND {
+    HWND(if h.0 == 40 { CHILD_PHYSICAL.load(SeqCst) } else { exact_window_monitor(h.0) })
 }
+// WINDOW_MATCHES_SLOT
 fn reply(_: u32, s: &str) -> bool {
     if case().contains("loss") && matches!(s, "launched\n" | "visited\n") {
         return false;
@@ -566,7 +624,7 @@ fn receive_line(_: u32, _: Instant) -> Option<String> {
         if c.contains("navigate") {
             EPOCH.fetch_add(1, SeqCst);
         }
-        if c.contains("retire") {
+        if c.contains("retire") && !c.contains("aftergrant") {
             wm.ms[1].ws[1].launch_identity = WorkspaceRouteIdentity::default();
             wm.ms[1].ws[1].launch_identity.capture();
         }
@@ -590,8 +648,11 @@ mod host {
     use super::*;
     #[path = "OPEN_MODULE"]
     pub(super) mod open;
-    pub(super) fn owns(w: &WindowManager, h: isize) -> bool {
-        open::owns_placement(w, h)
+    pub(super) fn placement(w: &WindowManager, h: isize) -> Option<ExistingWorkspacePlacement> {
+        open::initial_placement(w, h)
+    }
+    pub(super) fn placement_failed(h: isize, owner: (u32, u32)) {
+        open::placement_failed(h, owner);
     }
     pub(super) fn run() {
         let mut ms: Vec<_> = (1..=2)
@@ -718,7 +779,7 @@ mod host {
         if case().contains("layoutstale") {
             assert_eq!((WRITES.load(SeqCst), FG.load(SeqCst)), (1, 21));
         }
-        if STARTS.load(SeqCst) > 0 {
+        if STARTS.load(SeqCst) > 0 && !case().contains("broker") {
             let until = Instant::now() + Duration::from_secs(1);
             while !wm.lock().known_hwnds.contains_key(&40) {
                 assert!(Instant::now() < until);
@@ -752,7 +813,7 @@ mod host {
             if !refused { let src = &w.ms[prior.0].ws[prior.1]; assert_eq!(src.placement_identity.get(),owed); assert_eq!(src.resize_dimensions,vec![Some(area(1));src.tiles.len()]); }
         }
         if !moved && case().contains("cross") && !case().contains("freshclick") {
-            assert_eq!(FG.load(SeqCst), 21);
+            assert_eq!(FG.load(SeqCst), if case().contains("aftergrant-focus") { 99 } else { 21 });
         }
         if case().contains("cross") && !case().contains("bounce") {
             assert_eq!(PHYSICAL.load(SeqCst), if moved { 2 } else { 1 });
@@ -778,9 +839,9 @@ mod host {
             }
         }
         assert_eq!(w.ms[1].ws.len(), 2);
-        assert!(!open::owns_placement(&w, 40));
+        assert!(open::initial_placement(&w, 40).is_none());
         eprintln!(
-            "starts={} visits={} current={}:{} child={:?} foreground={} target={:?} physical={} writes={}",
+            "starts={} visits={} current={}:{} child={:?} foreground={} target={:?} child_display={} physical={} writes={}",
             STARTS.load(SeqCst),
             VISITS.load(SeqCst),
             w.sel,
@@ -788,6 +849,7 @@ mod host {
             w.known_hwnds.get(&40),
             FG.load(SeqCst),
             w.known_hwnds.get(&11),
+            CHILD_PHYSICAL.load(SeqCst),
             PHYSICAL.load(SeqCst),
             WRITES.load(SeqCst)
         );

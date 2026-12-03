@@ -224,7 +224,7 @@ fn reglass_open_windows() {
     let _ = WindowsApi::enum_windows(Some(collect_window), std::ptr::addr_of_mut!(hwnds) as isize);
     GLASSED.lock().retain(|h, _| WindowsApi::is_window(*h));
     for hwnd in hwnds {
-        if !WindowsApi::is_window_visible(hwnd) {
+        if !WindowsApi::is_window_visible(hwnd) || super::open_floating::is_chooser_window(hwnd) {
             continue;
         }
         let window = Window::from(hwnd);
@@ -295,6 +295,20 @@ fn class_candidates(window: Window) -> Vec<String> {
 /// A launcher move must not override either rules engine's placement decision.
 pub(super) fn launcher_allows_transfer(window: Window) -> bool {
     rules_allow_placement(window, str::to_lowercase, is_passive)
+}
+
+pub(super) fn launcher_allows_new_window(window: Window) -> bool {
+    launcher_allows_transfer(window) && legacy_float_rule(window) == Some(false)
+}
+
+pub(crate) fn legacy_float_rule(window: Window) -> Option<bool> {
+    let rules = crate::FLOATING_APPLICATIONS.lock();
+    if rules.is_empty() {
+        return Some(false);
+    }
+    let (title, exe, class, path) = (window.title().ok()?, window.exe().ok()?, window.class().ok()?, window.path().ok()?);
+    let regex = crate::REGEX_IDENTIFIERS.lock();
+    Some(crate::window::should_act(&title, &exe, &class, &path, &rules, &regex).is_some())
 }
 
 /// Bare float rules set membership, not geometry, and do nothing to an existing floater.

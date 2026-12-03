@@ -1047,6 +1047,8 @@ enum SubCommand {
         /// Choose an executable in the native Open Floating dialog.
         #[arg(long)]
         choose: bool,
+        #[arg(long, hide = true, requires = "choose")]
+        wait_for_parent: bool,
     },
     #[clap(hide = true)]
     Docgen(Docgen),
@@ -1624,8 +1626,11 @@ fn startup_dir() -> eyre::Result<PathBuf> {
 
 fn main() -> eyre::Result<()> {
     let opts = Opts::parse();
-    if let SubCommand::OpenFloating { executable, choose } = &opts.subcmd {
+    if let SubCommand::OpenFloating { executable, choose, wait_for_parent } = &opts.subcmd {
         return if *choose {
+            if *wait_for_parent {
+                open_floating::wait_for_chooser_parent(std::io::stdin().lock())?;
+            }
             open_floating::run_chooser()
         } else {
             open_floating::run(executable.as_deref().expect("required by clap"))
@@ -1642,13 +1647,16 @@ fn open_floating_accepts_exactly_one_selection_source() {
     let path = r"C:\Some folder & tools\地図 (42).exe";
     for (arg, expected, chooser) in [(path, Some(Path::new(path)), false), ("--choose", None, true)] {
         let parsed = Opts::try_parse_from(["aetherwmc", "open-floating", arg]).unwrap();
-        let SubCommand::OpenFloating { executable, choose } = parsed.subcmd else {
+        let SubCommand::OpenFloating { executable, choose, wait_for_parent } = parsed.subcmd else {
             panic!("expected open-floating");
         };
         assert_eq!(executable.as_deref(), expected);
+        assert!(!wait_for_parent);
         assert_eq!(choose, chooser);
     }
-    for args in [vec![], vec!["--choose", path], vec![path, "another.exe"]] {
+    let from_wm = Opts::try_parse_from(["aetherwmc", "open-floating", "--choose", "--wait-for-parent"]).unwrap();
+    assert!(matches!(from_wm.subcmd, SubCommand::OpenFloating { choose: true, wait_for_parent: true, executable: None }));
+    for args in [vec![], vec!["--choose", path], vec![path, "another.exe"], vec![path, "--wait-for-parent"]] {
         assert!(Opts::try_parse_from(["aetherwmc", "open-floating"].into_iter().chain(args)).is_err());
     }
 }

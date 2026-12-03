@@ -101,6 +101,8 @@ bindd = SUPER SHIFT, O, Open Floating, openfloating
 The shortcut opens a native Windows chooser for a local `.exe`, with no console window for the
 chooser. Cancel closes it without opening an app. `hyprctl dispatch openfloating` opens the same
 chooser; the dispatcher does not take a file path. There are no per-app settings.
+The chooser and its native prompts are not tiled or added to a workspace. Windows still
+decides foreground activation; if it opens behind another app, select the dialog normally.
 
 Aether uses normal Windows Shell Open, including any Windows warnings. If the selected program
 starts a direct new process and creates an eligible window on its normal monitor/workspace route,

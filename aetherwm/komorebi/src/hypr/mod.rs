@@ -1005,6 +1005,10 @@ pub fn is_splash(hwnd: isize) -> bool {
 }
 
 pub fn leave_alone(hwnd: isize) -> bool {
+    // The adjacent CLI's chooser and prompts are controls, not app windows.
+    if open_floating::is_chooser_window(hwnd) {
+        return true;
+    }
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::GetMonitorInfoW;
     use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;

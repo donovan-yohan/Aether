@@ -4,7 +4,7 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -32,11 +32,33 @@ type Owner = (u32, u32);
 const MAX_PENDING: usize = 8;
 static SLOT: Mutex<Option<Reservation>> = Mutex::new(None);
 
+fn same_chooser_image(wm: &Path, candidate: &Path) -> bool {
+    same_path(&wm.with_file_name("aetherwmc.exe"), candidate)
+}
+
+/// The adjacent CLI's only GUI is the chooser and its native prompts. Identify
+/// their process image, not a generic dialog class, mutable title, or HWND/PID
+/// recorded after the first Show. This also covers a directly invoked chooser.
+pub(crate) fn is_chooser_window(hwnd: isize) -> bool {
+    static WM_IMAGE: LazyLock<Option<std::path::PathBuf>> =
+        LazyLock::new(|| image(unsafe { GetCurrentProcess() }));
+    let Some(wm) = WM_IMAGE.as_deref() else {
+        return false;
+    };
+    let owner = WindowsApi::window_thread_process_id(hwnd);
+    owner.1 != 0
+        && process(owner.0, false).is_some_and(|p| {
+            image(raw(&p)).is_some_and(|candidate| same_chooser_image(wm, &candidate))
+                && alive(&p)
+                && WindowsApi::window_thread_process_id(hwnd) == owner
+        })
+}
+
 fn chooser_command(wm: &Path) -> Command {
     let mut command = Command::new(wm.with_file_name("aetherwmc.exe"));
     command
-        .args(["open-floating", "--choose"])
-        .stdin(Stdio::null())
+        .args(["open-floating", "--choose", "--wait-for-parent"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW.0);
@@ -59,7 +81,14 @@ pub(super) fn dispatch_chooser(arg: &str) -> std::io::Result<()> {
     {
         return Ok(());
     }
-    *child = Some(chooser_command(&std::env::current_exe()?).spawn()?);
+    let mut chooser = chooser_command(&std::env::current_exe()?).spawn()?;
+    // The hook/IPC worker is not always entitled to foreground. Only grant to
+    // this child, before it shows UI, and leave activation to Windows on denial.
+    if let Err(error) = unsafe { AllowSetForegroundWindow(chooser.id()) } {
+        tracing::debug!(%error, "open floating: Windows did not transfer foreground permission");
+    }
+    drop(chooser.stdin.take());
+    *child = Some(chooser);
     Ok(())
 }
 
@@ -402,6 +431,7 @@ pub(crate) fn claim(
     original: WindowManagerEvent,
     monitor: usize,
     workspace: usize,
+    retains_legacy_placement: bool,
 ) -> bool {
     let mut slot = SLOT.lock();
     let Some(reservation) = slot.as_mut().filter(|r| r.live()) else {
@@ -420,7 +450,8 @@ pub(crate) fn claim(
         return false;
     }
     let physical = physical_monitor(event.hwnd());
-    let allows_placement = eligible_wm(wm)
+    let allows_placement = retains_legacy_placement
+        && eligible_wm(wm)
         && physical != 0
         && wm.monitors().get(monitor).is_some_and(|m| m.id == physical)
         && super::rules::open_floating_allows_window(event.window());
@@ -444,6 +475,16 @@ mod tests {
     use crate::hypr::{conf::HyprConf, rules};
 
     #[test]
+    fn chooser_image_is_adjacent_not_a_generic_dialog_identity() {
+        let wm = Path::new(r"C:\Program Files\Aether\aetherwm.exe");
+        assert!(same_chooser_image(wm, Path::new(r"c:\program files\aether\AETHERWMC.EXE")));
+        for other in [r"C:\Other\aetherwmc.exe", r"C:\Program Files\Aether\aetherwm.exe",
+                      r"C:\Program Files\Aether\SnippingTool.exe"] {
+            assert!(!same_chooser_image(wm, Path::new(other)), "{other}");
+        }
+    }
+
+    #[test]
     fn dispatcher_opens_only_the_adjacent_chooser() {
         let conf = HyprConf::parse_str(
             "bindd = SUPER SHIFT, O, Open Floating, openfloating\n",
@@ -460,7 +501,7 @@ mod tests {
         assert_eq!(cmd.get_program(), wm.with_file_name("aetherwmc.exe"));
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
-            ["open-floating", "--choose"]
+            ["open-floating", "--choose", "--wait-for-parent"]
         );
         assert_eq!(
             dispatch_chooser(r"C:\Program Files\Other\example.exe")
@@ -579,5 +620,27 @@ mod tests {
         assert_eq!(workspace.floating_windows().front(), Some(&target));
         assert!(!workspace.contains_managed_window(target.hwnd));
         assert_eq!(workspace.focused_container().unwrap().focused_window(), Some(&peer));
+    }
+
+    #[test]
+    fn ordinary_launcher_does_not_route_a_legacy_float_rule() -> color_eyre::Result<()> {
+        let _rules = rules::TEST_RULES.lock();
+        let _cleanup = Cleanup::new();
+        let target = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"),
+                windows::core::w!("Aether legacy float fixture"), WS_POPUP,
+                37, 61, 377, 239, None, None, None, None)?
+        };
+        let window = crate::Window::from(target);
+        let before = (rules::launcher_allows_new_window(window), rules::legacy_float_rule(window));
+        crate::FLOATING_APPLICATIONS.lock().push(wm_rule("Aether legacy float fixture").matching_rule);
+        let during = (rules::launcher_allows_new_window(window), rules::legacy_float_rule(window));
+        crate::FLOATING_APPLICATIONS.lock().pop();
+        let after = (rules::launcher_allows_new_window(window), rules::legacy_float_rule(window));
+        unsafe { DestroyWindow(target)? };
+        assert_eq!(before, (true, Some(false)));
+        assert_eq!(during, (false, Some(true)));
+        assert_eq!(after, before);
+        Ok(())
     }
 }
