@@ -63,6 +63,12 @@ struct LauncherTile<'a> {
     first_plan: Option<&'a std::cell::Cell<Vec<(Window, Rect, bool)>>>,
 }
 
+pub(crate) enum FirstLauncherTile {
+    Settled,
+    Unconfirmed,
+    PeerChanged,
+}
+
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -963,10 +969,16 @@ impl Workspace {
         window: Window,
         owner: (u32, u32),
         monitor: isize,
-    ) -> eyre::Result<bool> {
+    ) -> eyre::Result<FirstLauncherTile> {
         if !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
             eyre::bail!("launcher placement deferred until configuration loads");
         }
+        // Bind the live members before calculating a trial layout. The writer
+        // may validate these owners, but must never replace them with a new sample.
+        let peer_owners: HashMap<_, _> = self.containers().iter()
+            .flat_map(|container| container.windows())
+            .map(|peer| (peer.hwnd, WindowsApi::window_thread_process_id(peer.hwnd)))
+            .collect();
         let mut trial = self.clone();
         trial.new_container_for_window(window);
         let index = trial.container_idx_for_window(window.hwnd).expect("inserted into trial");
@@ -977,7 +989,7 @@ impl Workspace {
                 && crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) == monitor
         };
         trial.layer = WorkspaceLayer::Tiling;
-        let planned = self.plan_first_launcher_tile(&mut trial, window, owner, &consent);
+        let planned = self.plan_first_launcher_tile(&mut trial, window, owner, &consent, &peer_owners);
         let result = planned.and_then(|(child, peers)| {
             WindowsApi::launcher_first_tile(window.hwnd, owner, child, &peers, &consent, &on_target, || {
                 // Preserve live workspace and pending display-layout identities.
@@ -990,11 +1002,16 @@ impl Workspace {
                 self.layer = trial.layer;
             })
         });
-        if let Err(error) = result {
+        if !matches!(result, Ok(true)) {
             crate::dwindle_tree::discard_insertion(&ids, &ids[index]);
-            return Err(error);
+            if matches!(result, Ok(false)) || peer_owners.iter().any(|(&hwnd, &owner)| {
+                owner.0 == 0 || owner.1 == 0 || WindowsApi::window_thread_process_id(hwnd) != owner
+            }) {
+                return Ok(FirstLauncherTile::PeerChanged);
+            }
+            result?;
         }
-        Ok(on_target())
+        Ok(if on_target() { FirstLauncherTile::Settled } else { FirstLauncherTile::Unconfirmed })
     }
 
     fn plan_first_launcher_tile(
@@ -1003,7 +1020,8 @@ impl Workspace {
         window: Window,
         owner: (u32, u32),
         consent: &dyn Fn() -> bool,
-    ) -> eyre::Result<(Rect, Vec<(isize, Rect)>)> {
+        peer_owners: &HashMap<isize, (u32, u32)>,
+    ) -> eyre::Result<(Rect, Vec<crate::windows_api::LauncherPeerPlacement>)> {
         let moves = std::cell::Cell::new(Vec::new());
         let plan = LauncherTile { hwnd: window.hwnd, owner, consent, staged: None, first_plan: Some(&moves) };
         if !trial.update_inner(false, None, false, Some(plan))? {
@@ -1017,7 +1035,8 @@ impl Workspace {
                     eyre::bail!("launcher layout has duplicate child membership");
                 }
             } else {
-                peers.push((member.hwnd, rect));
+                let owner = *peer_owners.get(&member.hwnd).ok_or_eyre("launcher layout has an unobserved peer")?;
+                peers.push((member.hwnd, owner, rect));
             }
         }
         Ok((child.ok_or_eyre("launcher tile has no visible projection")?, peers))

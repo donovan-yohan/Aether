@@ -116,11 +116,16 @@ struct Reservation {
     phase: Phase,
 }
 
+struct HeldRoot {
+    root: Root,
+    kind: std::mem::Discriminant<WindowManagerEvent>,
+}
+
 enum Phase {
-    AwaitingShell(Vec<Root>),
+    AwaitingShell(Vec<HeldRoot>),
     Bound(OwnedHandle),
     Admitted(Root, isize, usize),
-    Refused(Vec<Root>),
+    Refused(Vec<HeldRoot>),
 }
 
 impl Reservation {
@@ -317,8 +322,8 @@ pub(super) fn serve(pipe: HANDLE, wm: &Arc<Mutex<WindowManager>>, first: &str) {
             }
         };
         for held in pending {
-            if held.still_owns() {
-                if let Err(error) = wm.process_event(held.event) {
+            if held.root.still_owns() {
+                if let Err(error) = wm.process_event(held.root.event) {
                     tracing::warn!(%error, "open floating: could not replay first admission");
                 }
             }
@@ -408,14 +413,16 @@ pub(crate) fn defer(
         return false;
     }
     if let Phase::AwaitingShell(events) = &mut reservation.phase {
-        if events
-            .iter()
-            .any(|old| old.event.hwnd() == root.event.hwnd() && old.owner == root.owner)
-        {
+        // An ignored Uncloak cannot stand in for a later Show. Coalesce only
+        // equivalent admission paths, and replay the untouched ingress event.
+        let kind = std::mem::discriminant(&event);
+        if events.iter().any(|old| {
+            old.root.event.hwnd() == root.event.hwnd() && old.root.owner == root.owner && old.kind == kind
+        }) {
             return true;
         }
         if events.len() < MAX_PENDING {
-            events.push(root);
+            events.push(HeldRoot { root, kind });
             return true;
         }
         reservation.phase = Phase::Refused(std::mem::take(events));
@@ -423,8 +430,14 @@ pub(crate) fn defer(
     false
 }
 
-/// None is unrelated; Some(false) consumes the exact root on ordinary policy;
-/// Some(true) consumes it as a non-positioning float. Caller holds the WM lock.
+pub(crate) enum Claim {
+    Admitted,
+    Refused(Owner),
+    RootLost,
+}
+
+/// None is unrelated. A refusal spends the grant and carries only the exact
+/// owner to ordinary admission, which must select a fresh physical route.
 pub(crate) fn claim(
     wm: &WindowManager,
     event: WindowManagerEvent,
@@ -432,7 +445,7 @@ pub(crate) fn claim(
     monitor: usize,
     workspace: usize,
     retains_legacy_placement: bool,
-) -> Option<bool> {
+) -> Option<Claim> {
     let mut slot = SLOT.lock();
     let reservation = slot.as_mut().filter(|r| r.live())?;
     if !matches!(reservation.phase, Phase::Bound(_)) {
@@ -448,16 +461,18 @@ pub(crate) fn claim(
         && physical != 0
         && wm.monitors().get(monitor).is_some_and(|m| m.id == physical)
         && super::rules::open_floating_allows_window(event.window());
+    let current = physical_monitor(event.hwnd());
     if !root.still_owns() {
-        return None;
-    }
-    if !allows_placement || Instant::now() >= reservation.expires {
-        // Leave this exact root on the ordinary placement path. Do not promote a later root.
         reservation.phase = Phase::Refused(Vec::new());
-        return Some(false);
+        return Some(Claim::RootLost);
+    }
+    if !allows_placement || current != physical || Instant::now() >= reservation.expires {
+        // Leave this exact root on ordinary policy, never promote a later root.
+        reservation.phase = Phase::Refused(Vec::new());
+        return Some(Claim::Refused(root.owner));
     }
     reservation.phase = Phase::Admitted(root, physical, workspace);
-    Some(true)
+    Some(Claim::Admitted)
 }
 
 #[cfg(test)]

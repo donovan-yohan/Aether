@@ -782,6 +782,8 @@ impl WindowManager {
                             // own authenticated child. Never apply both grants to one event.
                             let legacy_float = crate::hypr::rules::legacy_float_rule(window);
                             let (focused_monitor_idx, focused_workspace_idx) = if let Some((pair, owner)) = existing_workspace_placement {
+                                use crate::workspace::FirstLauncherTile;
+                                let mut stale_peer = false;
                                 // Open Here can stage a standalone tile, not a stack's visibility.
                                 if matches!(behaviour.current_behaviour, WindowContainerBehaviour::Create)
                                     && !behaviour.float_override
@@ -793,14 +795,15 @@ impl WindowManager {
                                     let id = monitor.id;
                                     monitor.update_workspace_globals(pair.1, offset);
                                     match monitor.workspaces_mut()[pair.1].admit_launcher_tile(window, owner, id) {
-                                        Ok(settled) => {
-                                            if settled {
-                                                self.reconcile_first_launcher_foreground(window, owner, original_event, pair.0);
-                                            } else {
-                                                crate::hypr::launch_workspace::existing_workspace_placement_failed(window.hwnd, owner);
-                                            }
+                                        Ok(FirstLauncherTile::Settled) => {
+                                            self.reconcile_first_launcher_foreground(window, owner, original_event, pair.0);
                                             break 'admit_first;
                                         }
+                                        Ok(FirstLauncherTile::Unconfirmed) => {
+                                            crate::hypr::launch_workspace::existing_workspace_placement_failed(window.hwnd, owner);
+                                            break 'admit_first;
+                                        }
+                                        Ok(FirstLauncherTile::PeerChanged) => stale_peer = true,
                                         Err(error) => tracing::warn!(hwnd = window.hwnd, %error, "launcher first tile was not confirmed"),
                                     }
                                 }
@@ -814,20 +817,29 @@ impl WindowManager {
                                 let Some(actual) = unique_monitor_index(self.monitors().iter().map(|m| m.id), physical) else {
                                     break 'admit_first;
                                 };
-                                (actual, self.focused_workspace_idx_for_monitor_idx(actual)?)
+                                let actual = (actual, self.focused_workspace_idx_for_monitor_idx(actual)?);
+                                if stale_peer && actual == pair {
+                                    // An ordinary layout here would write through the same stale
+                                    // membership. Leave this HWND to a later ordinary observation.
+                                    break 'admit_first;
+                                }
+                                actual
                             } else {
                                 (focused_monitor_idx, focused_workspace_idx)
                             };
-                            let behaviour = self.window_management_behaviour(focused_monitor_idx, focused_workspace_idx);
-                            let workspace_tiles = self.monitors()[focused_monitor_idx].workspaces()[focused_workspace_idx].tile;
-                            let normal_placement = if behaviour.floating_layer_override {
-                                behaviour.floating_layer_placement
-                            } else if behaviour.float_override {
-                                behaviour.float_override_placement
-                            } else {
-                                behaviour.float_rule_placement
+                            let placement_for = |monitor, workspace| {
+                                let behaviour = self.window_management_behaviour(monitor, workspace);
+                                let placement = if behaviour.floating_layer_override {
+                                    behaviour.floating_layer_placement
+                                } else if behaviour.float_override {
+                                    behaviour.float_override_placement
+                                } else {
+                                    behaviour.float_rule_placement
+                                };
+                                (behaviour, placement)
                             };
-                            let retains_legacy_placement = !workspace_tiles
+                            let (behaviour, normal_placement) = placement_for(focused_monitor_idx, focused_workspace_idx);
+                            let retains_legacy_placement = !self.monitors()[focused_monitor_idx].workspaces()[focused_workspace_idx].tile
                                 || !normal_placement.should_center()
                                 || legacy_float == Some(false);
                             let chooser_claim = if open_here { None } else {
@@ -836,7 +848,29 @@ impl WindowManager {
                                     retains_legacy_placement,
                                 )
                             };
-                            let launch_float = chooser_claim == Some(true);
+                            use crate::hypr::open_floating::Claim;
+                            if matches!(chooser_claim, Some(Claim::RootLost)) {
+                                break 'admit_first;
+                            }
+                            let launch_float = matches!(chooser_claim, Some(Claim::Admitted));
+                            let mut chooser_route = None;
+                            let (focused_monitor_idx, focused_workspace_idx, behaviour, normal_placement) =
+                                if let Some(Claim::Refused(owner)) = chooser_claim {
+                                    let physical = crate::hypr::launch_workspace::exact_window_monitor(window.hwnd);
+                                    if physical == 0 || WindowsApi::window_thread_process_id(window.hwnd) != owner {
+                                        break 'admit_first;
+                                    }
+                                    let Some(actual) = unique_monitor_index(self.monitors().iter().map(|m| m.id), physical) else {
+                                        break 'admit_first;
+                                    };
+                                    let workspace = self.focused_workspace_idx_for_monitor_idx(actual)?;
+                                    chooser_route = Some((physical, owner, actual != focused_monitor_idx));
+                                    let (behaviour, placement) = placement_for(actual, workspace);
+                                    (actual, workspace, behaviour, placement)
+                                } else {
+                                    (focused_monitor_idx, focused_workspace_idx, behaviour, normal_placement)
+                                };
+                            let chooser_rerouted = chooser_route.is_some_and(|(_, _, changed)| changed);
                             // Explicit Manage keeps its old semantics for unrelated windows.
                             // A known chooser root instead follows the same rule as Show.
                             let should_float = legacy_float == Some(true)
@@ -847,6 +881,17 @@ impl WindowManager {
                                 monitor.update_workspace_globals(focused_workspace_idx, offset);
                                 if crate::quit::requested()
                                     || crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) != monitor.id
+                                    || WindowsApi::window_thread_process_id(window.hwnd) != owner
+                                {
+                                    break 'admit_first;
+                                }
+                            }
+                            if let Some((physical, owner, rerouted)) = chooser_route {
+                                if rerouted {
+                                    monitor.update_workspace_globals(focused_workspace_idx, offset);
+                                }
+                                if crate::quit::requested()
+                                    || crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) != physical
                                     || WindowsApi::window_thread_process_id(window.hwnd) != owner
                                 {
                                     break 'admit_first;
@@ -897,6 +942,8 @@ impl WindowManager {
                             if let Some((_, owner)) = existing_workspace_placement {
                                 self.update_focused_workspace_by_monitor_idx(focused_monitor_idx)?;
                                 self.reconcile_first_launcher_foreground(window, owner, original_event, focused_monitor_idx);
+                            } else if chooser_rerouted {
+                                self.update_focused_workspace_by_monitor_idx(focused_monitor_idx)?;
                             } else if !launch_float {
                                 // A chooser float adds membership only: even updating
                                 // the existing tiles would submit unnecessary writes.
@@ -906,7 +953,7 @@ impl WindowManager {
                                 stackbar_manager::send_notification();
                             }
 
-                            if !open_here && !launch_float && ((self.focused_workspace()?.containers().len() == 1
+                            if !open_here && !launch_float && !chooser_rerouted && ((self.focused_workspace()?.containers().len() == 1
                                 && self.focused_workspace()?.floating_windows().is_empty())
                                 || (self.focused_workspace()?.containers().is_empty()
                                     && self.focused_workspace()?.floating_windows().len() == 1))

@@ -23,6 +23,8 @@ Before the child resumes, the request can still refuse stale foreground, workspa
 
 Bring transfers one unlocked, single-window tile or managed float, not a selected container or a stack. It checks source and destination identity, retained process, managed/native owner, visibility custody and foreground under the WM lock. It refuses special/revealed, monocle, maximized, locked/preselected, ambiguous and conflicting-rule cases rather than moving neighbors. For cross-display moves, the source keeps membership until a synchronous, non-activating placement is observed on the destination display. The geometry writer uses the captured PID/TID through its final owner check; if its per-HWND lane is busy, it does not enqueue a late move. One corrective geometry attempt is permitted only while the original input, owner and source display remain current. Parked, iconic or zoomed windows are not staged across displays. A later peer-layout failure or denied activation can leave the exact window on the destination without completing activation: the readback then says **unconfirmed**. The short presentation wait never queues a focus retry. If input, ownership, destination or foreground changes, or Windows denies foreground, check the app before retrying. No automatic relaunch or return-on-exit. The paired installed-image trust and temporary-launch limits in [README](README.md) apply.
 
+If a peer loses its captured PID/TID during first-tile planning or placement, the result is **unconfirmed**. Aether will not write to the replacement or add the child to the stale layout in that event. If the child is on a different valid display, its ordinary workspace can still admit it once. If it is on the affected workspace, Aether waits for ordinary window events instead of retiling the stale peer.
+
 ## Reproduce source-level checks
 
 Use a private `TMPDIR` and a macOS Qt 6.10.2 SDK (`QT_ROOT`, including qtbase and qtdeclarative). Run from the repository root:
@@ -50,6 +52,8 @@ for f in temporary_app_launch app_actions; do
   x86_64-w64-mingw32-clang++ -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -std=c++20 -I"$h" -I"$h/QtCore" -I"$h/QtGui" -I"$h/QtNetwork" -I"$h/QtQml" -I"$h/QtQmlIntegration" -I"$h/QtQuick" -c engine/src/windows/system/$f.cpp -o "$TMPDIR/$f.obj" || exit 1
 done
 ```
+
+`AETHER_TEST_FILTER=review_ python3 tests/launcher-workspace/first-admission-host.py` isolates the chooser replay, rule-time display/owner changes and layout-peer replacement schedules. It compiles the event consumer's defer/ignore/admission sections, chooser queue/bind/receipt, and first-tile planner and grouped writer. HWND facts, rule timing, layout rectangles and native effects are controlled boundaries, not signed-in Windows observations. `AETHER_PROBE_SOURCE` can point it at an archive of exact predecessor `bd4041022c0fe25b9778ff6476d4572b44182280` to see the defect paths with the same fixture.
 
 ### Release repair witnesses (parent `d46bb7cb8521062bbe7bc3f8f858212272413177`)
 

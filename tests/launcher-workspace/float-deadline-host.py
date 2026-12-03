@@ -6,7 +6,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 source = (root / 'aetherwm/komorebi/src/hypr/open_floating.rs').read_text()
-claim = source[source.index('pub(crate) fn claim('):source.index('#[cfg(test)]\nmod tests')]
+claim = source[source.index('pub(crate) enum Claim'):source.index('#[cfg(test)]\nmod tests')]
 live = source[source.index('    fn live(&self)'):source.index('    fn root(&self')]
 fixture = r"""
 use std::sync::{Mutex, atomic::{AtomicU64, Ordering::SeqCst}};
@@ -22,7 +22,8 @@ impl Reservation {
     /* LIVE */
     fn root(&self, _: WindowManagerEvent) -> Option<Root> { Some(Root { owner: (11,13) }) }
 }
-struct Root { owner: (u32,u32) }
+type Owner = (u32, u32);
+struct Root { owner: Owner }
 impl Root { fn still_owns(&self) -> bool { true } }
 #[derive(Clone,Copy)]
 struct WindowManagerEvent;
@@ -49,7 +50,7 @@ fn run(entry: u64, rule_tick: u64) -> (bool, bool, u64) {
     let result = production::claim(&WindowManager(Monitor { id: 2 }), event, event, 0, 3, true);
     let slot = SLOT.lock().unwrap();
     let admitted = matches!(slot.as_ref().unwrap().phase, Phase::Admitted(_, 2, 3));
-    (result == Some(true), admitted, Instant::now())
+    (matches!(result, Some(production::Claim::Admitted)), admitted, Instant::now())
 }
 #[test]
 fn deadline_is_checked_at_admitted_commit() {

@@ -247,6 +247,9 @@ impl<T> ProcessWindowsCrateResult<T> for WindowsCrateResult<T> {
     }
 }
 
+/// (HWND, owner captured before layout planning, projected rectangle).
+pub(crate) type LauncherPeerPlacement = (isize, (u32, u32), Rect);
+
 pub struct WindowsApi;
 
 #[cfg(test)]
@@ -893,33 +896,44 @@ impl WindowsApi {
 
     /// Stage the exact child and only the existing peer rectangles this layout
     /// would change. Hold their turns through readback or the one-shot inverse.
+    /// Returns false for missing/replaced peer owners, so the caller can avoid
+    /// running an ordinary layout against that same stale destination.
     pub(crate) fn launcher_first_tile(
         hwnd: isize,
         owner: (u32, u32),
         layout: Rect,
-        peers: &[(isize, Rect)],
+        peers: &[LauncherPeerPlacement],
         consent: &dyn Fn() -> bool,
         on_target: &dyn Fn() -> bool,
         commit: impl FnOnce(),
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<bool> {
         let mut hwnds = vec![hwnd];
-        hwnds.extend(peers.iter().map(|&(peer, _)| peer));
+        hwnds.extend(peers.iter().map(|&(peer, _, _)| peer));
         hwnds.sort_unstable();
         hwnds.dedup();
         if hwnds.len() != peers.len() + 1 {
             eyre::bail!("launcher layout has duplicate window membership");
         }
-        let owners: Vec<_> = peers.iter().map(|&(peer, _)| Self::window_thread_process_id(peer)).collect();
+        let peer_current = |peer, owner: (u32, u32)| {
+            owner.0 != 0 && owner.1 != 0 && Self::window_thread_process_id(peer) == owner
+        };
+        let peers_current = || peers.iter().all(|&(peer, owner, _)| peer_current(peer, owner));
         placement_lane::try_inline_group(&hwnds, || {
+            if !peers_current() {
+                return Ok(false);
+            }
             let mut inverse = Vec::new();
-            let applied = (|| -> eyre::Result<()> {
-                Self::position_window_owned_now(hwnd, &layout, false, Some((owner, consent)))?;
+            let applied = (|| -> eyre::Result<bool> {
+                Self::position_window_owned_now(hwnd, &layout, false, Some((owner, &|| consent() && peers_current())))?;
+                if !peers_current() {
+                    return Ok(false);
+                }
                 if !on_target() {
                     eyre::bail!("launcher tile did not reach the destination display");
                 }
-                for (&(peer, next), &peer_owner) in peers.iter().zip(&owners) {
-                    if peer_owner.0 == 0 || peer_owner.1 == 0 || Self::window_thread_process_id(peer) != peer_owner {
-                        eyre::bail!("launcher tile peer was replaced");
+                for &(peer, peer_owner, next) in peers {
+                    if !peer_current(peer, peer_owner) {
+                        return Ok(false);
                     }
                     let before = Self::window_rect(peer)?;
                     if before != next {
@@ -933,20 +947,21 @@ impl WindowsApi {
                 if !consent() || !on_target() {
                     eyre::bail!("launcher tile left during peer placement");
                 }
-                Ok(())
+                Ok(true)
             })();
-            if let Err(error) = applied {
+            let stale = matches!(applied, Ok(false)) || !peers_current();
+            if applied.is_err() || stale {
                 for (peer, peer_owner, before) in inverse.into_iter().rev() {
-                    if Self::window_thread_process_id(peer) == peer_owner
+                    if peer_current(peer, peer_owner)
                         && let Err(error) = Self::position_window_owned_now(peer, &before, false, Some((peer_owner, &|| true)))
                     {
                         tracing::warn!(peer, %error, "could not restore launcher peer rectangle");
                     }
                 }
-                return Err(error);
+                return if stale { Ok(false) } else { applied };
             }
             commit();
-            Ok(())
+            Ok(true)
         }).ok_or_else(|| eyre::eyre!("launcher layout lane busy"))?
     }
 
