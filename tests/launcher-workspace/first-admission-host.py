@@ -151,6 +151,11 @@ thread_local! {
     static MEASURE_READS: Cell<usize> = const { Cell::new(0) };
     static FALLBACK_FAULT: Cell<u8> = const { Cell::new(0) };
     static A_PEER_RECT: Cell<i32> = const { Cell::new(100) };
+    static FIRST_PEER_RECT: Cell<i32> = const { Cell::new(120) };
+    static MOVE_IN_SHADOW_OF: Cell<Option<isize>> = const { Cell::new(None) };
+    static FAIL_A_PEER_WRITE: Cell<bool> = const { Cell::new(false) };
+    static QUIT_IN_A_PEER_SHADOW: Cell<bool> = const { Cell::new(false) };
+    static QUIT: Cell<bool> = const { Cell::new(false) };
     static CENTER_FAULT: Cell<CenterFault> = const { Cell::new(CenterFault::None) };
     static CENTER_RECT: Cell<Option<Rect>> = const { Cell::new(None) };
 }
@@ -165,11 +170,14 @@ impl WindowsApi {
                 effect("final-peer-sweep");
             }
             PEER_OWNER.get()
-        } else if hwnd == A_PEER.hwnd { (71,81) } else { NATIVE_OWNER.get() }
+        } else if hwnd == A_PEER.hwnd { (71,81) }
+        else if hwnd == FIRST_PEER.hwnd { (72,82) }
+        else { NATIVE_OWNER.get() }
     }
     fn window_rect(hwnd: isize) -> Result<Rect> {
         if hwnd == PEER.hwnd { return Ok(rect(PEER_RECT.get() as isize)); }
         if hwnd == A_PEER.hwnd { return Ok(rect(A_PEER_RECT.get() as isize)); }
+        if hwnd == FIRST_PEER.hwnd { return Ok(rect(FIRST_PEER_RECT.get() as isize)); }
         assert_eq!(hwnd, APP.hwnd);
         match CENTER_FAULT.get() {
             CenterFault::OwnerDuringMeasure => { CENTER_FAULT.set(CenterFault::None); NATIVE_OWNER.set((42,26)); }
@@ -193,6 +201,15 @@ impl WindowsApi {
         } else { Ok(Point {x:90,y:35}) }
     }
     fn shadow_rect(hwnd: HWND) -> Result<Rect> {
+        if hwnd.0 == A_PEER.hwnd && QUIT_IN_A_PEER_SHADOW.take() {
+            effect("quit-in-peer-shadow");
+            QUIT.set(true);
+        }
+        if MOVE_IN_SHADOW_OF.get() == Some(hwnd.0) {
+            MOVE_IN_SHADOW_OF.set(None);
+            effect("move-in-peer-shadow");
+            PHYSICAL.set(if hwnd.0 == A_PEER.hwnd { 2 } else { 1 });
+        }
         if hwnd.0 == APP.hwnd && AT_FALLBACK.get() && FALLBACK_FAULT.get() == 3 {
             PHYSICAL.set(2);
             effect("fallback-native-observation");
@@ -225,8 +242,18 @@ impl WindowsApi {
             return Ok(());
         }
         if hwnd.0 == A_PEER.hwnd {
-            effect("a-peer-write");
+            effect(if rect.left == 100 { "a-peer-inverse" } else { "a-peer-write" });
             A_PEER_RECT.set(rect.left);
+            if rect.left != 100 && FAIL_A_PEER_WRITE.take() {
+                // A failed native call is not an assurance that no effect occurred.
+                effect("a-peer-ambiguous-error");
+                return Err("native peer write failed after changing bounds");
+            }
+            return Ok(());
+        }
+        if hwnd.0 == FIRST_PEER.hwnd {
+            effect(if rect.left == 120 { "first-peer-inverse" } else { "first-peer-write" });
+            FIRST_PEER_RECT.set(rect.left);
             return Ok(());
         }
         assert_eq!(hwnd.0, PEER.hwnd);
@@ -463,7 +490,7 @@ mod hypr {
         pub fn exact_window_monitor(_: isize) -> isize { super::super::PHYSICAL.get() }
     }
 }
-mod quit { pub fn requested() -> bool { false } }
+mod quit { pub fn requested() -> bool { super::QUIT.get() } }
 mod stackbar_manager { pub fn send_notification() { super::effect("stackbar"); } }
 struct WindowManager {
     m: [Monitor; 2], chooser_grant: bool, work_area_offset: (), mouse_follows_focus: bool,
@@ -553,6 +580,7 @@ enum CenterFault { None, OwnerDuringMeasure, MoveDuringMeasure, MoveAfterWrite, 
 const APP: Window = Window { hwnd: 9, legacy_float: false };
 const PEER: Window = Window { hwnd: 8, legacy_float: false };
 const A_PEER: Window = Window { hwnd: 7, legacy_float: false };
+const FIRST_PEER: Window = Window { hwnd: 6, legacy_float: false };
 #[test]
 fn chooser_app_preserves_both_its_rectangle_and_peer_tiles() -> Result<()> {
     let mut wm = manager(true);
@@ -1113,6 +1141,91 @@ fn split_custody_stable_a_uses_measured_edge_and_one_owned_retile() -> Result<()
     assert_eq!(seen.iter().filter(|&&s| s == "a-child-write").count(), 1, "{seen:?}");
     assert_eq!(seen.iter().filter(|&&s| s == "a-peer-write").count(), 1, "{seen:?}");
     assert!(!seen.contains(&"unowned-fallback-retile"));
+    Ok(())
+}
+
+#[test]
+fn peer_writer_fallback_move_in_frame_measurement_never_writes_peer_or_inverse() -> Result<()> {
+    let mut wm = split_fixture(0);
+    let before = wm.m[0].spaces[0].latest_layout.clone();
+    let id = wm.m[0].spaces[0].containers[0].id.clone();
+    MOVE_IN_SHADOW_OF.set(Some(A_PEER.hwnd));
+    wm.admit(APP, show(APP), true, false)?;
+    let seen = effects();
+    let between = seen.split(|&step| step == "a-child-write").nth(1).expect("A child write not reached");
+    assert!(between.contains(&"move-in-peer-shadow"), "A peer frame measurement not reached: {seen:?}");
+    assert!(!seen.contains(&"a-peer-write") && !seen.contains(&"a-peer-inverse"), "refused A peer was written: {seen:?}");
+    assert!(wm.m.iter().all(|m| !m.spaces[0].contains_window(APP.hwnd)));
+    assert_eq!(wm.m[0].spaces[0].latest_layout, before);
+    assert!(dwindle_tree::project_layout(&[id], &before[0], 0, dwindle_tree::Params { multiplier:1.0, default_ratio:0.5 }).is_none());
+    assert_eq!((PHYSICAL.get(), A_PEER_RECT.get(), PEER_RECT.get(), PEER_VISIBLE.get()), (2,100,100,true));
+    assert!(!seen.iter().any(|s| ["unowned-fallback-retile", "ordinary-update", "destination-update", "focus", "model-focus"].contains(s)));
+    Ok(())
+}
+
+#[test]
+fn peer_writer_destination_move_in_frame_measurement_uses_same_guard() -> Result<()> {
+    let mut wm = manager(false);
+    wm.m[1].spaces[0].new_container_for_window(PEER);
+    MOVE_IN_SHADOW_OF.set(Some(PEER.hwnd));
+    wm.admit(APP, show(APP), true, false)?;
+    let seen = effects();
+    assert!(seen.starts_with(&["launcher-globals", "launcher-write", "move-in-peer-shadow"]), "{seen:?}");
+    assert!(!seen.contains(&"peer-layout") && !seen.contains(&"peer-rollback"), "refused destination peer was written: {seen:?}");
+    assert!(!wm.m[1].spaces[0].contains_window(APP.hwnd));
+    assert!(wm.m[0].spaces[0].contains_window(APP.hwnd));
+    assert_eq!((PHYSICAL.get(), PEER_RECT.get(), PEER_VISIBLE.get()), (1,100,true));
+    assert_eq!(seen, ["launcher-globals", "launcher-write", "move-in-peer-shadow", "launcher-unconfirmed", "launcher-globals", "a-child-write"]);
+    Ok(())
+}
+
+#[test]
+fn peer_writer_revoked_consent_at_frame_measurement_does_not_enroll_inverse() -> Result<()> {
+    let mut wm = split_fixture(0);
+    QUIT_IN_A_PEER_SHADOW.set(true);
+    wm.admit(APP, show(APP), true, false)?;
+    let seen = effects();
+    assert!(seen.ends_with(&["a-child-write", "quit-in-peer-shadow"]), "pre-call refusal must not enroll an inverse: {seen:?}");
+    assert_eq!((PHYSICAL.get(), A_PEER_RECT.get()), (1, 100));
+    assert!(wm.m.iter().all(|m| !m.spaces[0].contains_window(APP.hwnd)));
+    Ok(())
+}
+
+fn two_peer_split_fixture() -> WindowManager {
+    let mut wm = split_fixture(0);
+    let a = &mut wm.m[0].spaces[0];
+    a.layout = Layout::Other;
+    a.latest_layout.clear();
+    a.new_container_for_window(FIRST_PEER);
+    a.containers.swap(0, 1);
+    a.layout = Layout::Default(DefaultLayout::BSP);
+    a.latest_layout = vec![Rect {left:0,top:0,right:50,bottom:80}, Rect {left:50,top:0,right:50,bottom:80}];
+    wm
+}
+
+#[test]
+fn peer_writer_pre_call_refusal_restores_only_earlier_attempts() -> Result<()> {
+    let mut wm = two_peer_split_fixture();
+    MOVE_IN_SHADOW_OF.set(Some(A_PEER.hwnd));
+    wm.admit(APP, show(APP), true, false)?;
+    let seen = effects();
+    let at = seen.iter().position(|&step| step == "first-peer-write").expect("earlier peer was not written");
+    assert_eq!(&seen[at..], ["first-peer-write", "move-in-peer-shadow", "first-peer-inverse"]);
+    assert_eq!((FIRST_PEER_RECT.get(), A_PEER_RECT.get()), (120,100));
+    assert!(wm.m.iter().all(|m| !m.spaces[0].contains_window(APP.hwnd)));
+    Ok(())
+}
+
+#[test]
+fn peer_writer_native_error_restores_the_attempt_and_earlier_peers() -> Result<()> {
+    let mut wm = two_peer_split_fixture();
+    FAIL_A_PEER_WRITE.set(true);
+    wm.admit(APP, show(APP), true, false)?;
+    let seen = effects();
+    let at = seen.iter().position(|&step| step == "first-peer-write").expect("earlier peer was not written");
+    assert_eq!(&seen[at..], ["first-peer-write", "a-peer-write", "a-peer-ambiguous-error", "a-peer-inverse", "first-peer-inverse"]);
+    assert_eq!((FIRST_PEER_RECT.get(), A_PEER_RECT.get()), (120,100));
+    assert!(wm.m.iter().all(|m| !m.spaces[0].contains_window(APP.hwnd)));
     Ok(())
 }
 

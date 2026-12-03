@@ -942,11 +942,12 @@ impl WindowsApi {
             owner.0 != 0 && owner.1 != 0 && Self::window_thread_process_id(peer) == owner
         };
         let peers_current = || peers.iter().all(|&(peer, owner, _)| peer_current(peer, owner));
+        let peer_eligible = || on_target() && consent();
         placement_lane::try_inline_group(&hwnds, || {
             if !peers_current() {
                 return Ok(false);
             }
-            let mut inverse = Vec::new();
+            let mut inverse = Vec::with_capacity(peers.len());
             let applied = (|| -> eyre::Result<bool> {
                 Self::position_window_owned_now(hwnd, &layout, false, Some((owner, &|| peers_current() && may_start())))?;
                 if !peers_current() {
@@ -961,11 +962,13 @@ impl WindowsApi {
                     }
                     let before = Self::window_rect(peer)?;
                     if before != next {
-                        if !consent() || !on_target() {
+                        if !peer_eligible() {
                             eyre::bail!("launcher tile left during peer placement");
                         }
-                        inverse.push((peer, peer_owner, before));
-                        Self::position_window_owned_now(peer, &next, false, Some((peer_owner, consent)))?;
+                        Self::position_window_owned_with_attempt_now(
+                            peer, &next, false, Some((peer_owner, &peer_eligible)),
+                            || inverse.push((peer, peer_owner, before)),
+                        )?;
                     }
                 }
                 Ok(true)
@@ -1006,6 +1009,16 @@ impl WindowsApi {
         layout: &Rect,
         top: bool,
         expected: Option<((u32, u32), &dyn Fn() -> bool)>,
+    ) -> eyre::Result<()> {
+        Self::position_window_owned_with_attempt_now(hwnd, layout, top, expected, || {})
+    }
+
+    fn position_window_owned_with_attempt_now(
+        hwnd: isize,
+        layout: &Rect,
+        top: bool,
+        expected: Option<((u32, u32), &dyn Fn() -> bool)>,
+        record_attempt: impl FnOnce(),
     ) -> eyre::Result<()> {
         let hwnd = HWND(as_ptr!(hwnd));
 
@@ -1048,8 +1061,11 @@ impl WindowsApi {
                 || owner.1 == 0
                 || Self::window_thread_process_id(hwnd.0 as isize) != owner
         }) {
-            eyre::bail!("launcher native owner changed before positioning");
+            eyre::bail!("launcher native placement no longer eligible");
         }
+        // The inverse belongs to an attempted SetWindowPos, even if it
+        // reports failure, not to a request refused before the native call.
+        record_attempt();
         Self::set_window_pos(hwnd, &rect, HWND_TOP, flags.bits())
     }
 
