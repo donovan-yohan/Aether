@@ -956,34 +956,21 @@ impl Workspace {
         preview.project_tiles().get(i).copied().flatten()
     }
 
-    /// First admission stages a private layout. A late refusal cannot leave
-    /// its child in this workspace or publish speculative peer visibility.
+    /// Stage a new standalone tile, never an insertion into a stack. A late
+    /// refusal cannot leave its child in this workspace or change peer visibility.
     pub(crate) fn admit_launcher_tile(
         &mut self,
         window: Window,
         owner: (u32, u32),
         monitor: isize,
-        behaviour: WindowContainerBehaviour,
     ) -> eyre::Result<bool> {
         if !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
             eyre::bail!("launcher placement deferred until configuration loads");
         }
         let mut trial = self.clone();
-        let appended = matches!(behaviour, WindowContainerBehaviour::Append);
-        if appended {
-            let c = trial.focused_container_mut().ok_or_eyre("there is no focused container")?;
-            c.windows_mut().push_back(window);
-            c.focus_window(c.windows().len() - 1);
-        } else {
-            trial.new_container_for_window(window);
-        }
+        trial.new_container_for_window(window);
         let index = trial.container_idx_for_window(window.hwnd).expect("inserted into trial");
         let ids: Vec<_> = trial.containers().iter().map(|c| c.id.clone()).collect();
-        let discard_split = || {
-            if !appended {
-                crate::dwindle_tree::discard_insertion(&ids, &ids[index]);
-            }
-        };
         let consent = || !crate::quit::requested();
         let on_target = || {
             WindowsApi::window_thread_process_id(window.hwnd) == owner
@@ -1004,13 +991,8 @@ impl Workspace {
             })
         });
         if let Err(error) = result {
-            discard_split();
+            crate::dwindle_tree::discard_insertion(&ids, &ids[index]);
             return Err(error);
-        }
-        if appended && let Some(container) = self.container_for_window(window.hwnd) {
-            for peer in container.windows().iter().filter(|peer| peer.hwnd != window.hwnd) {
-                peer.hide();
-            }
         }
         Ok(on_target())
     }

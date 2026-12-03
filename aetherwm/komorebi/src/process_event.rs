@@ -782,12 +782,17 @@ impl WindowManager {
                             // own authenticated child. Never apply both grants to one event.
                             let legacy_float = crate::hypr::rules::legacy_float_rule(window);
                             let (focused_monitor_idx, focused_workspace_idx) = if let Some((pair, owner)) = existing_workspace_placement {
-                                if !behaviour.float_override && !behaviour.floating_layer_override && legacy_float == Some(false) {
+                                // Open Here can stage a standalone tile, not a stack's visibility.
+                                if matches!(behaviour.current_behaviour, WindowContainerBehaviour::Create)
+                                    && !behaviour.float_override
+                                    && !behaviour.floating_layer_override
+                                    && legacy_float == Some(false)
+                                {
                                     let offset = self.work_area_offset;
                                     let monitor = &mut self.monitors_mut()[pair.0];
                                     let id = monitor.id;
                                     monitor.update_workspace_globals(pair.1, offset);
-                                    match monitor.workspaces_mut()[pair.1].admit_launcher_tile(window, owner, id, behaviour.current_behaviour) {
+                                    match monitor.workspaces_mut()[pair.1].admit_launcher_tile(window, owner, id) {
                                         Ok(settled) => {
                                             if settled {
                                                 self.reconcile_first_launcher_foreground(window, owner, original_event, pair.0);

@@ -52,6 +52,8 @@ thread_local! {
     static BOUNCE_BEFORE_READBACK: Cell<bool> = const { Cell::new(false) };
     static PEER_RECT: Cell<i32> = const { Cell::new(100) };
     static PEER_VISIBLE: Cell<bool> = const { Cell::new(true) };
+    static BOUNCE_ON_HIDE: Cell<bool> = const { Cell::new(false) };
+    static TARGET_GLOBALS: Cell<usize> = const { Cell::new(0) };
     static REPLACE: Cell<bool> = const { Cell::new(false) };
     static TAKE_FOREGROUND: Cell<bool> = const { Cell::new(false) };
 }
@@ -105,7 +107,13 @@ struct Window { hwnd: isize, legacy_float: bool }
 impl Window {
     fn center(&mut self, _: &(), _: bool) -> Result<()> { effect("center"); Ok(()) }
     fn focus(self, _: bool) -> Result<()> { effect("focus"); Ok(()) }
-    fn hide(self) { effect("hide-peer"); if self == PEER { PEER_VISIBLE.set(false); } }
+    fn hide(self) {
+        effect("hide-peer");
+        if self == PEER {
+            PEER_VISIBLE.set(false);
+            if BOUNCE_ON_HIDE.get() { PHYSICAL.set(1); }
+        }
+    }
 }
 #[derive(Clone, Copy)]
 enum WindowManagerEvent { Show, Manage(Window), TopLevelObservation(WinEvent, Window, Owner, u64) }
@@ -181,7 +189,10 @@ impl Workspace {
 }
 struct Monitor { spaces: [Workspace; 1], id: isize }
 impl Monitor {
-    fn update_workspace_globals(&mut self, _: usize, _: ()) { effect("launcher-globals"); }
+    fn update_workspace_globals(&mut self, _: usize, _: ()) {
+        if self.id == 2 { TARGET_GLOBALS.set(TARGET_GLOBALS.get() + 1); }
+        effect("launcher-globals");
+    }
     fn workspaces_mut(&mut self) -> &mut [Workspace] { &mut self.spaces }
     fn workspaces(&self) -> &[Workspace] { &self.spaces }
 }
@@ -197,7 +208,10 @@ mod hypr {
         }
     }
     pub mod launch_workspace {
-        pub fn existing_workspace_placement_failed(_: isize, _: super::super::Owner) { super::super::effect("launcher-unconfirmed"); }
+        pub fn existing_workspace_placement_failed(hwnd: isize, owner: super::super::Owner) {
+            assert_eq!((hwnd, owner), (super::super::APP.hwnd, (41,25)));
+            super::super::effect("launcher-unconfirmed");
+        }
         pub fn exact_window_monitor(_: isize) -> isize { super::super::PHYSICAL.get() }
     }
 }
@@ -207,6 +221,7 @@ struct WindowManager {
     m: [Monitor; 2], chooser_grant: bool, work_area_offset: (), mouse_follows_focus: bool,
     selected: usize, foreground: Option<isize>, physical: usize, profile_float: bool,
     bounce: bool, early_bounce: bool, append: bool, replace: bool, take_foreground: bool, receipt_fresh: bool,
+    source_append: bool, bounce_on_hide: bool,
 }
 impl WindowManager {
     /* FOREGROUND */
@@ -230,6 +245,8 @@ impl WindowManager {
         BOUNCE_BEFORE_READBACK.set(self.early_bounce);
         PEER_RECT.set(100);
         PEER_VISIBLE.set(true);
+        BOUNCE_ON_HIDE.set(self.bounce_on_hide);
+        TARGET_GLOBALS.set(0);
         REPLACE.set(self.replace);
         TAKE_FOREGROUND.set(self.take_foreground);
         let original_event = chooser_event;
@@ -248,7 +265,7 @@ impl WindowManager {
     }
     fn window_management_behaviour(&self, m: usize, _: usize) -> Behaviour {
         Behaviour {
-            float_override: m == 1 && self.profile_float, floating_layer_override: false, current_behaviour: if m == 1 && self.append { WindowContainerBehaviour::Append } else { WindowContainerBehaviour::Create },
+            float_override: m == 1 && self.profile_float, floating_layer_override: false, current_behaviour: if if m == 1 { self.append } else { self.source_append } { WindowContainerBehaviour::Append } else { WindowContainerBehaviour::Create },
             float_override_placement: Placement::Center, floating_layer_placement: Placement::Center, float_rule_placement: Placement::Center,
         }
     }
@@ -259,6 +276,7 @@ fn manager(chooser_grant: bool) -> WindowManager {
         chooser_grant, work_area_offset: (), mouse_follows_focus: false,
         selected: 0, foreground: None, physical: 0, profile_float: false,
         bounce: false, early_bounce: false, append: false, replace: false, take_foreground: false, receipt_fresh: true,
+        source_append: false, bounce_on_hide: false,
     }
 }
 fn expected(base: &[&'static str], repair_only: &[&'static str]) -> Vec<&'static str> {
@@ -384,15 +402,53 @@ fn replacement_during_the_inline_write_has_no_membership_or_fallback() -> Result
     assert_eq!(effects(), ["launcher-globals", "launcher-write", "launcher-unconfirmed"]);
     Ok(())
 }
+#[cfg(scoped_peer_turn)]
+#[test]
+fn append_refusal_never_touches_b_and_uses_the_actual_workspace_policy_once() -> Result<()> {
+    for source_append in [false, true] {
+        let mut wm = manager(true); // Unrelated chooser grant must not be spent.
+        wm.append = true;
+        wm.source_append = source_append;
+        wm.bounce_on_hide = true;
+        let source_peer = Window { hwnd: 7, legacy_float: false };
+        wm.m[0].spaces[0].new_container_for_window(source_peer);
+        wm.m[1].spaces[0].new_container_for_window(PEER);
+        wm.foreground = Some(source_peer.hwnd);
+        wm.admit(APP, WindowManagerEvent::Show, true, false)?;
+        assert_eq!(TARGET_GLOBALS.get(), 0, "stacking request entered the captured destination");
+        assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100, true));
+        assert_eq!(wm.m[1].spaces[0].containers.len(), 1);
+        assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER]);
+        let a = &wm.m[0].spaces[0];
+        if source_append {
+            assert_eq!(a.containers.len(), 1);
+            assert_eq!(a.containers[0].windows, [source_peer, APP]);
+        } else {
+            assert_eq!(a.containers.len(), 2);
+            assert_eq!(a.containers[0].windows, [source_peer]);
+            assert_eq!(a.containers[1].windows, [APP]);
+        }
+        assert_eq!(wm.selected, 0);
+        assert_eq!(NATIVE_FOREGROUND.get(), Some(source_peer.hwnd));
+        assert_eq!(PHYSICAL.get(), 1);
+        let seen = effects();
+        assert_eq!(seen, if source_append {
+            vec!["launcher-unconfirmed", "launcher-globals", "ordinary-update", "stackbar"]
+        } else {
+            vec!["launcher-unconfirmed", "launcher-globals", "ordinary-update"]
+        });
+    }
+    Ok(())
+}
 #[cfg(repaired)]
-fn assert_late_move_rolls_back(append: bool) -> Result<()> {
+#[test]
+fn late_move_during_split_restores_b_peer_rectangle() -> Result<()> {
     let mut wm = manager(false);
-    wm.append = append;
     wm.m[1].spaces[0].new_container_for_window(PEER);
     wm.bounce = true;
     wm.admit(APP, WindowManagerEvent::Show, true, false)?;
     assert_eq!(PHYSICAL.get(), 1);
-    assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100, true), "late move left B peer geometry or visibility speculative (append={append})");
+    assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100, true), "late move left B peer geometry or visibility speculative");
     assert_eq!(wm.m[1].spaces[0].containers.len(), 1);
     assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER]);
     assert_eq!(wm.m[0].spaces[0].containers[0].windows, [APP]);
@@ -405,43 +461,17 @@ fn assert_late_move_rolls_back(append: bool) -> Result<()> {
     assert_eq!(seen, ["launcher-globals", "launcher-write", "peer-layout", "peer-rollback",
                       "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
     Ok(())
-}
-#[cfg(repaired)]
-#[test]
-fn late_move_during_split_restores_b_peer_rectangle() -> Result<()> {
-    assert_late_move_rolls_back(false)
-}
-#[cfg(repaired)]
-#[test]
-fn late_move_during_append_keeps_the_previous_stack_head_visible() -> Result<()> {
-    assert_late_move_rolls_back(true)
-}
-#[cfg(scoped_peer_turn)]
-#[test]
-fn settled_append_hides_previous_head_only_after_geometry_commits() -> Result<()> {
-    let mut wm = manager(false);
-    wm.append = true;
-    wm.m[1].spaces[0].new_container_for_window(PEER);
-    wm.admit(APP, WindowManagerEvent::Show, true, false)?;
-    assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (50, false));
-    assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER, APP]);
-    assert_eq!(effects(), ["launcher-globals", "launcher-write", "peer-layout", "hide-peer"]);
-    Ok(())
-}
-#[cfg(repaired)]
+}#[cfg(repaired)]
 #[test]
 fn precommit_bounce_never_writes_peer_rectangle_or_visibility() -> Result<()> {
-    for append in [false, true] {
-        let mut wm = manager(false);
-        wm.append = append;
-        wm.m[1].spaces[0].new_container_for_window(PEER);
-        wm.early_bounce = true;
-        wm.admit(APP, WindowManagerEvent::Show, true, false)?;
-        assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER]);
-        assert_eq!(wm.m[0].spaces[0].containers[0].windows, [APP]);
-        assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100, true));
-        assert_eq!(effects(), ["launcher-globals", "launcher-write", "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
-    }
+    let mut wm = manager(false);
+    wm.m[1].spaces[0].new_container_for_window(PEER);
+    wm.early_bounce = true;
+    wm.admit(APP, WindowManagerEvent::Show, true, false)?;
+    assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER]);
+    assert_eq!(wm.m[0].spaces[0].containers[0].windows, [APP]);
+    assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100, true));
+    assert_eq!(effects(), ["launcher-globals", "launcher-write", "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
     Ok(())
 }
 #[cfg(repaired)]
