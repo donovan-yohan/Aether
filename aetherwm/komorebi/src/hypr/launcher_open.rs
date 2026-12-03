@@ -72,28 +72,23 @@ pub(super) fn initial_placement(
         return None;
     }
     let pair = s.target.destination(wm)?;
-    // A nonordinary target or a conflicting app rule stays on the ordinary
-    // admission path. Consume the first root even then; a later one cannot redeem it.
-    let first = s.first.get_or_insert_with(|| {
-        let monitor = &wm.monitors()[pair.0];
-        let workspace = &monitor.workspaces()[pair.1];
-        FirstRoot {
-            hwnd,
-            owner,
-            eligible: !monitor.desktop_reveal.is_active()
-                && workspace.tile
-                && workspace.monocle_container.is_none()
-                && workspace.maximized_window.is_none()
-                && workspace.preselected_container_idx.is_none()
-                && policy::initial_placement_may_route(wm.known_hwnds.get(&hwnd).copied(), pair)
-                && !workspace.containers().iter().any(|container| container.locked)
-                && super::super::rules::launcher_allows_new_window(Window::from(hwnd)),
-        }
-    });
-    (first.eligible
-        && (first.hwnd, first.owner) == (hwnd, owner)
-        && policy::initial_placement_may_route(wm.known_hwnds.get(&hwnd).copied(), pair))
-        .then_some((pair, owner))
+    // Latch only the first exact root. An ignored Uncloak is not admission:
+    // check today's workspace and rules before returning a placement for Show.
+    let first = s.first.get_or_insert(FirstRoot { hwnd, owner, eligible: true });
+    if (first.hwnd, first.owner) != (hwnd, owner) || !first.eligible {
+        return None;
+    }
+    let monitor = &wm.monitors()[pair.0];
+    let workspace = &monitor.workspaces()[pair.1];
+    first.eligible = !monitor.desktop_reveal.is_active()
+        && workspace.tile
+        && workspace.monocle_container.is_none()
+        && workspace.maximized_window.is_none()
+        && workspace.preselected_container_idx.is_none()
+        && policy::initial_placement_may_route(wm.known_hwnds.get(&hwnd).copied(), pair)
+        && !workspace.containers().iter().any(|container| container.locked)
+        && super::super::rules::launcher_allows_new_window(Window::from(hwnd));
+    first.eligible.then_some((pair, owner))
 }
 
 pub(super) fn placement_failed(hwnd: isize, owner: (u32, u32)) {

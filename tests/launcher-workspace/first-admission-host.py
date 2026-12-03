@@ -40,6 +40,9 @@ thread_local! {
     static FRESH_ACTIVATION: Cell<bool> = const { Cell::new(true) };
     static REFUSE: Cell<bool> = const { Cell::new(false) };
     static BOUNCE: Cell<bool> = const { Cell::new(false) };
+    static BOUNCE_BEFORE_READBACK: Cell<bool> = const { Cell::new(false) };
+    static PEER_RECT: Cell<i32> = const { Cell::new(100) };
+    static PEER_VISIBLE: Cell<bool> = const { Cell::new(true) };
     static REPLACE: Cell<bool> = const { Cell::new(false) };
     static TAKE_FOREGROUND: Cell<bool> = const { Cell::new(false) };
 }
@@ -53,7 +56,7 @@ impl WindowsApi {
         effect("launcher-write");
         if REPLACE.get() { NATIVE_OWNER.set((42,26)); return Err("replacement"); }
         if REFUSE.get() { return Err("injected write refusal"); }
-        PHYSICAL.set(rect.0);
+        PHYSICAL.set(if BOUNCE_BEFORE_READBACK.get() { 1 } else { rect.0 });
         if TAKE_FOREGROUND.get() { NATIVE_FOREGROUND.set(Some(PEER.hwnd)); }
         Ok(())
     }
@@ -75,7 +78,7 @@ struct Window { hwnd: isize, legacy_float: bool }
 impl Window {
     fn center(&mut self, _: &(), _: bool) -> Result<()> { effect("center"); Ok(()) }
     fn focus(self, _: bool) -> Result<()> { effect("focus"); Ok(()) }
-    fn hide(self) { effect("hide-peer"); }
+    fn hide(self) { effect("hide-peer"); if self == PEER { PEER_VISIBLE.set(false); } }
 }
 #[derive(Clone, Copy)]
 enum WindowManagerEvent { Show, Manage(Window), TopLevelObservation(WinEvent, Window, Owner, u64) }
@@ -132,6 +135,7 @@ impl Workspace {
         if let Some(rect) = rect {
             assert_eq!(rect.0, self.display);
             effect("peer-layout");
+            if self.containers.len() > 1 { PEER_RECT.set(50); }
             if BOUNCE.get() { PHYSICAL.set(1); }
         } else {
             effect("launcher-write");
@@ -166,7 +170,7 @@ mod stackbar_manager { pub fn send_notification() { super::effect("stackbar"); }
 struct WindowManager {
     m: [Monitor; 2], chooser_grant: bool, work_area_offset: (), mouse_follows_focus: bool,
     selected: usize, foreground: Option<isize>, physical: usize, profile_float: bool,
-    bounce: bool, replace: bool, take_foreground: bool, receipt_fresh: bool,
+    bounce: bool, early_bounce: bool, append: bool, replace: bool, take_foreground: bool, receipt_fresh: bool,
 }
 impl WindowManager {
     /* FOREGROUND */
@@ -187,6 +191,9 @@ impl WindowManager {
         FRESH_ACTIVATION.set(self.receipt_fresh);
         REFUSE.set(self.m[1].spaces[0].failed);
         BOUNCE.set(self.bounce);
+        BOUNCE_BEFORE_READBACK.set(self.early_bounce);
+        PEER_RECT.set(100);
+        PEER_VISIBLE.set(true);
         REPLACE.set(self.replace);
         TAKE_FOREGROUND.set(self.take_foreground);
         let original_event = chooser_event;
@@ -205,7 +212,7 @@ impl WindowManager {
     }
     fn window_management_behaviour(&self, m: usize, _: usize) -> Behaviour {
         Behaviour {
-            float_override: m == 1 && self.profile_float, floating_layer_override: false, current_behaviour: WindowContainerBehaviour::Create,
+            float_override: m == 1 && self.profile_float, floating_layer_override: false, current_behaviour: if m == 1 && self.append { WindowContainerBehaviour::Append } else { WindowContainerBehaviour::Create },
             float_override_placement: Placement::Center, floating_layer_placement: Placement::Center, float_rule_placement: Placement::Center,
         }
     }
@@ -215,7 +222,7 @@ fn manager(chooser_grant: bool) -> WindowManager {
         m: std::array::from_fn(|i| Monitor {spaces:[Workspace {tile:true, display:i as isize + 1, ..Default::default()}], id:i as isize + 1}),
         chooser_grant, work_area_offset: (), mouse_follows_focus: false,
         selected: 0, foreground: None, physical: 0, profile_float: false,
-        bounce: false, replace: false, take_foreground: false, receipt_fresh: true,
+        bounce: false, early_bounce: false, append: false, replace: false, take_foreground: false, receipt_fresh: true,
     }
 }
 fn expected(base: &[&'static str], repair_only: &[&'static str]) -> Vec<&'static str> {
@@ -341,15 +348,59 @@ fn replacement_during_the_inline_write_has_no_membership_or_fallback() -> Result
 }
 #[cfg(repaired)]
 #[test]
-fn bounced_child_does_not_keep_a_tile_beside_an_unrelated_destination_peer() -> Result<()> {
-    let mut wm = manager(false);
-    wm.m[1].spaces[0].new_container_for_window(PEER);
-    wm.bounce = true;
-    wm.admit(APP, WindowManagerEvent::Show, true, false)?;
-    assert_eq!(wm.m[1].spaces[0].containers.len(), 1);
-    assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER]);
-    assert_eq!(wm.m[0].spaces[0].containers[0].windows, [APP]);
-    assert_eq!(effects(), ["launcher-globals", "launcher-write", "peer-layout", "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
+fn late_move_after_child_readback_cannot_leave_peer_geometry_ahead_of_membership() -> Result<()> {
+    for append in [false, true] {
+        let mut wm = manager(false);
+        wm.append = append;
+        wm.m[1].spaces[0].new_container_for_window(PEER);
+        wm.bounce = true; // Later native move during the first peer write.
+        wm.admit(APP, WindowManagerEvent::Show, true, false)?;
+        assert_eq!(PHYSICAL.get(), 1);
+        let peer_effects = (PEER_RECT.get(), PEER_VISIBLE.get());
+        if !wm.m[1].spaces[0].containers.iter().any(|c| c.windows.contains(&APP)) {
+            assert_eq!(peer_effects, (100, true), "rolled-back layout left a foreign native effect");
+        }
+        // The inline child write/readback was successful. The later move is not
+        // a failed insertion; there is no second first-admission on A.
+        assert!(!wm.m[0].spaces[0].containers.iter().any(|c| c.windows.contains(&APP)));
+        assert_eq!(wm.m[1].spaces[0].containers.last().unwrap().windows.back(), Some(&APP));
+        assert_eq!(peer_effects, if append { (100, false) } else { (50, true) });
+        let seen = effects();
+        assert_eq!(seen[..3], ["launcher-globals", "launcher-write", "peer-layout"]);
+        assert!(seen.contains(&"launcher-unconfirmed"), "late move was incorrectly confirmed");
+    }
+    Ok(())
+}
+#[cfg(repaired)]
+#[test]
+fn precommit_bounce_never_writes_peer_rectangle_or_visibility() -> Result<()> {
+    for append in [false, true] {
+        let mut wm = manager(false);
+        wm.append = append;
+        wm.m[1].spaces[0].new_container_for_window(PEER);
+        wm.early_bounce = true;
+        wm.admit(APP, WindowManagerEvent::Show, true, false)?;
+        assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER]);
+        assert_eq!(wm.m[0].spaces[0].containers[0].windows, [APP]);
+        assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100, true));
+        assert_eq!(effects(), ["launcher-globals", "launcher-write", "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
+    }
+    Ok(())
+}
+#[cfg(repaired)]
+#[test]
+fn genuine_foreground_also_selects_the_ordinary_float_fallback() -> Result<()> {
+    for (captured, current, selected) in [((41,25), APP.hwnd, 1), ((42,26), APP.hwnd, 0), ((41,25), PEER.hwnd, 0)] {
+        let mut wm = manager(false);
+        wm.physical = 1;
+        wm.foreground = Some(current);
+        wm.admit(APP, WindowManagerEvent::TopLevelObservation(WinEvent::SystemForeground, APP, captured, 7), true, true)?;
+        assert_eq!(wm.m[1].spaces[0].floats.front(), Some(&APP));
+        assert_eq!(wm.selected, selected, "configured float lost or stole genuine foreground");
+        let seen = effects();
+        assert_eq!(seen[..4], ["launcher-unconfirmed", "launcher-globals", "center", "destination-update"]);
+        assert!(!seen.contains(&"focus"));
+    }
     Ok(())
 }
 #[cfg(repaired)]

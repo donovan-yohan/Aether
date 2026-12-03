@@ -206,7 +206,7 @@ pub(crate) fn observe_top_level(
         let owner = WindowsApi::window_thread_process_id(window.hwnd);
         let activation = if kind == WinEvent::SystemForeground
             && owner.0 != 0
-            && crate::desktop_reveal::managed_presentation()
+            && owner.1 != 0
             && WindowsApi::foreground_window().ok() == Some(window.hwnd)
         {
             crate::desktop_reveal::observe_native_foreground(window.hwnd, owner, event_time, uptime())

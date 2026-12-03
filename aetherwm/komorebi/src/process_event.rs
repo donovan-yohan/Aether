@@ -882,8 +882,9 @@ impl WindowManager {
                                 }
                             }
 
-                            if open_here {
+                            if let Some((_, owner)) = existing_workspace_placement {
                                 self.update_focused_workspace_by_monitor_idx(focused_monitor_idx)?;
+                                self.reconcile_first_launcher_foreground(window, owner, original_event, focused_monitor_idx);
                             } else if !launch_float {
                                 // A chooser float adds membership only: even updating
                                 // the existing tiles would submit unnecessary writes.
@@ -1591,7 +1592,7 @@ impl WindowManager {
         activation: u64,
         location: (usize, usize),
     ) -> eyre::Result<Option<ResolvedObservation>> {
-        if !crate::desktop_reveal::native_foreground_fresh(activation, window.hwnd, owner)
+        if !crate::desktop_reveal::managed_native_foreground_fresh(activation, window.hwnd, owner)
             || WindowsApi::foreground_window().ok() != Some(window.hwnd)
             || WindowsApi::window_thread_process_id(window.hwnd) != owner
             || self.desktop_fallback_focus(window)

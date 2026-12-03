@@ -9,6 +9,7 @@ This is launcher intent, not a change to Windows hover activation or AetherWM wo
 From the repository root, using Python with PySide6 and a C++20 compiler:
 
 ```sh
+scratch=$(mktemp -d) || exit 1
 python tests/launcher-targeting/qt_host.py "$scratch/launcher-targeting"
 node --test tests/panel-fullscreen/*.test.mjs tests/launcher-workspace/launcher.test.mjs
 ```

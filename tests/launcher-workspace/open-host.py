@@ -65,6 +65,8 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         'multi-visit': ('visited',0,1,0,1,'None'),
         'multi-here-visit': ('launched',1,1,1,0,'Some((1, 1))'),
         'multi-cross-aftergrant-focus': ('launched',1,1,1,0,'Some((1, 1))'),
+        'multi-cross-aftergrant-focus-afteruncloak-locked': ('unconfirmed',1,1,1,0,'Some((0, 0))'),
+        'multi-cross-aftergrant-focus-afteruncloak': ('launched',1,1,1,0,'Some((1, 1))'),
         'multi-cross-aftergrant-focus-firstactivate': ('launched',1,1,1,0,'Some((1, 1))'),
         'multi-cross-aftergrant-focus-failedtile': ('unconfirmed',1,1,1,0,'Some((1, 1))'),
         'multi-cross-aftergrant-retire': ('unconfirmed',1,1,1,0,'Some((0, 0))'),

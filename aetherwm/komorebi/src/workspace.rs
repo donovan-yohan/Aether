@@ -956,7 +956,7 @@ impl Workspace {
 
     /// First admission owns no prior membership. Stage just the child's native
     /// placement before changing any live member or hiding an old stack head.
-    /// `Ok(false)` keeps a physically landed child but cannot certify the layout.
+    /// `Ok(false)` keeps the committed tile but cannot certify the final placement.
     pub(crate) fn admit_launcher_tile(
         &mut self,
         window: Window,
@@ -1004,32 +1004,20 @@ impl Workspace {
                 return Err(error);
             }
         };
-        // Do not replace the live workspace: its route and pending layout
-        // identities must survive a successful first placement.
-        let previous_layer = self.layer;
-        std::mem::swap(&mut self.containers, &mut trial.containers);
-        std::mem::swap(&mut self.resize_dimensions, &mut trial.resize_dimensions);
-        std::mem::swap(&mut self.latest_layout, &mut trial.latest_layout);
+        // The child reached its destination: commit before sending any peer
+        // effects. A subsequent native move belongs to ordinary reconciliation,
+        // not a rollback that would orphan those peer writes.
+        self.containers = trial.containers;
+        self.resize_dimensions = trial.resize_dimensions;
+        self.latest_layout = trial.latest_layout;
         self.layer = WorkspaceLayer::Tiling;
         let settled = self.update_launcher_tiles(window.hwnd, owner, &consent, Some(staged)).is_ok();
-        if !on_target() {
-            self.containers = trial.containers;
-            self.resize_dimensions = trial.resize_dimensions;
-            self.latest_layout = trial.latest_layout;
-            self.layout = trial.layout;
-            self.layout_base = trial.layout_base;
-            self.layout_options = trial.layout_options;
-            self.window_container_behaviour = trial.window_container_behaviour;
-            self.layer = previous_layer;
-            discard_split();
-            eyre::bail!("launcher tile left the destination during layout");
-        }
         if appended && let Some(container) = self.container_for_window(window.hwnd) {
             for peer in container.windows().iter().filter(|peer| peer.hwnd != window.hwnd) {
                 peer.hide();
             }
         }
-        Ok(settled)
+        Ok(settled && on_target())
     }
 
     pub(crate) fn update_launcher_tiles(

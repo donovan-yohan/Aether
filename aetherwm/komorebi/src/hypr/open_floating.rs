@@ -451,7 +451,7 @@ pub(crate) fn claim(
     if !root.still_owns() {
         return None;
     }
-    if !allows_placement {
+    if !allows_placement || Instant::now() >= reservation.expires {
         // Leave this exact root on the ordinary placement path. Do not promote a later root.
         reservation.phase = Phase::Refused(Vec::new());
         return Some(false);

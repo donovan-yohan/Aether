@@ -564,7 +564,21 @@ impl Child {
             } else {
                 WindowManagerEvent::Show(1, Window::from(40))
             };
+            if case().contains("afteruncloak") {
+                // The WM computes placement before its legacy Uncloak-ignore branch.
+                let (_, _, uncloak) = w.launcher_observation(WindowManagerEvent::Uncloak(1, Window::from(40)), None);
+                assert_eq!(uncloak.map(|(pair, _)| pair), Some((1, 1)));
+                // No membership was inserted during that turn.
+                assert!(!w.known_hwnds.contains_key(&40));
+                if case().contains("locked") { w.ms[1].ws[1].tiles[0].locked = true; }
+            }
             let (observed, first_show, placement) = w.launcher_observation(event, None);
+            if case().contains("afteruncloak-locked") {
+                assert!(placement.is_none(), "a later Show reused eligibility after a container lock");
+                w.ms[1].ws[1].tiles[0].locked = false;
+                assert!(host::placement(&w, 41).is_none(), "a sibling inherited the failed grant");
+                assert!(host::placement(&w, 40).is_none(), "a spent grant revived after unlock");
+            }
             if case().contains("firstactivate") {
                 assert!(matches!(observed, WindowManagerEvent::Show(1, Window{hwnd:40})));
                 assert_eq!(first_show, Some((40,1)));
