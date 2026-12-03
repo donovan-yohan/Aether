@@ -30,6 +30,7 @@ Use a private `TMPDIR` and a macOS Qt 6.10.2 SDK (`QT_ROOT`, including qtbase an
 ```sh
 node --test tests/launcher-workspace/launcher.test.mjs tests/launcher-workspace/crash-custody.test.mjs
 python3 tests/launcher-workspace/open-host.py
+python3 tests/launcher-workspace/first-admission-host.py
 cmake -S tests/launcher-workspace/open-settings -B "$TMPDIR/prefs" -DCMAKE_PREFIX_PATH="$QT_ROOT"
 cmake --build "$TMPDIR/prefs" -j4
 ctest --test-dir "$TMPDIR/prefs" --output-on-failure

@@ -1047,7 +1047,7 @@ enum SubCommand {
         /// Choose an executable in the native Open Floating dialog.
         #[arg(long)]
         choose: bool,
-        #[arg(long, hide = true, requires = "choose")]
+        #[arg(long, hide = true, requires = "choose", conflicts_with = "executable")]
         wait_for_parent: bool,
     },
     #[clap(hide = true)]
@@ -1656,8 +1656,8 @@ fn open_floating_accepts_exactly_one_selection_source() {
     }
     let from_wm = Opts::try_parse_from(["aetherwmc", "open-floating", "--choose", "--wait-for-parent"]).unwrap();
     assert!(matches!(from_wm.subcmd, SubCommand::OpenFloating { choose: true, wait_for_parent: true, executable: None }));
-    for args in [vec![], vec!["--choose", path], vec![path, "another.exe"], vec![path, "--wait-for-parent"]] {
-        assert!(Opts::try_parse_from(["aetherwmc", "open-floating"].into_iter().chain(args)).is_err());
+    for args in [vec![], vec!["--choose", path], vec![path, "another.exe"], vec![path, "--wait-for-parent"], vec!["--wait-for-parent"]] {
+        assert!(Opts::try_parse_from(["aetherwmc", "open-floating"].into_iter().chain(args.iter().copied())).is_err(), "accepted {args:?}");
     }
 }
 
