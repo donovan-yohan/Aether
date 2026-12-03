@@ -70,8 +70,10 @@ with tempfile.TemporaryDirectory(prefix='aether-overview-layout-') as tmp:
     (stage / 'Cargo.toml').write_text(
         '[package]\nname="aether-overview-layout-host"\nversion="0.0.0"\nedition="2024"\n'
         '[lib]\npath="fixture.rs"\n[dependencies]\ncolor-eyre="=0.6.5"\nparking_lot="=0.12.5"\n'
+        'uuid={version="=1.23.1",features=["v4"]}\n'
         f'komorebi-layouts={{path={layouts}}}\n', encoding='utf-8',
     )
     env = os.environ | {'CARGO_TARGET_DIR': os.environ.get('AETHER_OVERVIEW_HOST_TARGET', str(stage / 'target'))}
     subprocess.run(['cargo', 'test', '--offline', '--manifest-path', str(stage / 'Cargo.toml'),
-                    '--lib', '--', 'overview_edit::', '--test-threads=1'], env=env, check=True)
+                    '--lib', '--', 'overview_edit::', 'dwindle_tree::refused_launcher_split_restores_exact_prior_geometry',
+                    '--test-threads=1'], env=env, check=True)
