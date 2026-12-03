@@ -483,4 +483,5 @@ with tempfile.TemporaryDirectory(prefix='aether-first-admission-') as td:
     (path/'fixture.rs').write_text(generated)
     exe = path/('fixture.exe' if os.name == 'nt' else 'fixture')
     subprocess.run(['rustc', '--edition=2024', '--test', '-Awarnings', *(['--cfg', 'repaired'] if repair else []), *(['--cfg', 'scoped_peer_turn'] if plan else []), str(path/'fixture.rs'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    # The facade reuses the same HWNDs; the extracted native lanes are global.
+    subprocess.run([str(exe), "--test-threads=1"], check=True)
