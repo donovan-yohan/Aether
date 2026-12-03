@@ -51,6 +51,9 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
     tiles = region((wm/'workspace.rs').read_text(), 'for (window, rect, top) in &moves {', '\n            }')
     server = server.replace('// TILE_WRITES', tiles)
     tile = region((wm/'workspace.rs').read_text(), "struct LauncherTile<'a>", '#[allow(clippy::struct_field_names)]')
+    # Transfer tests use no first tile; satisfy only the opaque staged-tree type.
+    if 'crate::dwindle_tree::PreparedSplit' in tile:
+        server += '\nmod dwindle_tree { pub struct PreparedSplit; }\n'
     server = server.replace('// LAUNCHER_TILE', '#[derive(Clone, Copy)]\n'+tile)
     server = server.replace('// FIRST_PLAN_FIELD', 'first_plan: None,' if 'first_plan:' in tile else '')
     server = server.replace('// NATIVE_CROSS', region((wm/'window.rs').read_text(),

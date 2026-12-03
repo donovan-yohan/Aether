@@ -25,6 +25,8 @@ Bring transfers one unlocked, single-window tile or managed float, not a selecte
 
 An authenticated first float still honors configured centering and resize when its route is current. This first center is synchronous and non-activating, and the WM adds membership only after rechecking the same owner and display. A busy lane, a failed center, or a changed owner/display leaves this event unconfirmed, without a delayed center or relaunch.
 
+A physical-workspace fallback that would create a tile uses the same first-layout writer, but cannot move the child back to a display it has already left. It measures the ordinary split before editing the model and publishes the proposed layout and tree only on successful admission. The one-shot route does not retry if safe staged placement is unavailable (for example, a live reveal visit or a layout requiring visibility changes); later ordinary window events are unaffected.
+
 If a peer loses its captured PID/TID during first-tile planning or placement, the result is **unconfirmed**. Aether will not write to the replacement or add the child to the stale layout in that event. If the child is on a different valid display, its ordinary workspace can still admit it once. If it is on the affected workspace, Aether waits for ordinary window events instead of retiling the stale peer.
 
 ## Reproduce source-level checks
@@ -58,6 +60,8 @@ done
 `AETHER_TEST_FILTER=review_ python3 tests/launcher-workspace/first-admission-host.py` isolates the chooser replay, rule-time display/owner changes and layout-peer replacement schedules. It compiles the event consumer's defer/ignore/admission sections, chooser queue/bind/receipt, and first-tile planner and grouped writer. HWND facts, rule timing, layout rectangles and native effects are controlled boundaries, not signed-in Windows observations. `AETHER_PROBE_SOURCE` can point it at an archive of exact predecessor `bd4041022c0fe25b9778ff6476d4572b44182280` to see the defect paths with the same fixture.
 
 `AETHER_TEST_FILTER=custody_ python3 tests/launcher-workspace/first-admission-host.py` exercises the production first-center geometry, ordinary submit, owner-checked writer, and final peer/child commit fence against recorded native effects. Use `AETHER_PROBE_SOURCE` with an archive of exact predecessor `5b26dac42cb61eb5fff1c27825435e9acde8c7c8` to reproduce the stale-owner and stale-display failures.
+
+`AETHER_TEST_FILTER=split_custody_ python3 tests/launcher-workspace/first-admission-host.py` drives the real mouse-side measurement, container insertion, dwindle split, grouped writer and fallback caller. It records a child leaving or being replaced during the fallback cursor read and also checks a move at the actual native writer and a stable split on the indicated side. `AETHER_PROBE_SOURCE` can replay the same fixture against exact `5b0b06baeaea37025863d3fd377f8b1ecf5a6463`.
 
 ### Release repair witnesses (parent `d46bb7cb8521062bbe7bc3f8f858212272413177`)
 

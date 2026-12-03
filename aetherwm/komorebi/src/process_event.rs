@@ -794,7 +794,9 @@ impl WindowManager {
                                     let monitor = &mut self.monitors_mut()[pair.0];
                                     let id = monitor.id;
                                     monitor.update_workspace_globals(pair.1, offset);
-                                    match monitor.workspaces_mut()[pair.1].admit_launcher_tile(window, owner, id) {
+                                    match monitor.workspaces_mut()[pair.1].admit_launcher_tile(
+                                        window, owner, id, crate::workspace::FirstTileRoute::Destination,
+                                    ) {
                                         Ok(FirstLauncherTile::Settled) => {
                                             self.reconcile_first_launcher_foreground(window, owner, original_event, pair.0);
                                             break 'admit_first;
@@ -887,6 +889,7 @@ impl WindowManager {
                                     && WindowsApi::window_thread_process_id(window.hwnd) == owner
                                     && !crate::quit::requested()
                             });
+                            let reveal_active = monitor.desktop_reveal.is_active();
                             let workspace = &mut monitor.workspaces_mut()[focused_workspace_idx];
                             let mut appended = false;
                             let floating = launch_float
@@ -935,6 +938,26 @@ impl WindowManager {
                                 }
                                 match behaviour.current_behaviour {
                                     WindowContainerBehaviour::Create => {
+                                        if let Some((physical, owner)) = launch_route {
+                                            // This writer cannot retire a visibility visit as part of admission.
+                                            if reveal_active {
+                                                break 'admit_first;
+                                            }
+                                            // Once on the ordinary physical route, a Create is
+                                            // attempted once and must not move the child back.
+                                            match workspace.admit_launcher_tile(
+                                                window, owner, physical, crate::workspace::FirstTileRoute::ActualDisplay,
+                                            ) {
+                                                Ok(crate::workspace::FirstLauncherTile::Settled) => {
+                                                    if open_here {
+                                                        self.reconcile_first_launcher_foreground(window, owner, original_event, focused_monitor_idx);
+                                                    }
+                                                }
+                                                Ok(crate::workspace::FirstLauncherTile::PeerChanged) => (),
+                                                Err(error) => tracing::warn!(hwnd = window.hwnd, %error, "launcher fallback tile was not admitted"),
+                                            }
+                                            break 'admit_first;
+                                        }
                                         workspace.new_container_for_window(window);
                                         workspace.layer = WorkspaceLayer::Tiling;
                                     }

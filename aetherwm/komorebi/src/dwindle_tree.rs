@@ -307,8 +307,12 @@ pub fn insert(
             None => return,
         },
     };
-    let new_leaf = Node::Leaf(new_id.to_string());
-    let mut new_leaf = Some(new_leaf);
+    split_leaf(&mut tree, after, target, new_id, side_by_side, new_first);
+    put(&mut trees, tree);
+}
+
+fn split_leaf(tree: &mut Tree, after: &[String], target: &str, new_id: &str, side_by_side: bool, new_first: bool) {
+    let mut new_leaf = Some(Node::Leaf(new_id.to_string()));
     let found = tree.root.replace_leaf(target, &mut |old| {
         let n = new_leaf.take().unwrap_or(Node::Leaf(String::new()));
         let (a, b) = if new_first { (n, old) } else { (old, n) };
@@ -317,18 +321,52 @@ pub fn insert(
     if found {
         tree.order = after.to_vec();
     }
-    put(&mut trees, tree);
 }
 
-/// Undo only the exact speculative split for a new child that never took the slot.
-pub(crate) fn discard_insertion(ids: &[String], child: &str) {
-    let mut trees = TREES.lock();
-    let Some(idx) = trees.iter().position(|tree| tree.order == ids) else { return };
-    let mut tree = trees.remove(idx);
-    if let Some(root) = tree.root.without(child) {
-        tree.root = root;
-        tree.order.retain(|id| id != child);
-        put(&mut trees, tree);
+/// An unpublished split. First-window admission holds the WM lock between
+/// taking the snapshot and publishing it with the admitted workspace model.
+pub(crate) struct PreparedSplit {
+    before: Vec<String>,
+    tree: Tree,
+}
+
+pub(crate) fn prepare_split(
+    before: &[String],
+    after: &[String],
+    target: &str,
+    new_id: &str,
+    side_by_side: bool,
+    new_first: bool,
+    flips: u32,
+    ratios: &[f32],
+) -> Option<PreparedSplit> {
+    let prior = {
+        let trees = TREES.lock();
+        best_tree(&trees, before).map(|i| trees[i].clone())
+    };
+    let mut tree = match prior {
+        Some(tree) => tree,
+        None => Tree { root: chain(before, flips, ratios)?, order: before.to_vec() },
+    };
+    split_leaf(&mut tree, after, target, new_id, side_by_side, new_first);
+    Some(PreparedSplit { before: before.to_vec(), tree })
+}
+
+impl PreparedSplit {
+    pub(crate) fn project(&self, ids: &[String], area: &Rect, padding: i32, p: Params) -> Option<Vec<Rect>> {
+        let tree = reconcile(self.tree.clone(), ids, *area, p)?;
+        Some(tiles(&tree, ids, area, padding, p))
+    }
+
+    pub(crate) fn commit_if(self, current: &dyn Fn() -> bool) -> bool {
+        let mut trees = TREES.lock();
+        // Do not let waiting for the tree outlast the final child witness.
+        if !current() {
+            return false;
+        }
+        let _ = take(&mut trees, &self.before);
+        put(&mut trees, self.tree);
+        true
     }
 }
 
@@ -345,11 +383,15 @@ fn refused_launcher_split_restores_exact_prior_geometry() {
     insert(&peer[..2], &peer, &peer[1], &peer[2], true, false, 0, &[]);
     let original = project_layout(&ids[..3], &area, 4, p).unwrap();
     let peer_before = project_layout(&peer, &area, 4, p).unwrap();
-    insert(&ids[..3], &ids, &ids[1], &ids[3], true, true, 0, &[]);
-    assert_ne!(project_layout(&ids, &area, 4, p).unwrap()[1], original[1]);
-    discard_insertion(&ids, &ids[3]);
+    let refused = prepare_split(&ids[..3], &ids, &ids[1], &ids[3], true, true, 0, &[]).unwrap();
+    let projected = refused.project(&ids, &area, 4, p).unwrap();
+    assert_ne!(projected[1], original[1]);
+    assert_eq!(project_layout(&ids[..3], &area, 4, p), Some(original.clone()));
+    assert!(!refused.commit_if(&|| false));
     assert_eq!(project_layout(&ids[..3], &area, 4, p), Some(original));
     assert_eq!(project_layout(&peer, &area, 4, p), Some(peer_before));
+    assert!(prepare_split(&ids[..3], &ids, &ids[1], &ids[3], true, true, 0, &[]).unwrap().commit_if(&|| true));
+    assert_eq!(project_layout(&ids, &area, 4, p), Some(projected));
 }
 
 /// togglesplit / resizeactive on a workspace with a tree; false when it has none (the chain dwindle handles it)

@@ -926,9 +926,10 @@ impl WindowsApi {
         owner: (u32, u32),
         layout: Rect,
         peers: &[LauncherPeerPlacement],
+        may_start: &dyn Fn() -> bool,
         consent: &dyn Fn() -> bool,
         on_target: &dyn Fn() -> bool,
-        commit: impl FnOnce(),
+        commit: impl FnOnce(&dyn Fn() -> bool) -> bool,
     ) -> eyre::Result<bool> {
         let mut hwnds = vec![hwnd];
         hwnds.extend(peers.iter().map(|&(peer, _, _)| peer));
@@ -947,7 +948,7 @@ impl WindowsApi {
             }
             let mut inverse = Vec::new();
             let applied = (|| -> eyre::Result<bool> {
-                Self::position_window_owned_now(hwnd, &layout, false, Some((owner, &|| consent() && peers_current())))?;
+                Self::position_window_owned_now(hwnd, &layout, false, Some((owner, &|| peers_current() && may_start())))?;
                 if !peers_current() {
                     return Ok(false);
                 }
@@ -969,15 +970,19 @@ impl WindowsApi {
                 }
                 Ok(true)
             })();
-            let stale = matches!(applied, Ok(false)) || !peers_current();
+            let stale = std::cell::Cell::new(matches!(applied, Ok(false)) || (applied.is_err() && !peers_current()));
             let applied = applied.and_then(|ok| {
-                // The peer sweep can itself outlast the child's display/owner.
-                // This must be the last fallible observation before publishing.
-                if ok && !stale && (!on_target() || !consent()) {
+                // Once the commit owns any model state it needs, check peers
+                // and then the child before publishing either tree or model.
+                if ok && !commit(&|| {
+                    stale.set(!peers_current());
+                    !stale.get() && on_target() && consent()
+                }) {
                     eyre::bail!("launcher tile left before membership");
                 }
                 Ok(ok)
             });
+            let stale = stale.get();
             if applied.is_err() || stale {
                 for (peer, peer_owner, before) in inverse.into_iter().rev() {
                     if peer_current(peer, peer_owner)
@@ -988,7 +993,6 @@ impl WindowsApi {
                 }
                 return if stale { Ok(false) } else { applied };
             }
-            commit();
             Ok(true)
         }).ok_or_else(|| eyre::eyre!("launcher layout lane busy"))?
     }

@@ -60,7 +60,24 @@ struct LauncherTile<'a> {
     consent: &'a dyn Fn() -> bool,
     staged: Option<Rect>,
     /// First admission compiles a geometry plan without writing or changing peer visibility.
-    first_plan: Option<&'a std::cell::Cell<Vec<(Window, Rect, bool)>>>,
+    first_plan: Option<&'a FirstTilePlan<'a>>,
+}
+
+struct FirstTilePlan<'a> {
+    moves: std::cell::Cell<Vec<(Window, Rect, bool)>>,
+    split: Option<&'a crate::dwindle_tree::PreparedSplit>,
+}
+
+enum NewTile {
+    Preselected(usize),
+    First,
+    Split { target: usize, side_by_side: bool, before: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FirstTileRoute {
+    Destination,
+    ActualDisplay,
 }
 
 pub(crate) enum FirstLauncherTile {
@@ -795,6 +812,7 @@ impl Workspace {
         container_padding: i32,
         projection_only: bool,
         resize_dimensions: &[Option<Rect>],
+        split: Option<&crate::dwindle_tree::PreparedSplit>,
     ) -> Vec<Rect> {
         let Some(count) = NonZeroUsize::new(self.containers().len()) else {
             return Vec::new();
@@ -820,12 +838,12 @@ impl Workspace {
                 } else {
                     crate::dwindle_tree::layout
                 };
-                if let Some(tree) = tree_layout(
-                    &ids,
-                    &adjusted_work_area,
-                    container_padding,
-                    crate::dwindle_tree::Params::from(&d),
-                ) {
+                let params = crate::dwindle_tree::Params::from(&d);
+                let computed = match split {
+                    Some(split) => split.project(&ids, &adjusted_work_area, container_padding, params),
+                    None => tree_layout(&ids, &adjusted_work_area, container_padding, params),
+                };
+                if let Some(tree) = computed {
                     layouts = tree;
                 }
             }
@@ -874,7 +892,7 @@ impl Workspace {
             .unwrap_or_default();
         let scrolling = matches!(workspace.layout, Layout::Default(DefaultLayout::Scrolling));
         let tiles = workspace.calculate_tiles(area, padding, true,
-            constrained.as_deref().unwrap_or(&workspace.resize_dimensions));
+            constrained.as_deref().unwrap_or(&workspace.resize_dimensions), None);
         workspace
             .containers()
             .iter()
@@ -968,6 +986,7 @@ impl Workspace {
         window: Window,
         owner: (u32, u32),
         monitor: isize,
+        route: FirstTileRoute,
     ) -> eyre::Result<FirstLauncherTile> {
         if !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
             eyre::bail!("launcher placement deferred until configuration loads");
@@ -978,31 +997,44 @@ impl Workspace {
             .flat_map(|container| container.windows())
             .map(|peer| (peer.hwnd, WindowsApi::window_thread_process_id(peer.hwnd)))
             .collect();
-        let mut trial = self.clone();
-        trial.new_container_for_window(window);
-        let index = trial.container_idx_for_window(window.hwnd).expect("inserted into trial");
-        let ids: Vec<_> = trial.containers().iter().map(|c| c.id.clone()).collect();
+        let measured = self.measure_new_tile();
         let consent = || !crate::quit::requested();
         let on_target = || {
             crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) == monitor
                 && WindowsApi::window_thread_process_id(window.hwnd) == owner
         };
+        let may_start = || {
+            (matches!(route, FirstTileRoute::Destination) || on_target()) && consent()
+        };
+        if !may_start() || WindowsApi::window_thread_process_id(window.hwnd) != owner {
+            eyre::bail!("launcher tile lost its route during split measurement");
+        }
+        let mut trial = self.clone();
+        let split = trial.insert_new_tile(window, measured, true);
         trial.layer = WorkspaceLayer::Tiling;
-        let planned = self.plan_first_launcher_tile(&mut trial, window, owner, &consent, &peer_owners);
+        let planned = self.plan_first_launcher_tile(&mut trial, window, owner, &consent, &peer_owners, split.as_ref());
         let result = planned.and_then(|(child, peers)| {
-            WindowsApi::launcher_first_tile(window.hwnd, owner, child, &peers, &consent, &on_target, || {
+            WindowsApi::launcher_first_tile(window.hwnd, owner, child, &peers, &may_start, &consent, &on_target, |current| {
+                let current = match split {
+                    Some(split) => split.commit_if(current),
+                    None => current(),
+                };
+                if !current {
+                    return false;
+                }
                 // Preserve live workspace and pending display-layout identities.
                 self.containers = trial.containers;
+                self.preselected_container_idx = trial.preselected_container_idx;
                 self.resize_dimensions = trial.resize_dimensions;
                 self.latest_layout = trial.latest_layout;
                 self.layout = trial.layout;
                 self.layout_base = trial.layout_base;
                 self.window_container_behaviour = trial.window_container_behaviour;
                 self.layer = trial.layer;
+                true
             })
         });
         if !matches!(result, Ok(true)) {
-            crate::dwindle_tree::discard_insertion(&ids, &ids[index]);
             if matches!(result, Ok(false)) || peer_owners.iter().any(|(&hwnd, &owner)| {
                 owner.0 == 0 || owner.1 == 0 || WindowsApi::window_thread_process_id(hwnd) != owner
             }) {
@@ -1020,15 +1052,16 @@ impl Workspace {
         owner: (u32, u32),
         consent: &dyn Fn() -> bool,
         peer_owners: &HashMap<isize, (u32, u32)>,
+        split: Option<&crate::dwindle_tree::PreparedSplit>,
     ) -> eyre::Result<(Rect, Vec<crate::windows_api::LauncherPeerPlacement>)> {
-        let moves = std::cell::Cell::new(Vec::new());
-        let plan = LauncherTile { hwnd: window.hwnd, owner, consent, staged: None, first_plan: Some(&moves) };
+        let first = FirstTilePlan { moves: std::cell::Cell::new(Vec::new()), split };
+        let plan = LauncherTile { hwnd: window.hwnd, owner, consent, staged: None, first_plan: Some(&first) };
         if !trial.update_inner(false, None, false, Some(plan))? {
             eyre::bail!("launcher placement deferred until configuration loads");
         }
         let mut child = None;
         let mut peers = Vec::new();
-        for (member, rect, _) in moves.into_inner() {
+        for (member, rect, _) in first.moves.into_inner() {
             if member == window {
                 if child.replace(rect).is_some() {
                     eyre::bail!("launcher layout has duplicate child membership");
@@ -1158,8 +1191,9 @@ impl Workspace {
                 let mut layouts = self.calculate_tiles(
                     adjusted_work_area,
                     container_padding,
-                    projection.is_some(),
+                    projection.is_some() || first_plan.is_some(),
                     constrained_resize.as_deref().unwrap_or(&self.resize_dimensions),
+                    first_plan.and_then(|plan| plan.split),
                 );
                 let should_remove_titlebars = REMOVE_TITLEBARS.load(Ordering::SeqCst);
                 let no_titlebar = NO_TITLEBAR.lock().clone();
@@ -1259,7 +1293,7 @@ impl Workspace {
         }
 
         if let Some(plan) = first_plan {
-            plan.set(moves);
+            plan.moves.set(moves);
         } else if !moves.is_empty() {
             let targets = moves
                 .iter()
@@ -1805,82 +1839,106 @@ impl Workspace {
     }
 
     pub fn new_container_for_window(&mut self, window: Window) {
+        let split = self.measure_new_tile();
+        let _ = self.insert_new_tile(window, split, false);
+    }
+
+    fn measure_new_tile(&self) -> NewTile {
+        if let Some(idx) = self.preselected_container_idx {
+            return NewTile::Preselected(idx);
+        }
+        if self.containers().is_empty() {
+            return NewTile::First;
+        }
+        // Aether: like Hyprland's dwindle, the new window splits the window under the mouse (else the focused
+        // one) and goes on the side the mouse is on - left / right, or top / bottom for a tall window
+        let target = self
+            .container_idx_from_current_point()
+            .unwrap_or_else(|| self.focused_container_idx());
+        // the side: the edge of the hovered tile the mouse is nearest to (Hyprland's smart_split), so a window can
+        // go above, below, left or right of any window - e.g. top-left = hover the top-left window's top edge
+        let rect = self.latest_layout.get(target).copied();
+        let (side_by_side, before) = match (rect, WindowsApi::cursor_pos().ok()) {
+            (Some(r), Some(p)) if r.right > 0 && r.bottom > 0 => {
+                let dx = (p.x - (r.left + r.right / 2)) as f32 / r.right as f32;
+                let dy = (p.y - (r.top + r.bottom / 2)) as f32 / r.bottom as f32;
+                if dx.abs() >= dy.abs() { (true, dx < 0.0) } else { (false, dy < 0.0) }
+            }
+            (Some(r), _) => (r.right >= r.bottom, false),
+            _ => (true, false),
+        };
+        let before = match crate::animation::FORCE_SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => before,
+        };
+        NewTile::Split { target, side_by_side, before }
+    }
+
+    fn insert_new_tile(
+        &mut self,
+        window: Window,
+        measured: NewTile,
+        staged: bool,
+    ) -> Option<crate::dwindle_tree::PreparedSplit> {
         let mut pending_tree = None;
-        let next_idx = if let Some(idx) = self.preselected_container_idx {
-            let next = idx;
-            self.preselected_container_idx = None;
-            self.remove_container_by_idx(next);
-            next
-        } else if self.containers().is_empty() {
-            0
-        } else {
-            // Aether: like Hyprland's dwindle, the new window splits the window under the mouse (else the focused
-            // one) and goes on the side the mouse is on - left / right, or top / bottom for a tall window
-            let target = self
-                .container_idx_from_current_point()
-                .unwrap_or_else(|| self.focused_container_idx());
-            // the side: the edge of the hovered tile the mouse is nearest to (Hyprland's smart_split), so a window can
-            // go above, below, left or right of any window - e.g. top-left = hover the top-left window's top edge
-            let rect = self.latest_layout.get(target).copied();
-            let (side_by_side, before) = match (rect, WindowsApi::cursor_pos().ok()) {
-                (Some(r), Some(p)) if r.right > 0 && r.bottom > 0 => {
-                    let dx = (p.x - (r.left + r.right / 2)) as f32 / r.right as f32;
-                    let dy = (p.y - (r.top + r.bottom / 2)) as f32 / r.bottom as f32;
-                    if dx.abs() >= dy.abs() { (true, dx < 0.0) } else { (false, dy < 0.0) }
+        let next_idx = match measured {
+            NewTile::Preselected(next) => {
+                self.preselected_container_idx = None;
+                self.remove_container_by_idx(next);
+                next
+            }
+            NewTile::First => 0,
+            NewTile::Split { target, side_by_side, before } => {
+                let next = if before { target } else { target + 1 };
+                let dwindle = matches!(self.layout, Layout::Default(DefaultLayout::BSP))
+                    .then(|| self.layout_options.and_then(|o| o.dwindle))
+                    .flatten();
+                if let Some(d) = dwindle {
+                    pending_tree = Some((
+                        self.containers().iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+                        self.containers()[target].id.clone(),
+                        side_by_side,
+                        before,
+                        d,
+                    ));
                 }
-                (Some(r), _) => (r.right >= r.bottom, false),
-                _ => (true, false),
-            };
-            let before = match crate::animation::FORCE_SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-                1 => true,
-                2 => false,
-                _ => before,
-            };
-            let next = if before { target } else { target + 1 };
-            let dwindle = matches!(self.layout, Layout::Default(DefaultLayout::BSP))
-                .then(|| self.layout_options.and_then(|o| o.dwindle))
-                .flatten();
-            if let Some(d) = dwindle {
-                pending_tree = Some((
-                    self.containers().iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
-                    self.containers()[target].id.clone(),
-                    side_by_side,
-                    before,
-                    d,
-                ));
+                // Aether: several windows opened quickly arrive before the retile that refreshes latest_layout, so the
+                // second one looked up the mouse in a stale layout (wrong tile, indices shifted) - "only works once".
+                // Split the target's rect here right away, so the next new window already sees this one's tile.
+                if let Some(r) = self.latest_layout.get(target).copied() {
+                    let (keep, new) = if side_by_side {
+                        let half = r.right / 2;
+                        let left = Rect { left: r.left, top: r.top, right: half, bottom: r.bottom };
+                        let right = Rect { left: r.left + half, top: r.top, right: r.right - half, bottom: r.bottom };
+                        if before { (right, left) } else { (left, right) }
+                    } else {
+                        let half = r.bottom / 2;
+                        let top = Rect { left: r.left, top: r.top, right: r.right, bottom: half };
+                        let bottom = Rect { left: r.left, top: r.top + half, right: r.right, bottom: r.bottom - half };
+                        if before { (bottom, top) } else { (top, bottom) }
+                    };
+                    self.latest_layout[target] = keep;
+                    let at = next.min(self.latest_layout.len());
+                    self.latest_layout.insert(at, new);
+                }
+                next
             }
-            // Aether: several windows opened quickly arrive before the retile that refreshes latest_layout, so the
-            // second one looked up the mouse in a stale layout (wrong tile, indices shifted) - "only works once".
-            // Split the target's rect here right away, so the next new window already sees this one's tile.
-            if let Some(r) = rect {
-                let (keep, new) = if side_by_side {
-                    let half = r.right / 2;
-                    let left = Rect { left: r.left, top: r.top, right: half, bottom: r.bottom };
-                    let right = Rect { left: r.left + half, top: r.top, right: r.right - half, bottom: r.bottom };
-                    if before { (right, left) } else { (left, right) }
-                } else {
-                    let half = r.bottom / 2;
-                    let top = Rect { left: r.left, top: r.top, right: r.right, bottom: half };
-                    let bottom = Rect { left: r.left, top: r.top + half, right: r.right, bottom: r.bottom - half };
-                    if before { (bottom, top) } else { (top, bottom) }
-                };
-                self.latest_layout[target] = keep;
-                let at = next.min(self.latest_layout.len());
-                self.latest_layout.insert(at, new);
-            }
-            next
         };
 
         let mut container = Container::default();
         container.add_window(window);
         let new_id = container.id.clone();
-
         self.insert_container_at_idx(next_idx, container);
 
         if let Some((before_ids, target_id, side_by_side, new_first, d)) = pending_tree {
             let after: Vec<String> = self.containers().iter().map(|c| c.id.clone()).collect();
+            if staged {
+                return crate::dwindle_tree::prepare_split(&before_ids, &after, &target_id, &new_id, side_by_side, new_first, d.flips, &d.ratios);
+            }
             crate::dwindle_tree::insert(&before_ids, &after, &target_id, &new_id, side_by_side, new_first, d.flips, &d.ratios);
         }
+        None
     }
 
     /// Set a window rule's state without acting on the focused container or foreground HWND.

@@ -38,6 +38,13 @@ api_body = inline + section(api, '    fn position_window_owned_now(', '    pub f
 center = section((root / 'aetherwm/komorebi/src/window.rs').read_text(), '    pub fn center(', '    pub fn set_position(')
 ordinary_submit = section(api, 'fn submit_placement(', 'impl WindowsApi {')
 plan = native[native.index("struct LauncherTile<'a>"):native.index('#[allow(clippy::struct_field_names)]')] if api_body else ''
+insertion = (section(native, '    pub fn new_container_for_window(', "    /// Set a window rule's state")
+             + section(native, '    pub fn container_idx_from_current_point(', '    pub fn hwnd_from_exe(')
+             + section(native, '    pub fn insert_container_at_idx(', '    pub fn container_idx_for_window('))
+tree = (root / 'aetherwm/komorebi/src/dwindle_tree.rs').read_text()
+tree = '\n'.join(line for line in section(tree, 'use crate::core::Rect;', '#[cfg(test)]\n#[test]').splitlines()
+                 if line != 'use parking_lot::Mutex;').replace('TREES.lock()', 'TREES.lock().unwrap()')
+tree += '\nfn contains(node:' + (root / 'aetherwm/komorebi/src/dwindle_tree.rs').read_text().split('fn contains(node:', 1)[1]
 lanes = root / 'aetherwm/komorebi/src/placement_lane.rs'
 if repair:
     body = "'admit_first: {\n" + body + '\n}'
@@ -48,6 +55,17 @@ fixture = r'''
 extern crate self as tracing;
 extern crate self as eyre;
 extern crate self as workspace;
+extern crate self as core;
+extern crate self as komorebi_layouts;
+mod animation { pub static FORCE_SPLIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); }
+#[derive(Clone, Copy, Default)]
+struct DwindleLayoutOptions { flips: u32, ratios: [f32; 4], split_width_multiplier: Option<f32>, default_ratio: Option<f32> }
+#[derive(Clone, Copy)]
+enum DefaultLayout { BSP }
+#[derive(Clone, Copy, Default)]
+enum Layout { #[default] Other, Default(DefaultLayout) }
+#[derive(Clone, Copy)]
+struct LayoutOptions { dwindle: Option<DwindleLayoutOptions> }
 extern crate self as windows_api;
 type LauncherPeerPlacement = (isize, (u32,u32), Rect);
 use std::collections::HashMap;
@@ -71,6 +89,11 @@ static CENTER_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
 fn rect(left: isize) -> Rect { Rect {left: left as i32, ..Rect::default()} }
+impl Rect {
+    fn contains_point(self, (x,y): (i32,i32)) -> bool { self.left <= x && x < self.left + self.right && self.top <= y && y < self.top + self.bottom }
+    fn add_padding(&mut self, padding: i32) { self.left += padding; self.top += padding; self.right -= 2*padding; self.bottom -= 2*padding; }
+}
+struct Point { x:i32, y:i32 }
 #[derive(Clone, Copy)]
 struct HWND(isize);
 const HWND_TOP: HWND = HWND(0);
@@ -123,6 +146,11 @@ thread_local! {
     static REPLACE: Cell<bool> = const { Cell::new(false) };
     static TAKE_FOREGROUND: Cell<bool> = const { Cell::new(false) };
     static SWEEP_MOVE: Cell<bool> = const { Cell::new(false) };
+    static DO_FALLBACK_PROBE: Cell<bool> = const { Cell::new(false) };
+    static AT_FALLBACK: Cell<bool> = const { Cell::new(false) };
+    static MEASURE_READS: Cell<usize> = const { Cell::new(0) };
+    static FALLBACK_FAULT: Cell<u8> = const { Cell::new(0) };
+    static A_PEER_RECT: Cell<i32> = const { Cell::new(100) };
     static CENTER_FAULT: Cell<CenterFault> = const { Cell::new(CenterFault::None) };
     static CENTER_RECT: Cell<Option<Rect>> = const { Cell::new(None) };
 }
@@ -131,12 +159,17 @@ impl WindowsApi {
     /* API_BODY */
     fn window_thread_process_id(hwnd: isize) -> Owner {
         if hwnd == PEER.hwnd {
-            if PEER_RECT.get() == 50 && SWEEP_MOVE.take() { PHYSICAL.set(1); effect("final-peer-sweep"); }
+            if PEER_RECT.get() == 50 && SWEEP_MOVE.take() {
+                PHYSICAL.set(1);
+                AT_FALLBACK.set(DO_FALLBACK_PROBE.get());
+                effect("final-peer-sweep");
+            }
             PEER_OWNER.get()
-        } else { NATIVE_OWNER.get() }
+        } else if hwnd == A_PEER.hwnd { (71,81) } else { NATIVE_OWNER.get() }
     }
     fn window_rect(hwnd: isize) -> Result<Rect> {
         if hwnd == PEER.hwnd { return Ok(rect(PEER_RECT.get() as isize)); }
+        if hwnd == A_PEER.hwnd { return Ok(rect(A_PEER_RECT.get() as isize)); }
         assert_eq!(hwnd, APP.hwnd);
         match CENTER_FAULT.get() {
             CenterFault::OwnerDuringMeasure => { CENTER_FAULT.set(CenterFault::None); NATIVE_OWNER.set((42,26)); }
@@ -145,7 +178,27 @@ impl WindowsApi {
         }
         Ok(Rect {right: 64, bottom: 48, ..Rect::default()})
     }
-    fn shadow_rect(_: HWND) -> Result<Rect> { Ok(Rect::default()) }
+    fn cursor_pos() -> Result<Point> {
+        if AT_FALLBACK.get() {
+            MEASURE_READS.set(MEASURE_READS.get()+1);
+            if MEASURE_READS.get() == 2 {
+                effect("fallback-cursor");
+                match FALLBACK_FAULT.get() {
+                    1 => PHYSICAL.set(2),
+                    2 => NATIVE_OWNER.set((42,26)),
+                    _ => (),
+                }
+            }
+            Ok(Point {x:10,y:35}) // left edge of A's 100×80 tile, not default append-after
+        } else { Ok(Point {x:90,y:35}) }
+    }
+    fn shadow_rect(hwnd: HWND) -> Result<Rect> {
+        if hwnd.0 == APP.hwnd && AT_FALLBACK.get() && FALLBACK_FAULT.get() == 3 {
+            PHYSICAL.set(2);
+            effect("fallback-native-observation");
+        }
+        Ok(Rect::default())
+    }
     fn set_window_pos(hwnd: HWND, rect: &Rect, _: HWND, flags: u32) -> Result<()> {
         assert_ne!(flags & SetWindowPosition::NO_ACTIVATE.bits(), 0);
         if flags & SetWindowPosition::NO_Z_ORDER.bits() == 0 {
@@ -161,12 +214,19 @@ impl WindowsApi {
             return Ok(());
         }
         if hwnd.0 == APP.hwnd {
-            effect("launcher-write");
+            effect(if AT_FALLBACK.get() || rect.left == 1 { "a-child-write" } else { "launcher-write" });
             if REPLACE.get() { NATIVE_OWNER.set((42,26)); return Err("replacement"); }
-            if REFUSE.get() { return Err("injected write refusal"); }
-            PHYSICAL.set(if BOUNCE_BEFORE_READBACK.get() { 1 } else { rect.left as isize });
+            if REFUSE.get() && rect.left == 2 { return Err("injected write refusal"); }
+            if !AT_FALLBACK.get() {
+                PHYSICAL.set(if BOUNCE_BEFORE_READBACK.get() { 1 } else { rect.left as isize });
+            }
             if PEER_SWAP.get() == 2 { PEER_OWNER.set((52,62)); PEER_RECT.set(144); }
             if TAKE_FOREGROUND.get() { NATIVE_FOREGROUND.set(Some(PEER.hwnd)); }
+            return Ok(());
+        }
+        if hwnd.0 == A_PEER.hwnd {
+            effect("a-peer-write");
+            A_PEER_RECT.set(rect.left);
             return Ok(());
         }
         assert_eq!(hwnd.0, PEER.hwnd);
@@ -188,7 +248,7 @@ mod desktop_reveal {
         super::FRESH_ACTIVATION.get() && id == 7 && hwnd == super::APP.hwnd && owner == (41,25)
     }
 }
-mod dwindle_tree { pub fn discard_insertion(_: &[String], _: &str) {} }
+mod dwindle_tree { use std::sync::Mutex; /* DWINDLE */ }
 fn unique_monitor_index(indices: impl Iterator<Item = isize>, actual: isize) -> Option<usize> {
     indices.enumerate().find_map(|(idx,id)| (id == actual).then_some(idx))
 }
@@ -238,10 +298,21 @@ struct Behaviour {
 enum WorkspaceLayer { Floating, #[default] Tiling }
 #[derive(Clone, Default)]
 struct Container { windows: VecDeque<Window>, id: String }
+trait FixtureRing {
+    fn insert_respecting_locks(&mut self, idx: usize, container: Container) -> usize;
+    fn remove_respecting_locks(&mut self, idx: usize) -> Option<Container>;
+}
+impl FixtureRing for Vec<Container> {
+    fn insert_respecting_locks(&mut self, idx: usize, container: Container) -> usize {
+        let idx = idx.min(self.len()); self.insert(idx,container); idx
+    }
+    fn remove_respecting_locks(&mut self, idx: usize) -> Option<Container> { (idx < self.len()).then(|| self.remove(idx)) }
+}
+static IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 impl Container {
     fn windows(&self) -> &VecDeque<Window> { &self.windows }
     fn windows_mut(&mut self) -> &mut VecDeque<Window> { &mut self.windows }
-    fn add_window(&mut self, w: Window) { self.windows.push_back(w); }
+    fn add_window(&mut self, w: Window) { if self.id.is_empty() { self.id = IDS.fetch_add(1, Ordering::SeqCst).to_string(); } self.windows.push_back(w); }
     fn focus_window(&mut self, _: usize) {}
 }
 #[derive(Clone, Default)]
@@ -249,7 +320,8 @@ struct Globals { work_area: Rect }
 #[derive(Clone, Default)]
 struct Workspace {
     tile: bool, globals: Globals, layer: WorkspaceLayer, floats: VecDeque<Window>, containers: Vec<Container>, failed: bool,
-    resize_dimensions: Vec<()>, latest_layout: Vec<()>, layout: (), layout_base: (), layout_options: (),
+    resize_dimensions: Vec<Option<Rect>>, latest_layout: Vec<Rect>, layout: Layout, layout_base: (), layout_options: Option<LayoutOptions>,
+    focus: usize, preselected_container_idx: Option<usize>,
     window_container_behaviour: (), display: isize,
 }
 trait OptionExt<T> { fn ok_or_eyre(self, msg: &'static str) -> Result<T>; }
@@ -262,7 +334,10 @@ impl Workspace {
     fn floating_windows(&self) -> &VecDeque<Window> { &self.floats }
     fn containers(&self) -> &[Container] { &self.containers }
     fn focused_container_mut(&mut self) -> Option<&mut Container> { self.containers.last_mut() }
-    fn new_container_for_window(&mut self, w: Window) { self.containers.push(Container {windows:[w].into(), id:w.hwnd.to_string()}); }
+    /* INSERTION */
+    fn focused_container_idx(&self) -> usize { self.focus }
+    fn focus_container(&mut self, index: usize) { self.focus = index; }
+    fn containers_mut(&mut self) -> &mut Vec<Container> { &mut self.containers }
     fn container_idx_for_window(&self, hwnd: isize) -> Option<usize> { self.containers.iter().position(|c| c.windows.iter().any(|w| w.hwnd == hwnd)) }
     fn container_for_window(&self, hwnd: isize) -> Option<&Container> { self.container_idx_for_window(hwnd).map(|i| &self.containers[i]) }
     fn project_tiles(&self) -> Vec<Option<Rect>> { self.containers.iter().map(|_| Some(rect(self.display))).collect() }
@@ -271,9 +346,23 @@ impl Workspace {
     fn update_inner(&mut self, animate: bool, _: Option<()>, _: bool, plan: Option<LauncherTile<'_>>) -> Result<bool> {
         assert!(!animate);
         let plan = plan.unwrap();
-        let slots = plan.first_plan.expect("launcher plan only; cannot issue native effects");
-        slots.set(self.containers.iter().flat_map(|c| c.windows.iter()).map(|&w|
-            (w, rect(if w == APP { self.display } else { 50 }), false)).collect());
+        let first = plan.first_plan.expect("launcher plan only; cannot issue native effects");
+        #[cfg(guarded_split)]
+        let slots = {
+            if AT_FALLBACK.get() {
+                let ids = self.containers.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+                let area = Rect { left:0, top:0, right:100, bottom:80 };
+                self.latest_layout = first.split.expect("fallback must use the staged dwindle")
+                    .project(&ids, &area, 0, dwindle_tree::Params { multiplier:1.0, default_ratio:0.5 }).unwrap();
+            }
+            &first.moves
+        };
+        #[cfg(not(guarded_split))]
+        let slots = first;
+        slots.set(self.containers.iter().enumerate().flat_map(|(idx,c)| c.windows.iter().map(move |w| (idx,w))).map(|(idx,&w)| {
+            let tile = if AT_FALLBACK.get() { self.latest_layout[idx] } else { rect(if w == APP { self.display } else { 50 }) };
+            (w, tile, false)
+        }).collect());
         if PEER_SWAP.get() == 1 { PEER_OWNER.set((52,62)); }
         Ok(true)
     }
@@ -292,7 +381,9 @@ impl Workspace {
         if self.failed { Err("injected write refusal") } else { Ok(()) }
     }
 }
-struct Monitor { spaces: [Workspace; 1], id: isize }
+struct Reveal(bool);
+impl Reveal { fn is_active(&self) -> bool { self.0 } }
+struct Monitor { spaces: [Workspace; 1], id: isize, desktop_reveal: Reveal }
 impl Monitor {
     fn update_workspace_globals(&mut self, _: usize, _: ()) {
         if self.id == 2 { TARGET_GLOBALS.set(TARGET_GLOBALS.get() + 1); }
@@ -389,6 +480,11 @@ impl WindowManager {
     fn focused_workspace(&self) -> Result<&Workspace> { Ok(&self.m[0].spaces[0]) }
     fn update_focused_workspace(&mut self, _: bool, _: bool) -> Result<()> { effect("ordinary-update"); Ok(()) }
     fn update_focused_workspace_by_monitor_idx(&mut self, m: usize) -> Result<()> {
+        if AT_FALLBACK.get() && self.m[m].spaces[0].contains_window(APP.hwnd) {
+            effect("unowned-fallback-retile");
+            let ws = &self.m[m].spaces[0];
+            APP.set_position(&ws.latest_layout[ws.container_idx_for_window(APP.hwnd).unwrap()], false)?;
+        }
         effect(if m == 1 { "destination-update" } else { "ordinary-update" }); Ok(())
     }
     fn admit(&mut self, window: Window, chooser_event: WindowManagerEvent, open_here: bool, profile_float: bool) -> Result<()> {
@@ -442,7 +538,7 @@ impl WindowManager {
 }
 fn manager(chooser_grant: bool) -> WindowManager {
     WindowManager {
-        m: std::array::from_fn(|i| Monitor {spaces:[Workspace {tile:true, display:i as isize + 1, globals: Globals { work_area: Rect { left: 200 * i as i32, top: 10, right: 200, bottom: 160 } }, ..Default::default()}], id:i as isize + 1}),
+        m: std::array::from_fn(|i| Monitor {spaces:[Workspace {tile:true, display:i as isize + 1, globals: Globals { work_area: Rect { left: 200 * i as i32, top: 10, right: 200, bottom: 160 } }, ..Default::default()}], id:i as isize + 1, desktop_reveal: Reveal(false)}),
         chooser_grant, work_area_offset: (), mouse_follows_focus: false,
         selected: 0, foreground: None, physical: 0, profile_float: false, resize_center: false,
         bounce: false, early_bounce: false, append: false, replace: false, take_foreground: false, receipt_fresh: true,
@@ -456,6 +552,7 @@ fn expected(base: &[&'static str], repair_only: &[&'static str]) -> Vec<&'static
 enum CenterFault { None, OwnerDuringMeasure, MoveDuringMeasure, MoveAfterWrite, NativeRefusal }
 const APP: Window = Window { hwnd: 9, legacy_float: false };
 const PEER: Window = Window { hwnd: 8, legacy_float: false };
+const A_PEER: Window = Window { hwnd: 7, legacy_float: false };
 #[test]
 fn chooser_app_preserves_both_its_rectangle_and_peer_tiles() -> Result<()> {
     let mut wm = manager(true);
@@ -548,12 +645,12 @@ fn changed_foreground_or_retired_receipt_cannot_claim_the_model() -> Result<()> 
 #[test]
 fn refused_inline_tile_falls_back_without_destination_membership() -> Result<()> {
     let mut wm = manager(false);
-    wm.m[0].spaces[0].new_container_for_window(PEER);
+    wm.m[0].spaces[0].new_container_for_window(A_PEER);
     wm.m[1].spaces[0].failed = true;
     wm.admit(APP, show(APP), true, false)?;
     assert!(wm.m[1].spaces[0].containers.is_empty(), "refused write published a ghost destination tile");
-    assert_eq!(wm.m[0].spaces[0].containers.iter().map(|c| c.windows[0]).collect::<Vec<_>>(), [PEER, APP]);
-    assert_eq!(effects(), ["launcher-globals", "launcher-write", "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
+    assert_eq!(wm.m[0].spaces[0].containers.iter().map(|c| c.windows[0]).collect::<Vec<_>>(), [A_PEER, APP]);
+    assert_eq!(effects(), ["launcher-globals", "launcher-write", "launcher-unconfirmed", "launcher-globals", "a-child-write", "a-peer-write"]);
     Ok(())
 }
 #[test]
@@ -610,7 +707,7 @@ fn append_refusal_never_touches_b_and_uses_the_actual_workspace_policy_once() ->
         assert_eq!(seen, if source_append {
             vec!["launcher-unconfirmed", "launcher-globals", "ordinary-update", "stackbar"]
         } else {
-            vec!["launcher-unconfirmed", "launcher-globals", "ordinary-update"]
+            vec!["launcher-unconfirmed", "launcher-globals", "a-child-write", "a-peer-write"]
         });
     }
     Ok(())
@@ -630,11 +727,11 @@ fn late_move_during_split_restores_b_peer_rectangle() -> Result<()> {
     assert_eq!(wm.selected, 0);
     let seen = effects();
     assert_eq!(seen.iter().filter(|&&e| e == "launcher-write").count(), 1);
-    assert_eq!(seen.iter().filter(|&&e| e == "ordinary-update").count(), 1);
+    assert_eq!(seen.iter().filter(|&&e| e == "a-child-write").count(), 1);
     assert!(seen.contains(&"launcher-unconfirmed"));
     assert!(!seen.contains(&"focus") && !seen.contains(&"model-focus"));
     assert_eq!(seen, ["launcher-globals", "launcher-write", "peer-layout", "peer-rollback",
-                      "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
+                      "launcher-unconfirmed", "launcher-globals", "a-child-write"]);
     Ok(())
 }#[cfg(repaired)]
 #[test]
@@ -646,7 +743,7 @@ fn precommit_bounce_never_writes_peer_rectangle_or_visibility() -> Result<()> {
     assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER]);
     assert_eq!(wm.m[0].spaces[0].containers[0].windows, [APP]);
     assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100, true));
-    assert_eq!(effects(), ["launcher-globals", "launcher-write", "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
+    assert_eq!(effects(), ["launcher-globals", "launcher-write", "launcher-unconfirmed", "launcher-globals", "a-child-write"]);
     Ok(())
 }
 #[cfg(repaired)]
@@ -934,7 +1031,88 @@ fn custody_child_leaves_during_final_peer_owner_sweep_before_destination_commit(
     assert!(!wm.m[1].spaces[0].contains_window(APP.hwnd), "final peer sweep left false destination membership");
     assert!(wm.m[0].spaces[0].contains_window(APP.hwnd));
     assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100,true));
-    assert_eq!(effects(), ["launcher-globals", "launcher-write", "peer-layout", "final-peer-sweep", "peer-rollback", "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
+    assert_eq!(effects(), ["launcher-globals", "launcher-write", "peer-layout", "final-peer-sweep", "peer-rollback", "launcher-unconfirmed", "launcher-globals", "a-child-write"]);
+    Ok(())
+}
+
+fn split_fixture(fault: u8) -> WindowManager {
+    let mut wm = manager(false);
+    wm.m[1].spaces[0].new_container_for_window(PEER);
+    let a = &mut wm.m[0].spaces[0];
+    a.new_container_for_window(A_PEER);
+    a.layout = Layout::Default(DefaultLayout::BSP);
+    a.layout_options = Some(LayoutOptions { dwindle: Some(DwindleLayoutOptions::default()) });
+    a.latest_layout = vec![Rect { left:0, top:0, right:100, bottom:80 }];
+    SWEEP_MOVE.set(true);
+    DO_FALLBACK_PROBE.set(true);
+    FALLBACK_FAULT.set(fault);
+    wm
+}
+
+#[test]
+fn split_custody_route_changes_inside_fallback_cursor_read() -> Result<()> { assert_split_refused(1) }
+
+#[test]
+fn split_custody_owner_changes_inside_fallback_cursor_read() -> Result<()> { assert_split_refused(2) }
+
+#[test]
+fn split_custody_route_changes_at_fallback_native_writer() -> Result<()> { assert_split_refused(3) }
+
+fn assert_split_refused(fault: u8) -> Result<()> {
+    let mut wm = split_fixture(fault);
+    let prior = wm.m[0].spaces[0].latest_layout.clone();
+    let a_id = wm.m[0].spaces[0].containers[0].id.clone();
+    assert!(dwindle_tree::project_layout(std::slice::from_ref(&a_id), &prior[0], 0, dwindle_tree::Params { multiplier: 1.0, default_ratio: 0.5 }).is_none());
+    wm.admit(APP, show(APP), true, false)?;
+    assert_eq!(MEASURE_READS.get(), 2, "must execute both real cursor calls in the populated fallback split");
+    let seen = effects();
+    assert!(seen.contains(&"fallback-cursor") && seen.contains(&"final-peer-sweep") && seen.contains(&"peer-rollback"));
+    if fault == 3 { assert!(seen.contains(&"fallback-native-observation"), "writer observation not reached: {seen:?}"); }
+    assert!(!wm.m.iter().any(|m| m.spaces[0].contains_window(APP.hwnd)), "stale fallback reached publication: {seen:?}");
+    assert_eq!(NATIVE_OWNER.get(), if fault == 2 {(42,26)} else {(41,25)});
+    assert_eq!(PHYSICAL.get(), if fault == 2 {1} else {2});
+    assert_eq!(wm.m[0].spaces[0].latest_layout, prior);
+    assert_eq!(wm.m[0].spaces[0].resize_dimensions, [None]);
+    assert_eq!(wm.m[0].spaces[0].focus, 0);
+    assert!(dwindle_tree::project_layout(&[a_id], &prior[0], 0, dwindle_tree::Params { multiplier: 1.0, default_ratio: 0.5 }).is_none(), "refusal published a global dwindle tree");
+    assert_eq!((A_PEER_RECT.get(), PEER_RECT.get(), PEER_VISIBLE.get()), (100,100,true));
+    assert!(!seen.iter().any(|s| ["a-child-write", "a-peer-write", "unowned-fallback-retile", "ordinary-update", "focus", "model-focus"].contains(s)));
+    Ok(())
+}
+
+#[test]
+fn split_custody_does_not_retile_a_live_reveal_visit() -> Result<()> {
+    let mut wm = split_fixture(0);
+    wm.m[0].desktop_reveal = Reveal(true);
+    wm.admit(APP, show(APP), true, false)?;
+    assert!(wm.m[0].desktop_reveal.is_active());
+    assert!(wm.m.iter().all(|m| !m.spaces[0].contains_window(APP.hwnd)));
+    assert_eq!(MEASURE_READS.get(), 0);
+    let seen = effects();
+    assert!(seen.contains(&"peer-rollback"));
+    assert!(!seen.contains(&"a-child-write") && !seen.contains(&"a-peer-write"));
+    Ok(())
+}
+
+#[test]
+fn split_custody_stable_a_uses_measured_edge_and_one_owned_retile() -> Result<()> {
+    let mut wm = split_fixture(0);
+    wm.admit(APP, show(APP), true, false)?;
+    let a = &wm.m[0].spaces[0];
+    assert_eq!(MEASURE_READS.get(), 2);
+    assert_eq!(a.containers.iter().map(|c| c.windows[0]).collect::<Vec<_>>(), [APP, A_PEER]);
+    assert_eq!(a.latest_layout[0].right, 50);
+    assert_eq!(a.latest_layout[1].left, 50);
+    assert_eq!(a.focus, 0);
+    let ids = a.containers.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    assert_eq!(dwindle_tree::project_layout(&ids, &Rect {left:0,top:0,right:100,bottom:80}, 0,
+        dwindle_tree::Params {multiplier:1.0, default_ratio:0.5}), Some(a.latest_layout.clone()));
+    assert!(!wm.m[1].spaces[0].contains_window(APP.hwnd));
+    assert_eq!((PHYSICAL.get(), PEER_RECT.get(), PEER_VISIBLE.get()), (1,100,true));
+    let seen = effects();
+    assert_eq!(seen.iter().filter(|&&s| s == "a-child-write").count(), 1, "{seen:?}");
+    assert_eq!(seen.iter().filter(|&&s| s == "a-peer-write").count(), 1, "{seen:?}");
+    assert!(!seen.contains(&"unowned-fallback-retile"));
     Ok(())
 }
 
@@ -947,6 +1125,7 @@ with tempfile.TemporaryDirectory(prefix='aether-first-admission-') as td:
         effect("chooser-claim"); claim_inner(wm,e,o,m,s,permits)
     }""".replace('OUTCOME', outcome)
     generated = (fixture.replace('/* FIRST_ADMISSION */', body).replace('/* CLAIM_RETURN */', claim)
+                 .replace('/* INSERTION */', insertion).replace('/* DWINDLE */', tree)
                  .replace('/* GEOMETRY */', geometry).replace('/* FOREGROUND */', foreground)
                  .replace('/* API_BODY */', api_body)
                  .replace('/* CENTER */', center)
@@ -963,6 +1142,6 @@ with tempfile.TemporaryDirectory(prefix='aether-first-admission-') as td:
                  .replace('/* READ_RECEIPT */', read_receipt))
     (path/'fixture.rs').write_text(generated)
     exe = path/('fixture.exe' if os.name == 'nt' else 'fixture')
-    subprocess.run(['rustc', '--edition=2024', '--test', '-Awarnings', *(['--cfg', 'repaired'] if repair else []), *(['--cfg', 'scoped_peer_turn'] if plan else []), str(path/'fixture.rs'), '-o', str(exe)], check=True)
+    subprocess.run(['rustc', '--edition=2024', '--test', '-Awarnings', *(['--cfg', 'repaired'] if repair else []), *(['--cfg', 'scoped_peer_turn'] if plan else []), *(['--cfg', 'guarded_split'] if 'struct FirstTilePlan' in plan else []), str(path/'fixture.rs'), '-o', str(exe)], check=True)
     # The facade reuses the same HWNDs; the extracted native lanes are global.
     subprocess.run([str(exe), "--test-threads=1", *os.environ.get("AETHER_TEST_FILTER", "").split()], check=True)
