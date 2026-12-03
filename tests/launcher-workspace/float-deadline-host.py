@@ -50,7 +50,7 @@ fn run(entry: u64, rule_tick: u64) -> (bool, bool, u64) {
     let result = production::claim(&WindowManager(Monitor { id: 2 }), event, event, 0, 3, true);
     let slot = SLOT.lock().unwrap();
     let admitted = matches!(slot.as_ref().unwrap().phase, Phase::Admitted(_, 2, 3));
-    (matches!(result, Some(production::Claim::Admitted)), admitted, Instant::now())
+    (matches!(result, Some(production::Claim::Admitted((11,13)))), admitted, Instant::now())
 }
 #[test]
 fn deadline_is_checked_at_admitted_commit() {

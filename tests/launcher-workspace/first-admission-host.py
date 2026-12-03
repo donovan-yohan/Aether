@@ -33,7 +33,10 @@ bind_start = '            match std::mem::replace(&mut reservation.phase'
 bind_and_replay = section(chooser_source, bind_start, '    let mut floated = false;').rsplit('    }', 1)[0]
 read_receipt = section(chooser_source, '            match &reservation.phase {\n                Phase::Bound(child)', '        }\n        std::thread::sleep')
 max_pending = section(chooser_source, 'const MAX_PENDING:', 'static SLOT:')
-api_body = api[api.index(api_start):api.index('    fn position_window_now(')] if api_start in api else ''
+inline = section(api, '    pub(crate) fn launcher_position(', '    fn position_window_now(')
+api_body = inline + section(api, '    fn position_window_owned_now(', '    pub fn bring_window_to_top(')
+center = section((root / 'aetherwm/komorebi/src/window.rs').read_text(), '    pub fn center(', '    pub fn set_position(')
+ordinary_submit = section(api, 'fn submit_placement(', 'impl WindowsApi {')
 plan = native[native.index("struct LauncherTile<'a>"):native.index('#[allow(clippy::struct_field_names)]')] if api_body else ''
 lanes = root / 'aetherwm/komorebi/src/placement_lane.rs'
 if repair:
@@ -51,6 +54,8 @@ use std::collections::HashMap;
 #[macro_export]
 macro_rules! info { ($($anything:tt)*) => {{}} }
 #[macro_export]
+macro_rules! debug { ($($anything:tt)*) => {{}} }
+#[macro_export]
 macro_rules! warn { ($($anything:tt)*) => {{}} }
 #[macro_export]
 macro_rules! bail { ($e:literal) => { return Err($e) } }
@@ -62,8 +67,43 @@ use std::{cell::{Cell, RefCell}, collections::VecDeque, sync::atomic::{AtomicBoo
 type Result<T> = std::result::Result<T, &'static str>;
 type Owner = (u32, u32);
 static INITIAL_CONFIGURATION_LOADED: AtomicBool = AtomicBool::new(true);
-#[derive(Clone, Copy, PartialEq)]
-struct Rect(isize);
+static CENTER_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+fn rect(left: isize) -> Rect { Rect {left: left as i32, ..Rect::default()} }
+#[derive(Clone, Copy)]
+struct HWND(isize);
+const HWND_TOP: HWND = HWND(0);
+macro_rules! as_ptr { ($h:expr) => { $h }; }
+#[derive(Clone, Copy)]
+struct SetWindowPosition(u32);
+impl SetWindowPosition {
+    const NO_ACTIVATE: Self = Self(1);
+    const NO_SEND_CHANGING: Self = Self(2);
+    const NO_COPY_BITS: Self = Self(4);
+    const FRAME_CHANGED: Self = Self(8);
+    const NO_Z_ORDER: Self = Self(16);
+    fn bits(self) -> u32 { self.0 }
+}
+impl std::ops::BitOr for SetWindowPosition {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+}
+impl std::ops::BitOrAssign for SetWindowPosition {
+    fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
+}
+static FLOATING_WINDOW_TOGGLE_ASPECT_RATIO: FixtureAspectLock = FixtureAspectLock;
+struct FixtureAspectLock;
+impl FixtureAspectLock { fn lock(&self) -> &Self { self } fn width_and_height(&self) -> (i32,i32) { (4,3) } }
+struct WindowPlacementAnimation { owner: Owner, ticket: placement_lane::Animation }
+/* ORDINARY_SUBMIT */
+// Only the native thread context is omitted at ordinary lane entry.
+fn native_placement(hwnd: isize, owner: Owner, write: impl FnOnce() -> Result<()> + Send + 'static) -> impl FnOnce() -> Result<()> + Send + 'static {
+    move || {
+        if WindowsApi::window_thread_process_id(hwnd) != owner { return Err("owner changed before ordinary dispatch"); }
+        write()
+    }
+}
 thread_local! {
     static PHYSICAL: Cell<isize> = const { Cell::new(1) };
     static NATIVE_FOREGROUND: Cell<Option<isize>> = const { Cell::new(None) };
@@ -82,22 +122,57 @@ thread_local! {
     static TARGET_GLOBALS: Cell<usize> = const { Cell::new(0) };
     static REPLACE: Cell<bool> = const { Cell::new(false) };
     static TAKE_FOREGROUND: Cell<bool> = const { Cell::new(false) };
+    static SWEEP_MOVE: Cell<bool> = const { Cell::new(false) };
+    static CENTER_FAULT: Cell<CenterFault> = const { Cell::new(CenterFault::None) };
+    static CENTER_RECT: Cell<Option<Rect>> = const { Cell::new(None) };
 }
 struct WindowsApi;
 impl WindowsApi {
     /* API_BODY */
-    fn window_thread_process_id(hwnd: isize) -> Owner { if hwnd == PEER.hwnd { PEER_OWNER.get() } else { NATIVE_OWNER.get() } }
-    fn window_rect(hwnd: isize) -> Result<Rect> { assert_eq!(hwnd, PEER.hwnd); Ok(Rect(PEER_RECT.get() as isize)) }
-    fn position_window_owned_now(hwnd: isize, rect: &Rect, top: bool, expected: Option<(Owner, &dyn Fn() -> bool)>) -> Result<()> {
-        assert!(!top);
-        let (owner, consent) = expected.expect("owned geometry only");
-        assert_eq!(owner, Self::window_thread_process_id(hwnd));
-        assert!(consent());
-        if hwnd == APP.hwnd { return Self::launcher_position(hwnd, owner, rect, consent); }
-        assert_eq!(hwnd, PEER.hwnd);
-        if owner == (52,62) { effect("replacement-write"); }
-        PEER_RECT.set(rect.0 as i32);
-        if rect.0 == 100 {
+    fn window_thread_process_id(hwnd: isize) -> Owner {
+        if hwnd == PEER.hwnd {
+            if PEER_RECT.get() == 50 && SWEEP_MOVE.take() { PHYSICAL.set(1); effect("final-peer-sweep"); }
+            PEER_OWNER.get()
+        } else { NATIVE_OWNER.get() }
+    }
+    fn window_rect(hwnd: isize) -> Result<Rect> {
+        if hwnd == PEER.hwnd { return Ok(rect(PEER_RECT.get() as isize)); }
+        assert_eq!(hwnd, APP.hwnd);
+        match CENTER_FAULT.get() {
+            CenterFault::OwnerDuringMeasure => { CENTER_FAULT.set(CenterFault::None); NATIVE_OWNER.set((42,26)); }
+            CenterFault::MoveDuringMeasure => { CENTER_FAULT.set(CenterFault::None); PHYSICAL.set(1); }
+            _ => (),
+        }
+        Ok(Rect {right: 64, bottom: 48, ..Rect::default()})
+    }
+    fn shadow_rect(_: HWND) -> Result<Rect> { Ok(Rect::default()) }
+    fn set_window_pos(hwnd: HWND, rect: &Rect, _: HWND, flags: u32) -> Result<()> {
+        assert_ne!(flags & SetWindowPosition::NO_ACTIVATE.bits(), 0);
+        if flags & SetWindowPosition::NO_Z_ORDER.bits() == 0 {
+            assert_eq!(hwnd.0, APP.hwnd);
+            if CENTER_FAULT.get() == CenterFault::NativeRefusal {
+                effect("center-refused"); return Err("native center refused");
+            }
+            if NATIVE_OWNER.get() != (41,25) { effect("replacement-center"); }
+            CENTER_WRITES.fetch_add(1, Ordering::SeqCst);
+            effect("center");
+            CENTER_RECT.set(Some(*rect));
+            if CENTER_FAULT.get() == CenterFault::MoveAfterWrite { PHYSICAL.set(1); }
+            return Ok(());
+        }
+        if hwnd.0 == APP.hwnd {
+            effect("launcher-write");
+            if REPLACE.get() { NATIVE_OWNER.set((42,26)); return Err("replacement"); }
+            if REFUSE.get() { return Err("injected write refusal"); }
+            PHYSICAL.set(if BOUNCE_BEFORE_READBACK.get() { 1 } else { rect.left as isize });
+            if PEER_SWAP.get() == 2 { PEER_OWNER.set((52,62)); PEER_RECT.set(144); }
+            if TAKE_FOREGROUND.get() { NATIVE_FOREGROUND.set(Some(PEER.hwnd)); }
+            return Ok(());
+        }
+        assert_eq!(hwnd.0, PEER.hwnd);
+        if PEER_OWNER.get() == (52,62) { effect("replacement-write"); }
+        PEER_RECT.set(rect.left);
+        if rect.left == 100 {
             effect("peer-rollback");
         } else {
             effect("peer-layout");
@@ -107,17 +182,6 @@ impl WindowsApi {
         Ok(())
     }
     fn foreground_window() -> Result<isize> { NATIVE_FOREGROUND.get().ok_or("no foreground") }
-    fn launcher_position(_: isize, owner: Owner, rect: &Rect, consent: &dyn Fn() -> bool) -> Result<()> {
-        assert_eq!(NATIVE_OWNER.get(), owner);
-        assert!(consent());
-        effect("launcher-write");
-        if REPLACE.get() { NATIVE_OWNER.set((42,26)); return Err("replacement"); }
-        if REFUSE.get() { return Err("injected write refusal"); }
-        PHYSICAL.set(if BOUNCE_BEFORE_READBACK.get() { 1 } else { rect.0 });
-        if PEER_SWAP.get() == 2 { PEER_OWNER.set((52,62)); PEER_RECT.set(144); }
-        if TAKE_FOREGROUND.get() { NATIVE_FOREGROUND.set(Some(PEER.hwnd)); }
-        Ok(())
-    }
 }
 mod desktop_reveal {
     pub fn native_foreground_fresh(id: u64, hwnd: isize, owner: super::Owner) -> bool {
@@ -134,7 +198,12 @@ fn effects() -> Vec<&'static str> { EFFECTS.with(|e| std::mem::take(&mut *e.borr
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Window { hwnd: isize, legacy_float: bool }
 impl Window {
-    fn center(&mut self, _: &(), _: bool) -> Result<()> { effect("center"); Ok(()) }
+    /* CENTER */
+    fn set_position(&self, layout: &Rect, top: bool) -> Result<()> {
+        let hwnd = self.hwnd;
+        let layout = *layout;
+        submit_placement(hwnd, true, None, move || WindowsApi::position_window_owned_now(hwnd, &layout, top, None))
+    }
     fn focus(self, _: bool) -> Result<()> { effect("focus"); Ok(()) }
     fn hide(self) {
         effect("hide-peer");
@@ -154,10 +223,10 @@ impl WindowManagerEvent {
 enum WinEvent { ObjectShow, ObjectUncloaked, SystemForeground }
 fn show(w: Window) -> WindowManagerEvent { WindowManagerEvent::Show(WinEvent::ObjectShow, w) }
 #[derive(Clone, Copy)]
-enum Placement { None, Center }
+enum Placement { None, Center, CenterAndResize }
 impl Placement {
-    fn should_center(self) -> bool { matches!(self, Self::Center) }
-    fn should_resize(self) -> bool { self.should_center() }
+    fn should_center(self) -> bool { !matches!(self, Self::None) }
+    fn should_resize(self) -> bool { matches!(self, Self::CenterAndResize) }
 }
 #[derive(Clone, Copy)]
 enum WindowContainerBehaviour { Create, Append }
@@ -176,7 +245,7 @@ impl Container {
     fn focus_window(&mut self, _: usize) {}
 }
 #[derive(Clone, Default)]
-struct Globals { work_area: () }
+struct Globals { work_area: Rect }
 #[derive(Clone, Default)]
 struct Workspace {
     tile: bool, globals: Globals, layer: WorkspaceLayer, floats: VecDeque<Window>, containers: Vec<Container>, failed: bool,
@@ -196,7 +265,7 @@ impl Workspace {
     fn new_container_for_window(&mut self, w: Window) { self.containers.push(Container {windows:[w].into(), id:w.hwnd.to_string()}); }
     fn container_idx_for_window(&self, hwnd: isize) -> Option<usize> { self.containers.iter().position(|c| c.windows.iter().any(|w| w.hwnd == hwnd)) }
     fn container_for_window(&self, hwnd: isize) -> Option<&Container> { self.container_idx_for_window(hwnd).map(|i| &self.containers[i]) }
-    fn project_tiles(&self) -> Vec<Option<Rect>> { self.containers.iter().map(|_| Some(Rect(self.display))).collect() }
+    fn project_tiles(&self) -> Vec<Option<Rect>> { self.containers.iter().map(|_| Some(rect(self.display))).collect() }
     /* GEOMETRY */
     #[cfg(scoped_peer_turn)]
     fn update_inner(&mut self, animate: bool, _: Option<()>, _: bool, plan: Option<LauncherTile<'_>>) -> Result<bool> {
@@ -204,7 +273,7 @@ impl Workspace {
         let plan = plan.unwrap();
         let slots = plan.first_plan.expect("launcher plan only; cannot issue native effects");
         slots.set(self.containers.iter().flat_map(|c| c.windows.iter()).map(|&w|
-            (w, Rect(if w == APP { self.display } else { 50 }), false)).collect());
+            (w, rect(if w == APP { self.display } else { 50 }), false)).collect());
         if PEER_SWAP.get() == 1 { PEER_OWNER.set((52,62)); }
         Ok(true)
     }
@@ -213,7 +282,7 @@ impl Workspace {
         assert!(self.containers.iter().any(|c| c.windows.iter().any(|w| w.hwnd == hwnd)));
         assert!(consent());
         if let Some(rect) = rect {
-            assert_eq!(rect.0, self.display);
+            assert_eq!(rect.left as isize, self.display);
             effect("peer-layout");
             if self.containers.len() > 1 { PEER_RECT.set(50); }
             if BOUNCE.get() { PHYSICAL.set(1); }
@@ -307,7 +376,7 @@ mod quit { pub fn requested() -> bool { false } }
 mod stackbar_manager { pub fn send_notification() { super::effect("stackbar"); } }
 struct WindowManager {
     m: [Monitor; 2], chooser_grant: bool, work_area_offset: (), mouse_follows_focus: bool,
-    selected: usize, foreground: Option<isize>, physical: usize, profile_float: bool,
+    selected: usize, foreground: Option<isize>, physical: usize, profile_float: bool, resize_center: bool,
     bounce: bool, early_bounce: bool, append: bool, replace: bool, take_foreground: bool, receipt_fresh: bool,
     source_append: bool, bounce_on_hide: bool, open_here: bool, uncloack_to_ignore: usize,
 }
@@ -366,15 +435,16 @@ impl WindowManager {
     fn window_management_behaviour(&self, m: usize, _: usize) -> Behaviour {
         Behaviour {
             float_override: m == 1 && self.profile_float, floating_layer_override: false, current_behaviour: if if m == 1 { self.append } else { self.source_append } { WindowContainerBehaviour::Append } else { WindowContainerBehaviour::Create },
-            float_override_placement: Placement::Center, floating_layer_placement: Placement::Center, float_rule_placement: Placement::Center,
+            float_override_placement: if self.resize_center { Placement::CenterAndResize } else { Placement::Center },
+            floating_layer_placement: Placement::Center, float_rule_placement: Placement::Center,
         }
     }
 }
 fn manager(chooser_grant: bool) -> WindowManager {
     WindowManager {
-        m: std::array::from_fn(|i| Monitor {spaces:[Workspace {tile:true, display:i as isize + 1, ..Default::default()}], id:i as isize + 1}),
+        m: std::array::from_fn(|i| Monitor {spaces:[Workspace {tile:true, display:i as isize + 1, globals: Globals { work_area: Rect { left: 200 * i as i32, top: 10, right: 200, bottom: 160 } }, ..Default::default()}], id:i as isize + 1}),
         chooser_grant, work_area_offset: (), mouse_follows_focus: false,
-        selected: 0, foreground: None, physical: 0, profile_float: false,
+        selected: 0, foreground: None, physical: 0, profile_float: false, resize_center: false,
         bounce: false, early_bounce: false, append: false, replace: false, take_foreground: false, receipt_fresh: true,
         source_append: false, bounce_on_hide: false, open_here: false, uncloack_to_ignore: 0,
     }
@@ -382,6 +452,8 @@ fn manager(chooser_grant: bool) -> WindowManager {
 fn expected(base: &[&'static str], repair_only: &[&'static str]) -> Vec<&'static str> {
     base.iter().chain(if cfg!(repaired) && !cfg!(scoped_peer_turn) {repair_only} else {&[]}).copied().collect()
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CenterFault { None, OwnerDuringMeasure, MoveDuringMeasure, MoveAfterWrite, NativeRefusal }
 const APP: Window = Window { hwnd: 9, legacy_float: false };
 const PEER: Window = Window { hwnd: 8, legacy_float: false };
 #[test]
@@ -409,8 +481,9 @@ fn matching_legacy_center_beats_chooser_preservation() -> Result<()> {
     let mut wm = manager(true);
     let app = Window { legacy_float: true, ..APP };
     wm.admit(app, show(app), false, false)?;
-    assert_eq!(wm.m[0].spaces[0].floats.front(), Some(&app));
-    assert_eq!(effects(), ["chooser-claim", "center", "ordinary-update", "focus"]);
+    assert_eq!(wm.m[0].spaces[0].floats, [app]);
+    assert_eq!(hypr::open_floating::receipt(&wm), ("unconfirmed", true));
+    assert_eq!(effects(), ["chooser-claim", "center", "ordinary-update"]);
     Ok(())
 }
 #[test]
@@ -418,8 +491,10 @@ fn matched_center_also_wins_if_manage_arrives_before_show() -> Result<()> {
     let mut wm = manager(true);
     let app = Window { legacy_float: true, ..APP };
     wm.admit(app, WindowManagerEvent::Manage(app), false, false)?;
-    assert_eq!(wm.m[0].spaces[0].floats.front(), Some(&app));
-    assert_eq!(effects(), ["chooser-claim", "center", "ordinary-update", "focus"]);
+    wm.process_event(show(app))?;
+    assert_eq!(wm.m[0].spaces[0].floats, [app]);
+    assert_eq!(hypr::open_floating::receipt(&wm), ("unconfirmed", true));
+    assert_eq!(effects(), ["chooser-claim", "center", "ordinary-update"]);
     Ok(())
 }
 #[test]
@@ -745,6 +820,124 @@ fn review_stable_peer_commits_owned_create_without_visibility_or_focus() -> Resu
     Ok(())
 }
 
+#[test]
+fn custody_chooser_center_refuses_replacement_during_measurement() -> Result<()> {
+    assert_center_owner_replacement(false)
+}
+
+#[test]
+fn custody_open_here_center_refuses_replacement_during_measurement() -> Result<()> {
+    assert_center_owner_replacement(true)
+}
+
+fn assert_center_owner_replacement(open_here: bool) -> Result<()> {
+    let mut wm = manager(!open_here);
+    if open_here { wm.physical = 1; }
+    wm.prepare_admission(open_here, true);
+    if !open_here { RULE_MOVE.set(Some(2)); }
+    CENTER_FAULT.set(CenterFault::OwnerDuringMeasure);
+    let _ = wm.process_event(show(APP));
+    let seen = effects();
+    assert_eq!(NATIVE_OWNER.get(), (42,26), "controlled measurement was not reached");
+    assert!(!seen.contains(&"replacement-center"), "ordinary center issued geometry to a replacement: {seen:?}");
+    assert!(wm.m.iter().all(|m| !m.spaces[0].contains_window(APP.hwnd)), "replacement left a managed slot");
+    if !open_here { assert_eq!(hypr::open_floating::receipt(&wm), ("unconfirmed", true)); }
+    Ok(())
+}
+
+#[test]
+fn custody_center_checks_display_at_actual_write() -> Result<()> {
+    assert_center_move(CenterFault::MoveDuringMeasure)
+}
+
+#[test]
+fn custody_center_checks_display_after_write_before_membership() -> Result<()> {
+    assert_center_move(CenterFault::MoveAfterWrite)
+}
+
+fn assert_center_move(fault: CenterFault) -> Result<()> {
+    let mut wm = manager(true);
+    wm.prepare_admission(false, true);
+    RULE_MOVE.set(Some(2));
+    CENTER_FAULT.set(fault);
+    let _ = wm.process_event(show(APP));
+    assert_eq!(PHYSICAL.get(), 1);
+    assert!(wm.m.iter().all(|m| !m.spaces[0].contains_window(APP.hwnd)), "float committed at stale display after {fault:?}");
+    let seen = effects();
+    assert_eq!(seen.contains(&"center"), fault == CenterFault::MoveAfterWrite);
+    assert!(!seen.contains(&"destination-update") && !seen.contains(&"focus"));
+    Ok(())
+}
+
+#[test]
+fn custody_native_center_refusal_does_not_transfer_grant_to_same_owner_sibling() -> Result<()> {
+    let mut wm = manager(true);
+    wm.prepare_admission(false, true);
+    RULE_MOVE.set(Some(2));
+    CENTER_FAULT.set(CenterFault::NativeRefusal);
+    let _ = wm.process_event(show(APP));
+    assert!(effects().contains(&"center-refused"));
+    assert!(wm.m.iter().all(|m| !m.spaces[0].contains_window(APP.hwnd)), "refused center leaked membership");
+    assert_eq!(hypr::open_floating::receipt(&wm), ("unconfirmed", true));
+    let sibling = Window { hwnd: 10, ..APP };
+    assert_eq!(WindowsApi::window_thread_process_id(sibling.hwnd), (41,25));
+    PHYSICAL.set(1); // The sibling is an ordinary A root with the same native owner.
+    wm.process_event(show(sibling))?;
+    let seen = effects();
+    assert!(wm.m[0].spaces[0].contains_window(sibling.hwnd));
+    assert!(wm.m.iter().all(|m| m.spaces[0].floats.is_empty()));
+    assert!(!seen.contains(&"center") && !seen.contains(&"launcher-write"));
+    assert_eq!(hypr::open_floating::receipt(&wm), ("unconfirmed", true));
+    Ok(())
+}
+
+#[test]
+fn custody_center_busy_lane_does_not_defer_or_publish() -> Result<()> {
+    let mut wm = manager(true);
+    wm.prepare_admission(false, true);
+    RULE_MOVE.set(Some(2));
+    let before = CENTER_WRITES.load(Ordering::SeqCst);
+    placement_lane::try_inline(APP.hwnd, || wm.process_event(show(APP))).expect("fixture owns the lane")?;
+    placement_lane::settled(APP.hwnd).recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(wm.m.iter().all(|m| !m.spaces[0].contains_window(APP.hwnd)), "busy center published membership");
+    assert_eq!(CENTER_WRITES.load(Ordering::SeqCst), before, "a delayed center escaped after refusal");
+    assert_eq!(hypr::open_floating::receipt(&wm), ("unconfirmed", true));
+    assert!(!effects().contains(&"center"));
+    Ok(())
+}
+
+#[test]
+fn custody_center_preserves_configured_size_and_monitor_work_area() -> Result<()> {
+    for resize in [false, true] {
+        let mut wm = manager(true);
+        wm.resize_center = resize;
+        wm.prepare_admission(false, true);
+        RULE_MOVE.set(Some(2));
+        CENTER_RECT.set(None);
+        wm.process_event(show(APP))?;
+        assert_eq!(wm.m[1].spaces[0].floats, [APP]);
+        assert_eq!(CENTER_RECT.get(), Some(if resize {
+            Rect {left: 247, top: 50, right: 106, bottom: 80}
+        } else { Rect {left: 268, top: 66, right: 64, bottom: 48} }));
+        assert!(!effects().contains(&"focus"));
+    }
+    Ok(())
+}
+
+#[test]
+fn custody_child_leaves_during_final_peer_owner_sweep_before_destination_commit() -> Result<()> {
+    let mut wm = manager(false);
+    wm.m[1].spaces[0].new_container_for_window(PEER);
+    SWEEP_MOVE.set(true);
+    wm.admit(APP, show(APP), true, false)?;
+    assert_eq!(PHYSICAL.get(), 1);
+    assert!(!wm.m[1].spaces[0].contains_window(APP.hwnd), "final peer sweep left false destination membership");
+    assert!(wm.m[0].spaces[0].contains_window(APP.hwnd));
+    assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100,true));
+    assert_eq!(effects(), ["launcher-globals", "launcher-write", "peer-layout", "final-peer-sweep", "peer-rollback", "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
+    Ok(())
+}
+
 '''
 assert fixture.count('/* FIRST_ADMISSION */') == 1
 with tempfile.TemporaryDirectory(prefix='aether-first-admission-') as td:
@@ -756,6 +949,8 @@ with tempfile.TemporaryDirectory(prefix='aether-first-admission-') as td:
     generated = (fixture.replace('/* FIRST_ADMISSION */', body).replace('/* CLAIM_RETURN */', claim)
                  .replace('/* GEOMETRY */', geometry).replace('/* FOREGROUND */', foreground)
                  .replace('/* API_BODY */', api_body)
+                 .replace('/* CENTER */', center)
+                 .replace('/* ORDINARY_SUBMIT */', ordinary_submit)
                  .replace('/* PLAN */', '#[derive(Clone, Copy)]\n' + plan if plan else '')
                  .replace('/* LANE */', f'#[path = "{lanes}"] mod placement_lane;' if plan else '')
                  .replace('/* MAX_PENDING */', max_pending)

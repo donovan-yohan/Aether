@@ -799,10 +799,6 @@ impl WindowManager {
                                             self.reconcile_first_launcher_foreground(window, owner, original_event, pair.0);
                                             break 'admit_first;
                                         }
-                                        Ok(FirstLauncherTile::Unconfirmed) => {
-                                            crate::hypr::launch_workspace::existing_workspace_placement_failed(window.hwnd, owner);
-                                            break 'admit_first;
-                                        }
                                         Ok(FirstLauncherTile::PeerChanged) => stale_peer = true,
                                         Err(error) => tracing::warn!(hwnd = window.hwnd, %error, "launcher first tile was not confirmed"),
                                     }
@@ -852,7 +848,7 @@ impl WindowManager {
                             if matches!(chooser_claim, Some(Claim::RootLost)) {
                                 break 'admit_first;
                             }
-                            let launch_float = matches!(chooser_claim, Some(Claim::Admitted));
+                            let launch_float = matches!(chooser_claim, Some(Claim::Admitted(_)));
                             let mut chooser_route = None;
                             let (focused_monitor_idx, focused_workspace_idx, behaviour, normal_placement) =
                                 if let Some(Claim::Refused(owner)) = chooser_claim {
@@ -877,26 +873,20 @@ impl WindowManager {
                                 && (!matches!(event, WindowManagerEvent::Manage(_)) || chooser_claim.is_some() || open_here);
                             let offset = self.work_area_offset;
                             let monitor = &mut self.monitors_mut()[focused_monitor_idx];
-                            if let Some((_, owner)) = existing_workspace_placement {
+                            if existing_workspace_placement.is_some() || chooser_rerouted {
                                 monitor.update_workspace_globals(focused_workspace_idx, offset);
-                                if crate::quit::requested()
-                                    || crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) != monitor.id
-                                    || WindowsApi::window_thread_process_id(window.hwnd) != owner
-                                {
-                                    break 'admit_first;
-                                }
                             }
-                            if let Some((physical, owner, rerouted)) = chooser_route {
-                                if rerouted {
-                                    monitor.update_workspace_globals(focused_workspace_idx, offset);
-                                }
-                                if crate::quit::requested()
-                                    || crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) != physical
-                                    || WindowsApi::window_thread_process_id(window.hwnd) != owner
-                                {
-                                    break 'admit_first;
-                                }
-                            }
+                            let launch_route = chooser_route.map(|(physical, owner, _)| (physical, owner))
+                                .or_else(|| existing_workspace_placement.map(|(_, owner)| (monitor.id, owner)))
+                                .or_else(|| match chooser_claim {
+                                    Some(Claim::Admitted(owner)) => Some((monitor.id, owner)),
+                                    _ => None,
+                                });
+                            let child_current = || launch_route.is_none_or(|(physical, owner)| {
+                                crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) == physical
+                                    && WindowsApi::window_thread_process_id(window.hwnd) == owner
+                                    && !crate::quit::requested()
+                            });
                             let workspace = &mut monitor.workspaces_mut()[focused_workspace_idx];
                             let mut appended = false;
                             let floating = launch_float
@@ -913,16 +903,36 @@ impl WindowManager {
                                 // on a floating workspace
                                 let center_spawned_floats =
                                     placement.should_center() && workspace.tile;
-                                workspace.floating_windows_mut().push_back(window);
-                                workspace.layer = WorkspaceLayer::Floating;
-                                if center_spawned_floats {
-                                    let mut floating_window = window;
-                                    floating_window.center(
-                                        &workspace.globals.work_area,
-                                        placement.should_resize(),
-                                    )?;
+                                if let Some((_, owner)) = launch_route {
+                                    let work_area = workspace.globals.work_area;
+                                    let mut publish = || {
+                                        workspace.floating_windows_mut().push_back(window);
+                                        workspace.layer = WorkspaceLayer::Floating;
+                                    };
+                                    if center_spawned_floats {
+                                        if let Err(error) = window.center_launcher_first(
+                                            &work_area, placement.should_resize(), owner, &child_current, publish,
+                                        ) {
+                                            tracing::warn!(hwnd = window.hwnd, %error, "launcher float was not admitted");
+                                            break 'admit_first;
+                                        }
+                                    } else if child_current() {
+                                        publish();
+                                    } else {
+                                        break 'admit_first;
+                                    }
+                                } else {
+                                    workspace.floating_windows_mut().push_back(window);
+                                    workspace.layer = WorkspaceLayer::Floating;
+                                    if center_spawned_floats {
+                                        let mut floating_window = window;
+                                        floating_window.center(&workspace.globals.work_area, placement.should_resize())?;
+                                    }
                                 }
                             } else {
+                                if !child_current() {
+                                    break 'admit_first;
+                                }
                                 match behaviour.current_behaviour {
                                     WindowContainerBehaviour::Create => {
                                         workspace.new_container_for_window(window);
@@ -953,7 +963,7 @@ impl WindowManager {
                                 stackbar_manager::send_notification();
                             }
 
-                            if !open_here && !launch_float && !chooser_rerouted && ((self.focused_workspace()?.containers().len() == 1
+                            if launch_route.is_none() && ((self.focused_workspace()?.containers().len() == 1
                                 && self.focused_workspace()?.floating_windows().is_empty())
                                 || (self.focused_workspace()?.containers().is_empty()
                                     && self.focused_workspace()?.floating_windows().len() == 1))

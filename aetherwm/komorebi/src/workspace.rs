@@ -65,7 +65,6 @@ struct LauncherTile<'a> {
 
 pub(crate) enum FirstLauncherTile {
     Settled,
-    Unconfirmed,
     PeerChanged,
 }
 
@@ -985,8 +984,8 @@ impl Workspace {
         let ids: Vec<_> = trial.containers().iter().map(|c| c.id.clone()).collect();
         let consent = || !crate::quit::requested();
         let on_target = || {
-            WindowsApi::window_thread_process_id(window.hwnd) == owner
-                && crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) == monitor
+            crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) == monitor
+                && WindowsApi::window_thread_process_id(window.hwnd) == owner
         };
         trial.layer = WorkspaceLayer::Tiling;
         let planned = self.plan_first_launcher_tile(&mut trial, window, owner, &consent, &peer_owners);
@@ -1011,7 +1010,7 @@ impl Workspace {
             }
             result?;
         }
-        Ok(if on_target() { FirstLauncherTile::Settled } else { FirstLauncherTile::Unconfirmed })
+        Ok(FirstLauncherTile::Settled)
     }
 
     fn plan_first_launcher_tile(

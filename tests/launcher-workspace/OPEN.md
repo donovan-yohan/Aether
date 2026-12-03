@@ -23,6 +23,8 @@ Before the child resumes, the request can still refuse stale foreground, workspa
 
 Bring transfers one unlocked, single-window tile or managed float, not a selected container or a stack. It checks source and destination identity, retained process, managed/native owner, visibility custody and foreground under the WM lock. It refuses special/revealed, monocle, maximized, locked/preselected, ambiguous and conflicting-rule cases rather than moving neighbors. For cross-display moves, the source keeps membership until a synchronous, non-activating placement is observed on the destination display. The geometry writer uses the captured PID/TID through its final owner check; if its per-HWND lane is busy, it does not enqueue a late move. One corrective geometry attempt is permitted only while the original input, owner and source display remain current. Parked, iconic or zoomed windows are not staged across displays. A later peer-layout failure or denied activation can leave the exact window on the destination without completing activation: the readback then says **unconfirmed**. The short presentation wait never queues a focus retry. If input, ownership, destination or foreground changes, or Windows denies foreground, check the app before retrying. No automatic relaunch or return-on-exit. The paired installed-image trust and temporary-launch limits in [README](README.md) apply.
 
+An authenticated first float still honors configured centering and resize when its route is current. This first center is synchronous and non-activating, and the WM adds membership only after rechecking the same owner and display. A busy lane, a failed center, or a changed owner/display leaves this event unconfirmed, without a delayed center or relaunch.
+
 If a peer loses its captured PID/TID during first-tile planning or placement, the result is **unconfirmed**. Aether will not write to the replacement or add the child to the stale layout in that event. If the child is on a different valid display, its ordinary workspace can still admit it once. If it is on the affected workspace, Aether waits for ordinary window events instead of retiling the stale peer.
 
 ## Reproduce source-level checks
@@ -54,6 +56,8 @@ done
 ```
 
 `AETHER_TEST_FILTER=review_ python3 tests/launcher-workspace/first-admission-host.py` isolates the chooser replay, rule-time display/owner changes and layout-peer replacement schedules. It compiles the event consumer's defer/ignore/admission sections, chooser queue/bind/receipt, and first-tile planner and grouped writer. HWND facts, rule timing, layout rectangles and native effects are controlled boundaries, not signed-in Windows observations. `AETHER_PROBE_SOURCE` can point it at an archive of exact predecessor `bd4041022c0fe25b9778ff6476d4572b44182280` to see the defect paths with the same fixture.
+
+`AETHER_TEST_FILTER=custody_ python3 tests/launcher-workspace/first-admission-host.py` exercises the production first-center geometry, ordinary submit, owner-checked writer, and final peer/child commit fence against recorded native effects. Use `AETHER_PROBE_SOURCE` with an archive of exact predecessor `5b26dac42cb61eb5fff1c27825435e9acde8c7c8` to reproduce the stale-owner and stale-display failures.
 
 ### Release repair witnesses (parent `d46bb7cb8521062bbe7bc3f8f858212272413177`)
 

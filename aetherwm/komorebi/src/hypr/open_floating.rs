@@ -431,7 +431,7 @@ pub(crate) fn defer(
 }
 
 pub(crate) enum Claim {
-    Admitted,
+    Admitted(Owner),
     Refused(Owner),
     RootLost,
 }
@@ -471,8 +471,9 @@ pub(crate) fn claim(
         reservation.phase = Phase::Refused(Vec::new());
         return Some(Claim::Refused(root.owner));
     }
+    let owner = root.owner;
     reservation.phase = Phase::Admitted(root, physical, workspace);
-    Some(Claim::Admitted)
+    Some(Claim::Admitted(owner))
 }
 
 #[cfg(test)]

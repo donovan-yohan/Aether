@@ -894,6 +894,29 @@ impl WindowsApi {
         .ok_or_else(|| eyre::eyre!("launcher placement lane busy"))?
     }
 
+    /// The authenticated first float can center normally, but never via an
+    /// ordinary submit that chooses a new owner or queues a deferred write.
+    pub(crate) fn launcher_first_center(
+        hwnd: isize,
+        owner: (u32, u32),
+        current: &dyn Fn() -> bool,
+        centered_rect: impl FnOnce() -> eyre::Result<Rect>,
+        commit: impl FnOnce(),
+    ) -> eyre::Result<()> {
+        placement_lane::try_inline(hwnd, || {
+            if !current() {
+                eyre::bail!("launcher float left before centering");
+            }
+            let layout = centered_rect()?;
+            Self::position_window_owned_now(hwnd, &layout, true, Some((owner, current)))?;
+            if !current() {
+                eyre::bail!("launcher float left before membership");
+            }
+            commit();
+            Ok(())
+        }).ok_or_else(|| eyre::eyre!("launcher placement lane busy"))?
+    }
+
     /// Stage the exact child and only the existing peer rectangles this layout
     /// would change. Hold their turns through readback or the one-shot inverse.
     /// Returns false for missing/replaced peer owners, so the caller can avoid
@@ -944,12 +967,17 @@ impl WindowsApi {
                         Self::position_window_owned_now(peer, &next, false, Some((peer_owner, consent)))?;
                     }
                 }
-                if !consent() || !on_target() {
-                    eyre::bail!("launcher tile left during peer placement");
-                }
                 Ok(true)
             })();
             let stale = matches!(applied, Ok(false)) || !peers_current();
+            let applied = applied.and_then(|ok| {
+                // The peer sweep can itself outlast the child's display/owner.
+                // This must be the last fallible observation before publishing.
+                if ok && !stale && (!on_target() || !consent()) {
+                    eyre::bail!("launcher tile left before membership");
+                }
+                Ok(ok)
+            });
             if applied.is_err() || stale {
                 for (peer, peer_owner, before) in inverse.into_iter().rev() {
                     if peer_current(peer, peer_owner)
