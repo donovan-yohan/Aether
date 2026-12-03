@@ -217,6 +217,7 @@ impl WindowManager {
             }, true);
         }
         self.recheck_deferred_presentation();
+        let original_event = event;
         let Some((event, first_show, owned_foreground)) = self.resolve_top_level_observation(event)? else {
             return Ok(());
         };
@@ -413,6 +414,12 @@ impl WindowManager {
                     )?;
                 }
             }
+        }
+
+        if matches!(event, WindowManagerEvent::Show(_, _) | WindowManagerEvent::Manage(_) | WindowManagerEvent::Uncloak(_, _))
+            && crate::hypr::open_floating::defer(self, event, original_event, first_show)
+        {
+            return Ok(());
         }
 
         #[allow(clippy::useless_asref)]
@@ -745,6 +752,9 @@ impl WindowManager {
                             }
                             crate::desktop_reveal::note_app_input();
                             self.clear_desktop_reveal();
+                            let launch_float = crate::hypr::open_floating::claim(
+                                self, event, original_event, focused_monitor_idx, focused_workspace_idx,
+                            );
                             let workspace = self.focused_workspace_mut()?;
                             let floating_applications = FLOATING_APPLICATIONS.lock();
                             let mut should_float = false;
@@ -767,11 +777,13 @@ impl WindowManager {
                                 }
                             }
 
-                            if behaviour.float_override
+                            if launch_float || behaviour.float_override
                                 || behaviour.floating_layer_override
                                 || (should_float && !matches!(event, WindowManagerEvent::Manage(_)))
                             {
-                                let placement = if behaviour.floating_layer_override {
+                                let placement = if launch_float {
+                                    crate::Placement::None
+                                } else if behaviour.floating_layer_override {
                                     // Floating layer override placement
                                     behaviour.floating_layer_placement
                                 } else if behaviour.float_override {
@@ -814,10 +826,10 @@ impl WindowManager {
                                 }
                             }
 
-                            if (self.focused_workspace()?.containers().len() == 1
+                            if !launch_float && ((self.focused_workspace()?.containers().len() == 1
                                 && self.focused_workspace()?.floating_windows().is_empty())
                                 || (self.focused_workspace()?.containers().is_empty()
-                                    && self.focused_workspace()?.floating_windows().len() == 1)
+                                    && self.focused_workspace()?.floating_windows().len() == 1))
                             {
                                 // If after adding this window the workspace only contains 1 window, it
                                 // means it was previously empty and we focused the desktop to unfocus

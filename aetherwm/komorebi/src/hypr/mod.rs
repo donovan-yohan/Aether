@@ -11,6 +11,7 @@ pub mod lua;
 pub mod rules;
 pub mod looks;
 pub(crate) mod launch_workspace;
+pub(crate) mod open_floating;
 pub use launch_workspace::settle_creation_for_quit as settle_launcher_creation_for_quit;
 
 use std::path::PathBuf;

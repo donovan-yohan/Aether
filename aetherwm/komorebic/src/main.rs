@@ -63,6 +63,8 @@ use komorebi_client::StaticConfig;
 use komorebi_client::WindowKind;
 use komorebi_client::splash::ValidationFeedback;
 
+mod open_floating;
+
 lazy_static! {
     static ref HAS_CUSTOM_CONFIG_HOME: AtomicBool = AtomicBool::new(false);
     static ref HOME_DIR: PathBuf = {
@@ -1037,6 +1039,15 @@ struct Opts {
 
 #[derive(Parser)]
 enum SubCommand {
+    /// Open one local executable with Windows Shell, floating its first eligible new window.
+    #[command(group(clap::ArgGroup::new("source").required(true).args(["executable", "choose"])))]
+    OpenFloating {
+        /// Full path to a local .exe; no app arguments are accepted.
+        executable: Option<PathBuf>,
+        /// Choose an executable in the native Open Floating dialog.
+        #[arg(long)]
+        choose: bool,
+    },
     #[clap(hide = true)]
     Docgen(Docgen),
     #[clap(hide = true)]
@@ -1612,7 +1623,34 @@ fn startup_dir() -> eyre::Result<PathBuf> {
 }
 
 fn main() -> eyre::Result<()> {
-    run(Opts::parse())
+    let opts = Opts::parse();
+    if let SubCommand::OpenFloating { executable, choose } = &opts.subcmd {
+        return if *choose {
+            open_floating::run_chooser()
+        } else {
+            open_floating::run(executable.as_deref().expect("required by clap"))
+        };
+    }
+    run(opts)
+}
+
+#[cfg(test)]
+#[test]
+fn open_floating_accepts_exactly_one_selection_source() {
+    use std::path::Path;
+
+    let path = r"C:\Some folder & tools\地図 (42).exe";
+    for (arg, expected, chooser) in [(path, Some(Path::new(path)), false), ("--choose", None, true)] {
+        let parsed = Opts::try_parse_from(["aetherwmc", "open-floating", arg]).unwrap();
+        let SubCommand::OpenFloating { executable, choose } = parsed.subcmd else {
+            panic!("expected open-floating");
+        };
+        assert_eq!(executable.as_deref(), expected);
+        assert_eq!(choose, chooser);
+    }
+    for args in [vec![], vec!["--choose", path], vec![path, "another.exe"]] {
+        assert!(Opts::try_parse_from(["aetherwmc", "open-floating"].into_iter().chain(args)).is_err());
+    }
 }
 
 /// Splits a command line on whitespace, keeping double quoted parts together
@@ -1678,6 +1716,9 @@ fn session() {
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run(opts: Opts) -> eyre::Result<()> {
     match opts.subcmd {
+        SubCommand::OpenFloating { .. } => {
+            bail!("Not launched: invoke aetherwmc open-floating directly, not through session");
+        }
         SubCommand::Session => session(),
         SubCommand::Docgen(args) => {
             let mut cli = Opts::command();

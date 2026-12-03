@@ -51,6 +51,9 @@ pub struct WorkspaceRule {
 static RULES: RwLock<Vec<Compiled>> = RwLock::new(Vec::new());
 static WORKSPACE_RULES: RwLock<Vec<WorkspaceRule>> = RwLock::new(Vec::new());
 static NEW_WINDOWS: OnceLock<Sender<isize>> = OnceLock::new();
+#[cfg(test)]
+pub(super) static TEST_RULES: Mutex<()> = Mutex::new(());
+
 /// the last workspace on-created-empty ran for (so it runs once per visit)
 static LAST_EMPTY: LazyLock<Mutex<Option<i64>>> = LazyLock::new(|| Mutex::new(None));
 
@@ -291,9 +294,25 @@ fn class_candidates(window: Window) -> Vec<String> {
 
 /// A launcher move must not override either rules engine's placement decision.
 pub(super) fn launcher_allows_transfer(window: Window) -> bool {
+    rules_allow_placement(window, str::to_lowercase, is_passive)
+}
+
+/// Bare float rules set membership, not geometry, and do nothing to an existing floater.
+pub(super) fn open_floating_allows_window(window: Window) -> bool {
+    // Use the same class candidates as the Hyprland rule worker.
+    rules_allow_placement(window, str::to_ascii_lowercase, |effect| {
+        is_passive(effect) || matches!(effect, "float" | "setfloating")
+    })
+}
+
+fn rules_allow_placement(
+    window: Window,
+    lower_stem: impl FnOnce(&str) -> String,
+    compatible: impl Fn(&str) -> bool,
+) -> bool {
     let (Ok(title), Ok(exe), Ok(class), Ok(path)) = (window.title(), window.exe(), window.class(), window.path()) else { return false; };
     let stem = exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(&exe);
-    if effects_for(&[stem.to_lowercase(), stem.to_string(), class.clone()], &title).iter().any(|effect| !is_passive(effect)) {
+    if effects_for(&[lower_stem(stem), stem.to_string(), class.clone()], &title).iter().any(|effect| !compatible(effect)) {
         return false;
     }
     let rules = crate::WORKSPACE_MATCHING_RULES.lock();
@@ -675,6 +694,7 @@ mod tests {
 
     #[test]
     fn matching() {
+        let _rules = TEST_RULES.lock();
         let conf = HyprConf::parse_str(
             "windowrule = float, class:^(Calculator|SnippingTool|Taskmgr)$\nwindowrulev2 = workspace 3 silent, class:^(discord)$\nwindowrulev2 = size 50% 50%, title:^(Picture-in-Picture)$, class:negative:^(firefox)$\nwindowrulev2 = center, floating:1, class:.*\n",
             std::path::Path::new("."),
@@ -688,6 +708,7 @@ mod tests {
         assert_eq!(effects_for(&zen, "Picture-in-Picture"), vec!["size 50% 50%".to_string()]);
         let firefox = vec!["firefox".to_string()];
         assert!(effects_for(&firefox, "Picture-in-Picture").is_empty());
+        set_rules(&[], vec![]);
     }
 
     #[test]

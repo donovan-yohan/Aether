@@ -90,6 +90,28 @@ that would conflict with a current layout rule, don't fall back to the underlyin
 Unsupported layout bindings are ignored while the overview owns the keyboard. Other bindings and
 commands sent directly over IPC keep their usual behavior. No new keys are assigned by the overview.
 
+### Open Floating
+
+Add one reusable shortcut in Hyprland mode (choose an unused chord), then reload AetherWM:
+
+```ini
+bindd = SUPER SHIFT, O, Open Floating, openfloating
+```
+
+The shortcut opens a native Windows chooser for a local `.exe`, with no console window for the
+chooser. Cancel closes it without opening an app. `hyprctl dispatch openfloating` opens the same
+chooser; the dispatcher does not take a file path. There are no per-app settings.
+
+Aether uses normal Windows Shell Open, including any Windows warnings. If the selected program
+starts a direct new process and creates an eligible window on its normal monitor/workspace route,
+Aether floats that first window without tiling or centering it. A conflicting rule for that window
+still wins; unrelated rules don't block the action. If Windows reuses an existing window, a broker
+launches the app, or Aether can't confirm placement, the chooser reports that without retrying.
+The action does not force a monitor, resize existing windows, or suppress windows the app itself opens.
+
+For scripting and diagnostics, `aetherwmc open-floating <full-exe-path>` accepts one executable
+path without app arguments. `aetherwmc open-floating --choose` opens the same dialog from the CLI.
+
 ### Reveal the desktop on all monitors
 
 `toggledesktop` is opt-in and requires `--hyprland` without `--niri`. Classic and Niri modes reject
