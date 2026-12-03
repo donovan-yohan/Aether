@@ -423,8 +423,8 @@ pub(crate) fn defer(
     false
 }
 
-/// Final, one-use disposition at the existing first-membership branch. The caller
-/// already holds the WM lock and must immediately insert with nonpositioning placement.
+/// None is unrelated; Some(false) consumes the exact root on ordinary policy;
+/// Some(true) consumes it as a non-positioning float. Caller holds the WM lock.
 pub(crate) fn claim(
     wm: &WindowManager,
     event: WindowManagerEvent,
@@ -432,22 +432,15 @@ pub(crate) fn claim(
     monitor: usize,
     workspace: usize,
     retains_legacy_placement: bool,
-) -> bool {
+) -> Option<bool> {
     let mut slot = SLOT.lock();
-    let Some(reservation) = slot.as_mut().filter(|r| r.live()) else {
-        return false;
-    };
+    let reservation = slot.as_mut().filter(|r| r.live())?;
     if !matches!(reservation.phase, Phase::Bound(_)) {
-        return false;
+        return None;
     }
-    let Some(root) = reservation.root(event) else {
-        return false;
-    };
-    if !observation_matches(original, root.owner) {
-        return false;
-    }
-    if !root.still_owns() {
-        return false;
+    let root = reservation.root(event)?;
+    if !observation_matches(original, root.owner) || !root.still_owns() {
+        return None;
     }
     let physical = physical_monitor(event.hwnd());
     let allows_placement = retains_legacy_placement
@@ -456,15 +449,15 @@ pub(crate) fn claim(
         && wm.monitors().get(monitor).is_some_and(|m| m.id == physical)
         && super::rules::open_floating_allows_window(event.window());
     if !root.still_owns() {
-        return false;
+        return None;
     }
     if !allows_placement {
         // Leave this exact root on the ordinary placement path. Do not promote a later root.
         reservation.phase = Phase::Refused(Vec::new());
-        return false;
+        return Some(false);
     }
     reservation.phase = Phase::Admitted(root, physical, workspace);
-    true
+    Some(true)
 }
 
 #[cfg(test)]

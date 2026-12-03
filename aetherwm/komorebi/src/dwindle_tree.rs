@@ -320,6 +320,38 @@ pub fn insert(
     put(&mut trees, tree);
 }
 
+/// Undo only the exact speculative split for a new child that never took the slot.
+pub(crate) fn discard_insertion(ids: &[String], child: &str) {
+    let mut trees = TREES.lock();
+    let Some(idx) = trees.iter().position(|tree| tree.order == ids) else { return };
+    let mut tree = trees.remove(idx);
+    if let Some(root) = tree.root.without(child) {
+        tree.root = root;
+        tree.order.retain(|id| id != child);
+        put(&mut trees, tree);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn refused_launcher_split_restores_exact_prior_geometry() {
+    let key = uuid::Uuid::new_v4();
+    let ids: Vec<_> = (0..4).map(|i| format!("{key}-{i}")).collect();
+    let peer_key = uuid::Uuid::new_v4();
+    let peer: Vec<_> = (0..3).map(|i| format!("{peer_key}-{i}")).collect();
+    let area = Rect { left: 110, top: 50, right: 940, bottom: 660 };
+    let p = Params { multiplier: 1.0, default_ratio: 0.62 };
+    insert(&ids[..2], &ids[..3], &ids[1], &ids[2], false, true, 0, &[]);
+    insert(&peer[..2], &peer, &peer[1], &peer[2], true, false, 0, &[]);
+    let original = project_layout(&ids[..3], &area, 4, p).unwrap();
+    let peer_before = project_layout(&peer, &area, 4, p).unwrap();
+    insert(&ids[..3], &ids, &ids[1], &ids[3], true, true, 0, &[]);
+    assert_ne!(project_layout(&ids, &area, 4, p).unwrap()[1], original[1]);
+    discard_insertion(&ids, &ids[3]);
+    assert_eq!(project_layout(&ids[..3], &area, 4, p), Some(original));
+    assert_eq!(project_layout(&peer, &area, 4, p), Some(peer_before));
+}
+
 /// togglesplit / resizeactive on a workspace with a tree; false when it has none (the chain dwindle handles it)
 pub fn action(ids: &[String], focused: &str, area: &Rect, p: Params, dispatcher: &str, dx: f32, dy: f32) -> bool {
     let mut trees = TREES.lock();

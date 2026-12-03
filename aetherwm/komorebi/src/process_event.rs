@@ -755,9 +755,10 @@ impl WindowManager {
                         let workspace = &self.monitors()[focused_monitor_idx].workspaces()[focused_workspace_idx];
                         let workspace_contains_window = workspace.contains_window(window.hwnd);
                         let monocle_container = workspace.monocle_container.clone();
-                        let workspace_tiles = workspace.tile;
-
-                        if !workspace_contains_window && needs_reconciliation.is_none() {
+                        'admit_first: {
+                            if workspace_contains_window || needs_reconciliation.is_some() {
+                                break 'admit_first;
+                            }
                             if let Some(owner) = first_show {
                                 if WindowsApi::window_thread_process_id(window.hwnd) != owner {
                                     return Ok(());
@@ -773,8 +774,40 @@ impl WindowManager {
                             // Shell Open Floating and the suspended launcher each have their
                             // own authenticated child. Never apply both grants to one event.
                             let legacy_float = crate::hypr::rules::legacy_float_rule(window);
-                            let should_float = legacy_float == Some(true)
-                                && !matches!(event, WindowManagerEvent::Manage(_));
+                            let (focused_monitor_idx, focused_workspace_idx) = if let Some((pair, owner)) = existing_workspace_placement {
+                                if !behaviour.float_override && !behaviour.floating_layer_override && legacy_float == Some(false) {
+                                    let offset = self.work_area_offset;
+                                    let monitor = &mut self.monitors_mut()[pair.0];
+                                    let id = monitor.id;
+                                    monitor.update_workspace_globals(pair.1, offset);
+                                    match monitor.workspaces_mut()[pair.1].admit_launcher_tile(window, owner, id, behaviour.current_behaviour) {
+                                        Ok(settled) => {
+                                            if settled {
+                                                self.reconcile_first_launcher_foreground(window, owner, original_event, pair.0);
+                                            } else {
+                                                crate::hypr::launch_workspace::existing_workspace_placement_failed(window.hwnd, owner);
+                                            }
+                                            break 'admit_first;
+                                        }
+                                        Err(error) => tracing::warn!(hwnd = window.hwnd, %error, "launcher first tile was not confirmed"),
+                                    }
+                                }
+                                // The grant is spent. Admit the surviving child once on its
+                                // physically observed workspace before publishing membership.
+                                crate::hypr::launch_workspace::existing_workspace_placement_failed(window.hwnd, owner);
+                                let physical = crate::hypr::launch_workspace::exact_window_monitor(window.hwnd);
+                                if physical == 0 || WindowsApi::window_thread_process_id(window.hwnd) != owner {
+                                    break 'admit_first;
+                                }
+                                let Some(actual) = unique_monitor_index(self.monitors().iter().map(|m| m.id), physical) else {
+                                    break 'admit_first;
+                                };
+                                (actual, self.focused_workspace_idx_for_monitor_idx(actual)?)
+                            } else {
+                                (focused_monitor_idx, focused_workspace_idx)
+                            };
+                            let behaviour = self.window_management_behaviour(focused_monitor_idx, focused_workspace_idx);
+                            let workspace_tiles = self.monitors()[focused_monitor_idx].workspaces()[focused_workspace_idx].tile;
                             let normal_placement = if behaviour.floating_layer_override {
                                 behaviour.floating_layer_placement
                             } else if behaviour.float_override {
@@ -784,16 +817,28 @@ impl WindowManager {
                             };
                             let retains_legacy_placement = !workspace_tiles
                                 || !normal_placement.should_center()
-                                || legacy_float == Some(false)
-                                || matches!(event, WindowManagerEvent::Manage(_));
-                            let launch_float = !open_here && crate::hypr::open_floating::claim(
-                                self, event, original_event, focused_monitor_idx, focused_workspace_idx,
-                                retains_legacy_placement,
-                            );
+                                || legacy_float == Some(false);
+                            let chooser_claim = if open_here { None } else {
+                                crate::hypr::open_floating::claim(
+                                    self, event, original_event, focused_monitor_idx, focused_workspace_idx,
+                                    retains_legacy_placement,
+                                )
+                            };
+                            let launch_float = chooser_claim == Some(true);
+                            // Explicit Manage keeps its old semantics for unrelated windows.
+                            // A known chooser root instead follows the same rule as Show.
+                            let should_float = legacy_float == Some(true)
+                                && (!matches!(event, WindowManagerEvent::Manage(_)) || chooser_claim.is_some() || open_here);
                             let offset = self.work_area_offset;
                             let monitor = &mut self.monitors_mut()[focused_monitor_idx];
-                            if open_here {
+                            if let Some((_, owner)) = existing_workspace_placement {
                                 monitor.update_workspace_globals(focused_workspace_idx, offset);
+                                if crate::quit::requested()
+                                    || crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) != monitor.id
+                                    || WindowsApi::window_thread_process_id(window.hwnd) != owner
+                                {
+                                    break 'admit_first;
+                                }
                             }
                             let workspace = &mut monitor.workspaces_mut()[focused_workspace_idx];
                             let mut appended = false;
@@ -813,7 +858,7 @@ impl WindowManager {
                                     placement.should_center() && workspace.tile;
                                 workspace.floating_windows_mut().push_back(window);
                                 workspace.layer = WorkspaceLayer::Floating;
-                                if center_spawned_floats && !open_here {
+                                if center_spawned_floats {
                                     let mut floating_window = window;
                                     floating_window.center(
                                         &workspace.globals.work_area,
@@ -837,19 +882,7 @@ impl WindowManager {
                                 }
                             }
 
-                            if let Some((_, owner)) = existing_workspace_placement.filter(|_| !floating) {
-                                // The exact owner travels through the placement lane; a
-                                // replacement HWND must not acquire the first tile write.
-                                if let Err(error) = workspace.update_launcher_tiles(window.hwnd, owner, &|| {
-                                    !crate::quit::requested()
-                                }, None) {
-                                    crate::hypr::launch_workspace::existing_workspace_placement_failed(window.hwnd, owner);
-                                    tracing::warn!(hwnd = window.hwnd, %error, "launcher first tile was not confirmed");
-                                }
-                            } else if let Some((_, owner)) = existing_workspace_placement {
-                                // A floating destination profile cannot certify a first tile,
-                                // even when the app already opened on the correct display.
-                                crate::hypr::launch_workspace::existing_workspace_placement_failed(window.hwnd, owner);
+                            if open_here {
                                 self.update_focused_workspace_by_monitor_idx(focused_monitor_idx)?;
                             } else if !launch_float {
                                 // A chooser float adds membership only: even updating
@@ -1197,6 +1230,25 @@ impl WindowManager {
         }
 
         Ok(())
+    }
+
+    fn reconcile_first_launcher_foreground(
+        &mut self,
+        window: Window,
+        owner: (u32, u32),
+        original: WindowManagerEvent,
+        monitor: usize,
+    ) {
+        if let WindowManagerEvent::TopLevelObservation(WinEvent::SystemForeground, observed, captured, activation) = original
+            && observed.hwnd == window.hwnd && captured == owner
+            && crate::desktop_reveal::native_foreground_fresh(activation, window.hwnd, owner)
+            && WindowsApi::window_thread_process_id(window.hwnd) == owner
+            && crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) == self.monitors()[monitor].id
+            && WindowsApi::foreground_window().ok() == Some(window.hwnd)
+        {
+            // Corroborate the observed activation. Never request a new one.
+            self.focus_existing_monitor(monitor);
+        }
     }
 
     fn launcher_observation(

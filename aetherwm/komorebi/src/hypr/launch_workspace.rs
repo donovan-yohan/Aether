@@ -1053,7 +1053,7 @@ fn cleanup(wm: &mut WindowManager, lease: Lease, device: &str) {
     });
 }
 
-fn exact_window_monitor(hwnd: isize) -> isize {
+pub(crate) fn exact_window_monitor(hwnd: isize) -> isize {
     unsafe { MonitorFromWindow(HWND(hwnd as _), MONITOR_DEFAULTTONULL) }.0 as isize
 }
 

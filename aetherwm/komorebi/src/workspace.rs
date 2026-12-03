@@ -954,6 +954,84 @@ impl Workspace {
         preview.project_tiles().get(i).copied().flatten()
     }
 
+    /// First admission owns no prior membership. Stage just the child's native
+    /// placement before changing any live member or hiding an old stack head.
+    /// `Ok(false)` keeps a physically landed child but cannot certify the layout.
+    pub(crate) fn admit_launcher_tile(
+        &mut self,
+        window: Window,
+        owner: (u32, u32),
+        monitor: isize,
+        behaviour: WindowContainerBehaviour,
+    ) -> eyre::Result<bool> {
+        if !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
+            eyre::bail!("launcher placement deferred until configuration loads");
+        }
+        let mut trial = self.clone();
+        let appended = matches!(behaviour, WindowContainerBehaviour::Append);
+        if appended {
+            let c = trial.focused_container_mut().ok_or_eyre("there is no focused container")?;
+            c.windows_mut().push_back(window);
+            c.focus_window(c.windows().len() - 1);
+        } else {
+            trial.new_container_for_window(window);
+        }
+        let index = trial.container_idx_for_window(window.hwnd).expect("inserted into trial");
+        let ids: Vec<_> = trial.containers().iter().map(|c| c.id.clone()).collect();
+        let discard_split = || {
+            if !appended {
+                crate::dwindle_tree::discard_insertion(&ids, &ids[index]);
+            }
+        };
+        let consent = || !crate::quit::requested();
+        let on_target = || {
+            WindowsApi::window_thread_process_id(window.hwnd) == owner
+                && crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) == monitor
+        };
+        let staged = trial.project_tiles().get(index).copied().flatten()
+            .ok_or_eyre("launcher tile has no visible projection")
+            .and_then(|rect| {
+                WindowsApi::launcher_position(window.hwnd, owner, &rect, &consent)?;
+                if !on_target() {
+                    eyre::bail!("launcher tile did not reach the destination display");
+                }
+                Ok(rect)
+            });
+        let staged = match staged {
+            Ok(rect) => rect,
+            Err(error) => {
+                discard_split();
+                return Err(error);
+            }
+        };
+        // Do not replace the live workspace: its route and pending layout
+        // identities must survive a successful first placement.
+        let previous_layer = self.layer;
+        std::mem::swap(&mut self.containers, &mut trial.containers);
+        std::mem::swap(&mut self.resize_dimensions, &mut trial.resize_dimensions);
+        std::mem::swap(&mut self.latest_layout, &mut trial.latest_layout);
+        self.layer = WorkspaceLayer::Tiling;
+        let settled = self.update_launcher_tiles(window.hwnd, owner, &consent, Some(staged)).is_ok();
+        if !on_target() {
+            self.containers = trial.containers;
+            self.resize_dimensions = trial.resize_dimensions;
+            self.latest_layout = trial.latest_layout;
+            self.layout = trial.layout;
+            self.layout_base = trial.layout_base;
+            self.layout_options = trial.layout_options;
+            self.window_container_behaviour = trial.window_container_behaviour;
+            self.layer = previous_layer;
+            discard_split();
+            eyre::bail!("launcher tile left the destination during layout");
+        }
+        if appended && let Some(container) = self.container_for_window(window.hwnd) {
+            for peer in container.windows().iter().filter(|peer| peer.hwnd != window.hwnd) {
+                peer.hide();
+            }
+        }
+        Ok(settled)
+    }
+
     pub(crate) fn update_launcher_tiles(
         &mut self,
         hwnd: isize,
