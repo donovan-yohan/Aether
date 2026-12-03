@@ -6,10 +6,12 @@
 #include <qlogging.h>
 #include <qloggingcategory.h>
 #include <qscreen.h>
+#include <qscreen_platform.h>
 #include <qstring.h>
 #include <qvariant.h>
 
 #include "../../core/logcat.hpp"
+#include "../../core/qmlglobal.hpp"
 #include "../util.hpp"
 
 namespace qs::windows::sys {
@@ -114,6 +116,24 @@ QVariantMap Input::cursorPosition() {
 	}
 
 	return {};
+}
+
+QuickshellScreenInfo* Input::cursorScreen() {
+	POINT point {};
+	if (!GetPhysicalCursorPos(&point)) return nullptr;
+	auto* monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+	if (monitor == nullptr) return nullptr;
+
+	// Join the physical monitor to the live Qt screen, not to a DPI-scaled
+	// rectangle or a display name. If the topology is rebinding, fail closed.
+	QScreen* target = nullptr;
+	for (auto* screen: QGuiApplication::screens()) {
+		auto* native = screen->nativeInterface<QNativeInterface::QWindowsScreen>();
+		if (native == nullptr || native->handle() != monitor) continue;
+		if (target != nullptr) return nullptr;
+		target = screen;
+	}
+	return target == nullptr ? nullptr : QuickshellTracked::instance()->screenInfo(target);
 }
 
 } // namespace qs::windows::sys

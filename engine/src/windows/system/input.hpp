@@ -7,6 +7,8 @@
 #include <qtypes.h>
 #include <qvariant.h>
 
+#include "../../core/qmlscreen.hpp"
+
 namespace qs::windows::sys {
 
 class Input: public QObject {
@@ -20,6 +22,7 @@ public:
 	Q_INVOKABLE static void sendKey(int keycode, bool down);
 	Q_INVOKABLE static void sendText(const QString& text);
 	Q_INVOKABLE static QVariantMap cursorPosition();
+	Q_INVOKABLE static QuickshellScreenInfo* cursorScreen();
 };
 
 } // namespace qs::windows::sys

@@ -21,7 +21,8 @@ assert.ok(launcher && ipc);
 const released = new Function('root', 'ShellState', 'WinSettings', body(launcher, 'onReleased:', 8));
 const toggle = new Function('drawer', 'root', 'ShellState', 'WinSettings', 'list', body(ipc, 'function toggle\\(drawer: string\\): void', 8));
 const list = new Function('ShellState', body(ipc, 'function list\\(\\): string', 8));
-const cursor = new Function('states', 'QW', 'forActive', body(stateSource, 'function forCursor\\(\\): ScreenState'));
+const launcherTarget = new Function('states', 'QW', 'Hypr', 'forScreen', 'forActive', body(stateSource, 'function launcherTarget\\(\\): ScreenState'));
+const forScreen = new Function('states', 'screen', body(stateSource, 'function forScreen\\(screen: ShellScreen\\): ScreenState'));
 const active = new Function('states', 'Hypr', body(stateSource, 'function forActive\\(\\): ScreenState'));
 const fullscreen = new Function('workspace', 'monitor', 'Qt', 'root', body(hypr, 'function hasFullscreenOn\\([^\\n]*\\): bool'));
 const [ , shortcutBinding ] = shortcuts.match(/^    readonly property bool hasFullscreen: (.+)$/m);
@@ -49,14 +50,15 @@ function fixture(os = 'windows') {
     }
     const ShellState = {
         forActive: () => active(states, Hypr),
-        forCursor: () => cursor(states, { Input: { cursorPosition: () => ({ screen: 'cursor' }) } }, ShellState.forActive),
+        launcherTarget: () => launcherTarget(states, { Input: { cursorScreen: () => cursorState.modelData } }, Hypr,
+            screen => forScreen(states, screen), ShellState.forActive),
     };
     const commands = [];
     const WinSettings = { distroMode: false, distroCommand: command => commands.push(command) };
     const root = { launcherInterrupted: false, get hasFullscreen() { return focusedFullscreen(Hypr); } };
     if (launcherToggle) {
-        const apply = new Function('screenState', 'Hypr', launcherToggle);
-        root.toggleLauncher = screenState => apply(screenState, Hypr);
+        const apply = new Function('ShellState', 'Hypr', launcherToggle);
+        root.toggleLauncher = () => apply(ShellState, Hypr);
     }
     return {
         focusState, cursorState, focused, pointed, states, root, WinSettings, commands,
