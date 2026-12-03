@@ -17,7 +17,8 @@ Scope {
     property bool launcherInterrupted
     readonly property bool hasFullscreen: Hypr.hasFullscreenOn(Hypr.focusedWorkspace, Hypr.focusedMonitor)
 
-    function toggleLauncher(screenState: ScreenState): void {
+    function toggleLauncher(): void {
+        const screenState = ShellState.launcherTarget();
         if (screenState && (screenState.launcher || !Hypr.hasFullscreenOnSelectedWorkspace(Hypr.monitorFor(screenState.modelData))))
             screenState.launcher = !screenState.launcher;
     }
@@ -104,7 +105,7 @@ Scope {
                     WinSettings.distroCommand("overview");
                 return;
             }
-            root.toggleLauncher(ShellState.forCursor() || ShellState.forActive());
+            root.toggleLauncher();
         }
     }
 
@@ -168,7 +169,7 @@ Scope {
                 return;
             }
             if (drawer === "launcher") {
-                root.toggleLauncher(ShellState.forCursor());
+                root.toggleLauncher();
                 return;
             }
             if (list().split("\n").includes(drawer)) {
@@ -187,8 +188,8 @@ Scope {
         }
 
         function isOpen(drawer: string): string {
-            const screenState = ShellState.forActive();
-            if (typeof screenState[drawer] !== "boolean")
+            const screenState = drawer === "launcher" ? ShellState.launcherTarget() : ShellState.forActive();
+            if (!screenState || typeof screenState[drawer] !== "boolean")
                 return "unknown";
             return screenState[drawer] ? "1" : "0";
         }
