@@ -181,6 +181,9 @@ mod hypr {
         pub fn owns_initial_placement(_: &crate::WindowManager, hwnd: isize) -> bool {
             crate::LAUNCHER_STARTUP.get() == hwnd
         }
+        pub fn existing_workspace_placement(_: &crate::WindowManager, _: isize) -> Option<((usize, usize), (u32, u32))> {
+            None // This fixture owns presentation, not the separate released process grant.
+        }
     }
 }
 fn current_virtual_desktop() -> Option<Vec<u8>> { Some(vec![1]) }
@@ -372,6 +375,29 @@ fn observed(kind: WinEvent, hwnd: isize, child: i32, tick: u32) -> WindowManager
 }
 fn route(wm: &WindowManager) -> (usize, usize) { (wm.monitor, wm.monitors[1].selected) }
 fn settle(hwnd: isize) { placement_lane::completion(hwnd).recv_timeout(WAIT).unwrap(); }
+
+#[test]
+fn fresh_session_callback_records_only_current_genuine_native_foreground() {
+    let _wm = setup(false, false);
+    FG.set(72);
+    let WindowManagerEvent::TopLevelObservation(_, _, owner, receipt) =
+        observed(WinEvent::SystemForeground, 72, 0, 1) else { panic!("no foreground observation"); };
+    assert_ne!(receipt, 0, "the hook dropped genuine activation before the first Reveal");
+    assert!(desktop_reveal::native_foreground_fresh(receipt, 72, owner));
+    assert!(!desktop_reveal::native_foreground_fresh(receipt, 72, (11, 99)));
+    desktop_reveal::set_mode(true);
+    assert!(!desktop_reveal::managed_native_foreground_fresh(receipt, 72, owner),
+        "enabling Reveal must not promote a queued pre-Reveal receipt");
+    let WindowManagerEvent::TopLevelObservation(_, _, _, passive) =
+        observed(WinEvent::SystemForeground, 71, 0, 2) else { panic!("no passive observation"); };
+    assert_eq!(passive, 0);
+    FG.set(71);
+    let WindowManagerEvent::TopLevelObservation(_, _, _, replacement) =
+        observed(WinEvent::SystemForeground, 71, 0, 3) else { panic!("no newer foreground observation"); };
+    assert!(replacement > receipt);
+    assert!(desktop_reveal::managed_native_foreground_fresh(replacement, 71, OWNER.get()));
+    assert!(!desktop_reveal::native_foreground_fresh(receipt, 72, owner));
+}
 
 #[test]
 fn managed_name_change_does_not_navigate_before_real_foreground() {

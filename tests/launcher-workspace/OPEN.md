@@ -3,7 +3,7 @@
 With Caelestia selected, release **Super**, search, then press **Enter** or click the result. This uses the opening default. A result marked **Run in temporary workspace** uses its per-entry opt-in instead. Right-click or press **Shift+Enter** for one launch without changing any settings:
 
 - **Open** (also **Run normally**) executes the original desktop entry. Windows or the app chooses the window and its location.
-- **Open here** targets the invoking display and its selected workspace. A supported closed app starts there. A supported multi-window app opens a new window there without moving its existing windows. A verified single-instance app brings its one eligible managed window here and activates it, or just focuses it if already here. This action never visits its old workspace as a substitute.
+- **Open here** targets the invoking display and its selected workspace. A supported closed or multi-window app can open a new standalone tile there without moving its existing app windows. If the destination would append the window to a stack, the app opens normally on its actual display and Aether cannot confirm **Open here**. A verified single-instance app brings its one eligible managed window here and activates it, or just focuses it if already here. This action never visits its old workspace as a substitute.
 - **Go to existing** focuses a verified managed window where it lives; it never launches a process. No matching window is a refusal, not a request to open another one.
 
 **Aether Settings → Panels → Launcher → Opening apps** and the Caelestia launcher panel save these choices independently. **Reset opening defaults** resets only these three settings.
@@ -17,7 +17,17 @@ With Caelestia selected, release **Super**, search, then press **Enter** or clic
 
 The direct, argument-free [Notepad++](https://npp-user-manual.org/docs/command-prompt/) adapter uses `-multiInst -nosession`; AetherWM separately verifies the new child’s stable native and managed location. [Greenshot](https://github.com/greenshot/greenshot/blob/main/docs/vNext/autostart.md) has an existing-instance guard; bringing its editor requires one matching live process and one unowned managed root HWND. A tray icon alone is not a window. The adapter checks the installed image under a native Program Files root, not its name in search. A cold unclassified exe may broker to another app: explicit Open here declines instead of guessing. A sole eligible unknown window already **here** may be focused but never moved. Explicit Open remains available for packaged entries, parameterized shortcuts, and other unsupported actions. Terminal entries retain the terminal launcher. Other shell launchers are unchanged.
 
+For a repeatable profile, select **Mix & match → Launcher → Caelestia** (`mixLauncher: "caelestia"` in `windows.json`). In `shell.json`, keep `launcher.closedAction: "here"`, `launcher.multiWindowAction: "here"`, and `launcher.singleInstanceAction: "visit"` to preserve old single-instance window locations. Do not include the app's desktop-entry ID in `launcher.temporaryWorkspaceApps` if you want Enter/click to use the current workspace. The Aether appearance preset can choose DMS; its launcher is not this route. Neither the Caelestia dashboard nor Aether Home dashboard is a separate desktop-app picker.
+
+Before the child resumes, the request can still refuse stale foreground, workspace, or navigation. After resume, the first-tile guarantee applies only when the destination’s effective window policy creates a standalone container. It targets the saved display and its still-selected workspace even if focus changes elsewhere. If the destination would append to a stack, the same launched window follows the ordinary policy of its actual workspace, including normal stacking there. The result is **unconfirmed**; Aether neither moves it to the requested display nor launches it again. Aether does not switch the focused monitor to place it. If that workspace is no longer selected, a matching placement rule takes precedence, the target is revealed/locked/fullscreen, or the first native root cannot be verified, the already-released launch is **unconfirmed**. Do not infer success from a different window from that process or from an existing app window. A floating/window-rule profile may have its own native placement behavior. Aether only follows a genuine, still-current native foreground event for the exact admitted window; the launch does not activate it. First placement stages the child and peer rectangles without changing peer visibility. If the child leaves during that turn, Aether restores the staged peer rectangles and admits only the same surviving child under ordinary policy on its actual display. Busy geometry or a layout that would require changing scrolling visibility is left to ordinary policy; the launcher reports unconfirmed rather than promising a tile. Aether never retries after release.
+
 Bring transfers one unlocked, single-window tile or managed float, not a selected container or a stack. It checks source and destination identity, retained process, managed/native owner, visibility custody and foreground under the WM lock. It refuses special/revealed, monocle, maximized, locked/preselected, ambiguous and conflicting-rule cases rather than moving neighbors. For cross-display moves, the source keeps membership until a synchronous, non-activating placement is observed on the destination display. The geometry writer uses the captured PID/TID through its final owner check; if its per-HWND lane is busy, it does not enqueue a late move. One corrective geometry attempt is permitted only while the original input, owner and source display remain current. Parked, iconic or zoomed windows are not staged across displays. A later peer-layout failure or denied activation can leave the exact window on the destination without completing activation: the readback then says **unconfirmed**. The short presentation wait never queues a focus retry. If input, ownership, destination or foreground changes, or Windows denies foreground, check the app before retrying. No automatic relaunch or return-on-exit. The paired installed-image trust and temporary-launch limits in [README](README.md) apply.
+
+An authenticated first float still honors configured centering and resize when its route is current. This first center is synchronous and non-activating, and the WM adds membership only after rechecking the same owner and display. A busy lane, a failed center, or a changed owner/display leaves this event unconfirmed, without a delayed center or relaunch.
+
+A physical-workspace fallback that would create a tile uses the same first-layout writer, but cannot move the child back to a display it has already left. It measures the ordinary split before editing the model and publishes the proposed layout and tree only on successful admission. The one-shot route does not retry if safe staged placement is unavailable (for example, a live reveal visit or a layout requiring visibility changes); later ordinary window events are unaffected.
+
+If a peer loses its captured PID/TID during first-tile planning or placement, the result is **unconfirmed**. Aether will not write to the replacement or add the child to the stale layout in that event. If the child is on a different valid display, its ordinary workspace can still admit it once. If it is on the affected workspace, Aether waits for ordinary window events instead of retiling the stale peer.
 
 ## Reproduce source-level checks
 
@@ -26,6 +36,8 @@ Use a private `TMPDIR` and a macOS Qt 6.10.2 SDK (`QT_ROOT`, including qtbase an
 ```sh
 node --test tests/launcher-workspace/launcher.test.mjs tests/launcher-workspace/crash-custody.test.mjs
 python3 tests/launcher-workspace/open-host.py
+python3 tests/launcher-workspace/first-admission-host.py
+python3 tests/launcher-workspace/float-deadline-host.py
 cmake -S tests/launcher-workspace/open-settings -B "$TMPDIR/prefs" -DCMAKE_PREFIX_PATH="$QT_ROOT"
 cmake --build "$TMPDIR/prefs" -j4
 ctest --test-dir "$TMPDIR/prefs" --output-on-failure
@@ -44,6 +56,12 @@ for f in temporary_app_launch app_actions; do
   x86_64-w64-mingw32-clang++ -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -std=c++20 -I"$h" -I"$h/QtCore" -I"$h/QtGui" -I"$h/QtNetwork" -I"$h/QtQml" -I"$h/QtQmlIntegration" -I"$h/QtQuick" -c engine/src/windows/system/$f.cpp -o "$TMPDIR/$f.obj" || exit 1
 done
 ```
+
+`AETHER_TEST_FILTER=review_ python3 tests/launcher-workspace/first-admission-host.py` isolates the chooser replay, rule-time display/owner changes and layout-peer replacement schedules. It compiles the event consumer's defer/ignore/admission sections, chooser queue/bind/receipt, and first-tile planner and grouped writer. HWND facts, rule timing, layout rectangles and native effects are controlled boundaries, not signed-in Windows observations. `AETHER_PROBE_SOURCE` can point it at an archive of exact predecessor `bd4041022c0fe25b9778ff6476d4572b44182280` to see the defect paths with the same fixture.
+
+`AETHER_TEST_FILTER=custody_ python3 tests/launcher-workspace/first-admission-host.py` exercises the production first-center geometry, ordinary submit, owner-checked writer, and final peer/child commit fence against recorded native effects. Use `AETHER_PROBE_SOURCE` with an archive of exact predecessor `5b26dac42cb61eb5fff1c27825435e9acde8c7c8` to reproduce the stale-owner and stale-display failures.
+
+`AETHER_TEST_FILTER=split_custody_ python3 tests/launcher-workspace/first-admission-host.py` drives the real mouse-side measurement, container insertion, dwindle split, grouped writer and fallback caller. It records a child leaving or being replaced during the fallback cursor read and also checks a move at the actual native writer and a stable split on the indicated side. `AETHER_PROBE_SOURCE` can replay the same fixture against exact `5b0b06baeaea37025863d3fd377f8b1ecf5a6463`.
 
 ### Release repair witnesses (parent `d46bb7cb8521062bbe7bc3f8f858212272413177`)
 
@@ -73,6 +91,10 @@ python3 tests/overview-layout/source-pick-host.py
 python3 tests/launcher-workspace/open-host.py
 # Select one of the permanent two-invocation tests:
 OPEN_CASE=single-here-cross-tile-bounce-freshlaunch-xfer python3 tests/launcher-workspace/open-host.py
+# Reproduce focus moving away between release and the child's first Show:
+OPEN_CASE=multi-cross-aftergrant-focus python3 tests/launcher-workspace/open-host.py
 ```
+
+On the source predecessor this last schedule launches once but admits the child on A `(0,0)` and cannot confirm. With the explicit target, the admission and readback are B `(1,1)` / display 2 while the existing HWND and newer foreground stay on A. The host additionally exercises FocusChange arriving before Show, a failed tile write, destination selection changing after release, a broker without an owned window, and a physically misplaced first HWND next to a correctly placed second root from the same process. These are injected effects; only the recorded target and owner handling are source-proven on macOS.
 
 **Native gate remains separate:** on an explicitly authorized isolated Windows desktop with matching engine, config plugin, and WM, use the actual bare Win key, Enter/click/menu, and two displays. Test Notepad++ closed and running on a different workspace; record the original HWND remaining in place and the new PID/HWND on the selected workspace. Then switch the multi-window setting to Visit. For single-instance, compare a managed editor here, on another workspace, and tray-only; compare all three single-instance defaults, including Open here, and verify the exact existing HWND moved. Test an unknown image, ordinary activation, cancelled/stale input, an existing fixed placement rule, and the saved settings after restart. Do not substitute the host model for these observations.

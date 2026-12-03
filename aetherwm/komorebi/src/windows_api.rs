@@ -247,6 +247,9 @@ impl<T> ProcessWindowsCrateResult<T> for WindowsCrateResult<T> {
     }
 }
 
+/// (HWND, owner captured before layout planning, projected rectangle).
+pub(crate) type LauncherPeerPlacement = (isize, (u32, u32), Rect);
+
 pub struct WindowsApi;
 
 #[cfg(test)]
@@ -891,6 +894,112 @@ impl WindowsApi {
         .ok_or_else(|| eyre::eyre!("launcher placement lane busy"))?
     }
 
+    /// The authenticated first float can center normally, but never via an
+    /// ordinary submit that chooses a new owner or queues a deferred write.
+    pub(crate) fn launcher_first_center(
+        hwnd: isize,
+        owner: (u32, u32),
+        current: &dyn Fn() -> bool,
+        centered_rect: impl FnOnce() -> eyre::Result<Rect>,
+        commit: impl FnOnce(),
+    ) -> eyre::Result<()> {
+        placement_lane::try_inline(hwnd, || {
+            if !current() {
+                eyre::bail!("launcher float left before centering");
+            }
+            let layout = centered_rect()?;
+            Self::position_window_owned_now(hwnd, &layout, true, Some((owner, current)))?;
+            if !current() {
+                eyre::bail!("launcher float left before membership");
+            }
+            commit();
+            Ok(())
+        }).ok_or_else(|| eyre::eyre!("launcher placement lane busy"))?
+    }
+
+    /// Stage the exact child and only the existing peer rectangles this layout
+    /// would change. Hold their turns through readback or the one-shot inverse.
+    /// Returns false for missing/replaced peer owners, so the caller can avoid
+    /// running an ordinary layout against that same stale destination.
+    pub(crate) fn launcher_first_tile(
+        hwnd: isize,
+        owner: (u32, u32),
+        layout: Rect,
+        peers: &[LauncherPeerPlacement],
+        may_start: &dyn Fn() -> bool,
+        consent: &dyn Fn() -> bool,
+        on_target: &dyn Fn() -> bool,
+        commit: impl FnOnce(&dyn Fn() -> bool) -> bool,
+    ) -> eyre::Result<bool> {
+        let mut hwnds = vec![hwnd];
+        hwnds.extend(peers.iter().map(|&(peer, _, _)| peer));
+        hwnds.sort_unstable();
+        hwnds.dedup();
+        if hwnds.len() != peers.len() + 1 {
+            eyre::bail!("launcher layout has duplicate window membership");
+        }
+        let peer_current = |peer, owner: (u32, u32)| {
+            owner.0 != 0 && owner.1 != 0 && Self::window_thread_process_id(peer) == owner
+        };
+        let peers_current = || peers.iter().all(|&(peer, owner, _)| peer_current(peer, owner));
+        let peer_eligible = || on_target() && consent();
+        placement_lane::try_inline_group(&hwnds, || {
+            if !peers_current() {
+                return Ok(false);
+            }
+            let mut inverse = Vec::with_capacity(peers.len());
+            let applied = (|| -> eyre::Result<bool> {
+                Self::position_window_owned_now(hwnd, &layout, false, Some((owner, &|| peers_current() && may_start())))?;
+                if !peers_current() {
+                    return Ok(false);
+                }
+                if !on_target() {
+                    eyre::bail!("launcher tile did not reach the destination display");
+                }
+                for &(peer, peer_owner, next) in peers {
+                    if !peer_current(peer, peer_owner) {
+                        return Ok(false);
+                    }
+                    let before = Self::window_rect(peer)?;
+                    if before != next {
+                        if !peer_eligible() {
+                            eyre::bail!("launcher tile left during peer placement");
+                        }
+                        Self::position_window_owned_with_attempt_now(
+                            peer, &next, false, Some((peer_owner, &peer_eligible)),
+                            || inverse.push((peer, peer_owner, before)),
+                        )?;
+                    }
+                }
+                Ok(true)
+            })();
+            let stale = std::cell::Cell::new(matches!(applied, Ok(false)) || (applied.is_err() && !peers_current()));
+            let applied = applied.and_then(|ok| {
+                // Once the commit owns any model state it needs, check peers
+                // and then the child before publishing either tree or model.
+                if ok && !commit(&|| {
+                    stale.set(!peers_current());
+                    !stale.get() && on_target() && consent()
+                }) {
+                    eyre::bail!("launcher tile left before membership");
+                }
+                Ok(ok)
+            });
+            let stale = stale.get();
+            if applied.is_err() || stale {
+                for (peer, peer_owner, before) in inverse.into_iter().rev() {
+                    if peer_current(peer, peer_owner)
+                        && let Err(error) = Self::position_window_owned_now(peer, &before, false, Some((peer_owner, &|| true)))
+                    {
+                        tracing::warn!(peer, %error, "could not restore launcher peer rectangle");
+                    }
+                }
+                return if stale { Ok(false) } else { applied };
+            }
+            Ok(true)
+        }).ok_or_else(|| eyre::eyre!("launcher layout lane busy"))?
+    }
+
     fn position_window_now(hwnd: isize, layout: &Rect, top: bool) -> eyre::Result<()> {
         Self::position_window_owned_now(hwnd, layout, top, None)
     }
@@ -900,6 +1009,16 @@ impl WindowsApi {
         layout: &Rect,
         top: bool,
         expected: Option<((u32, u32), &dyn Fn() -> bool)>,
+    ) -> eyre::Result<()> {
+        Self::position_window_owned_with_attempt_now(hwnd, layout, top, expected, || {})
+    }
+
+    fn position_window_owned_with_attempt_now(
+        hwnd: isize,
+        layout: &Rect,
+        top: bool,
+        expected: Option<((u32, u32), &dyn Fn() -> bool)>,
+        record_attempt: impl FnOnce(),
     ) -> eyre::Result<()> {
         let hwnd = HWND(as_ptr!(hwnd));
 
@@ -942,8 +1061,11 @@ impl WindowsApi {
                 || owner.1 == 0
                 || Self::window_thread_process_id(hwnd.0 as isize) != owner
         }) {
-            eyre::bail!("launcher native owner changed before positioning");
+            eyre::bail!("launcher native placement no longer eligible");
         }
+        // The inverse belongs to an attempted SetWindowPos, even if it
+        // reports failure, not to a request refused before the native call.
+        record_attempt();
         Self::set_window_pos(hwnd, &rect, HWND_TOP, flags.bits())
     }
 

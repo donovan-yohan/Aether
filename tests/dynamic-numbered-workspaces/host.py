@@ -122,11 +122,17 @@ if legacy_selection:
 # Run the production placement entrypoints/acknowledgement. Only native update_inner is held.
 combined = 'launcher: Option<LauncherTile' in (src / 'workspace.rs').read_text()
 if combined:
-    fixture += '\n#[derive(Clone, Copy)]\n' + cut('workspace.rs', "struct LauncherTile<'a>", '#[allow(clippy::struct_field_names)]')
+    tile = cut('workspace.rs', "struct LauncherTile<'a>", '#[allow(clippy::struct_field_names)]')
+    # First-tile geometry is not used by the lifecycle fixture.
+    if 'crate::dwindle_tree::PreparedSplit' in tile:
+        fixture += '\nmod dwindle_tree { pub struct PreparedSplit; }\n'
+    fixture += '\n#[derive(Clone, Copy)]\n' + tile
     fixture = fixture.replace('PARTIAL_PLACEMENTS',
         cut('workspace.rs','    pub(crate) fn update_overview_tiles(', '    pub(crate) fn project_launcher_tile(')
         + cut('workspace.rs','    pub(crate) fn update_launcher_tiles(', '    pub(crate) fn layout_rule('))
-    fixture = fixture.replace('INITIAL_CONFIG_CHECK', cut('workspace.rs', '        if !INITIAL_CONFIGURATION_LOADED.load(', '        // Aether: a minimized'))
+    # Read this guard from update_inner, not the earlier first-tile admission.
+    update_inner = cut('workspace.rs', '    fn update_inner(', '        // Aether: a minimized')
+    fixture = fixture.replace('INITIAL_CONFIG_CHECK', update_inner[update_inner.index('        if !INITIAL_CONFIGURATION_LOADED.load('):])
 else:
     fixture = fixture.replace('PARTIAL_PLACEMENTS', '').replace('INITIAL_CONFIG_CHECK', '')
 fixture = fixture.replace('WORKSPACE_UPDATE_METHODS',

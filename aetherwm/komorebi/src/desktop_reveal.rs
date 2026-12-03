@@ -28,6 +28,7 @@ struct PendingForeground {
     route: u64,
     hwnd: isize,
     owner: (u32, u32),
+    presentation: bool,
     event_tick: u64,
 }
 static PENDING_FOREGROUND: std::sync::Mutex<Option<PendingForeground>> =
@@ -66,9 +67,8 @@ pub(crate) fn forget_destroyed_overview_drop(hwnd: isize, is_gone: impl FnOnce()
 }
 
 pub(crate) fn route_changed() {
-    if managed_presentation() {
-        ROUTE.fetch_add(1, Ordering::AcqRel);
-    }
+    // Launcher foreground receipts also exist before managed presentation starts.
+    ROUTE.fetch_add(1, Ordering::AcqRel);
 }
 
 // Only raw SystemForeground, corroborated by a native read at ingress, can
@@ -85,6 +85,7 @@ pub(crate) fn observe_native_foreground(
         route: ROUTE.load(Ordering::Acquire),
         hwnd,
         owner,
+        presentation: managed_presentation(),
         // WinEvent carries the low 32 uptime bits from *generation*, not hook
         // delivery. Extend at ingress to survive wrap and long-lived fences.
         event_tick: extend_event_tick(event_time, received_at),
@@ -106,12 +107,23 @@ fn foreground_generation_tick_extends_across_uptime_wrap() {
 }
 
 pub(crate) fn native_foreground_fresh(id: u64, hwnd: isize, owner: (u32, u32)) -> bool {
+    foreground_receipt_matches(id, hwnd, owner, false)
+}
+
+// A pre-Reveal receipt can corroborate first launcher admission only. Turning
+// managed presentation on before dequeue must not promote an older receipt.
+pub(crate) fn managed_native_foreground_fresh(id: u64, hwnd: isize, owner: (u32, u32)) -> bool {
+    foreground_receipt_matches(id, hwnd, owner, true)
+}
+
+fn foreground_receipt_matches(id: u64, hwnd: isize, owner: (u32, u32), managed: bool) -> bool {
     PENDING_FOREGROUND
         .lock()
         .unwrap()
         .as_ref()
         .is_some_and(|receipt| {
             receipt.id == id
+                && (!managed || receipt.presentation)
                 && receipt.route == ROUTE.load(Ordering::Acquire)
                 && receipt.hwnd == hwnd
                 && receipt.owner == owner

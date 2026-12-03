@@ -44,6 +44,10 @@ reindex = span(wm, '    pub fn update_known_hwnds(', '        if self.known_hwnd
 reindex += '        self.known_hwnds = known_hwnds;\n    }'
 track = item(wm, '    pub fn track_desktop_presentation_owners(')
 monitor_follow = span(consume, '        // Make sure we have the most recently focused monitor', '        self.enforce_workspace_rules()?;')
+if 'existing_workspace_placement.is_none()' in monitor_follow:
+    # This fixture has no released launcher child; open-host.py separately
+    # runs the matching production observation/placement with a live grant.
+    monitor_follow = 'let existing_workspace_placement: Option<()> = None;\n' + monitor_follow
 reconcile = span(consume, '                    // Check for potential `alt-tab` event',
                  '                    // Aether: a window komorebi has never seen grows in')
 duplicates = span(consume, '                    // after enforce_workspace_rules() has run,',

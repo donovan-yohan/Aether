@@ -466,6 +466,21 @@ impl Window {
     }
 
     pub fn center(&mut self, work_area: &Rect, resize: bool) -> eyre::Result<()> {
+        self.set_position(&self.centered_rect(work_area, resize)?, true)
+    }
+
+    pub(crate) fn center_launcher_first(
+        &self,
+        work_area: &Rect,
+        resize: bool,
+        owner: (u32, u32),
+        current: &dyn Fn() -> bool,
+        commit: impl FnOnce(),
+    ) -> eyre::Result<()> {
+        WindowsApi::launcher_first_center(self.hwnd, owner, current, || self.centered_rect(work_area, resize), commit)
+    }
+
+    fn centered_rect(&self, work_area: &Rect, resize: bool) -> eyre::Result<Rect> {
         let (target_width, target_height) = if resize {
             let (aspect_ratio_width, aspect_ratio_height) = FLOATING_WINDOW_TOGGLE_ASPECT_RATIO
                 .lock()
@@ -481,15 +496,7 @@ impl Window {
         let x = work_area.left + ((work_area.right - target_width) / 2);
         let y = work_area.top + ((work_area.bottom - target_height) / 2);
 
-        self.set_position(
-            &Rect {
-                left: x,
-                top: y,
-                right: target_width,
-                bottom: target_height,
-            },
-            true,
-        )
+        Ok(Rect { left: x, top: y, right: target_width, bottom: target_height })
     }
 
     pub fn set_position(&self, layout: &Rect, top: bool) -> eyre::Result<()> {

@@ -593,7 +593,16 @@ fn on_request_client(raw: isize) {
     let mut read = 0u32;
     if unsafe { ReadFile(handle, Some(&mut buffer), Some(&mut read), None) }.is_ok() && read > 0 {
         let request = String::from_utf8_lossy(&buffer[..read as usize]).to_string();
-        if request.starts_with(super::launch_workspace::REQUEST_PREFIX) || request.starts_with(super::launch_workspace::OPEN_PREFIX) {
+        if request.starts_with(super::open_floating::PREFIX) {
+            let wm = WM.lock().clone();
+            if let Some(wm) = wm {
+                super::open_floating::serve(handle, &wm, &request);
+            }
+            // The dedicated protocol explicitly bounds its writes and waits.
+            // FlushFileBuffers here would wait for a peer that stopped reading.
+            let _ = unsafe { CloseHandle(handle) };
+            return;
+        } else if request.starts_with(super::launch_workspace::REQUEST_PREFIX) || request.starts_with(super::launch_workspace::OPEN_PREFIX) {
             let wm = WM.lock().clone();
             if let Some(wm) = wm {
                 super::launch_workspace::serve(handle, &wm, &request);

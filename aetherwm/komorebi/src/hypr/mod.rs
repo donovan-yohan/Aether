@@ -11,6 +11,7 @@ pub mod lua;
 pub mod rules;
 pub mod looks;
 pub(crate) mod launch_workspace;
+pub(crate) mod open_floating;
 pub use launch_workspace::settle_creation_for_quit as settle_launcher_creation_for_quit;
 
 use std::path::PathBuf;
@@ -1004,6 +1005,10 @@ pub fn is_splash(hwnd: isize) -> bool {
 }
 
 pub fn leave_alone(hwnd: isize) -> bool {
+    // The adjacent CLI's chooser and prompts are controls, not app windows.
+    if open_floating::is_chooser_window(hwnd) {
+        return true;
+    }
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::GetMonitorInfoW;
     use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;

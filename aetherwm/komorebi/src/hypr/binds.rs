@@ -564,6 +564,12 @@ pub fn run(wm: &Arc<Mutex<WindowManager>>, dispatcher: &str, arg: &str) {
         "canvas" => return super::special::canvas_toggle(wm),
         "movetocanvas" => return super::special::canvas_push(wm),
         "aether" => return super::ipc::aether_event(arg), // eg. aether, wallpaper next (the shell listens)
+        "openfloating" => {
+            if let Err(error) = super::open_floating::dispatch_chooser(arg) {
+                tracing::warn!(%error, "open floating: could not open the chooser");
+            }
+            return;
+        }
         // niri's column actions: niri, switch-preset-column-width / maximize-column / set-column-width -10% ...
         "niri" => {
             let (action, rest) = arg.trim().split_once(' ').unwrap_or((arg.trim(), ""));

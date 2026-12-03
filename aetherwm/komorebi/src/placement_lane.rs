@@ -101,6 +101,29 @@ pub(crate) fn try_inline<T>(hwnd: isize, write: impl FnOnce() -> T) -> Option<T>
     Some(result)
 }
 
+/// Reserve this exact group before a rollback-capable native geometry turn.
+/// A busy or animating peer refuses the whole turn without queuing anything.
+pub(crate) fn try_inline_group<T>(hwnds: &[isize], write: impl FnOnce() -> T) -> Option<T> {
+    {
+        let mut lanes = LANES.lock().unwrap();
+        if hwnds.iter().any(|hwnd| lanes.get(hwnd).is_some_and(|lane| {
+            lane.active || lane.animation.strong_count() != 0
+        })) {
+            return None;
+        }
+        for &hwnd in hwnds {
+            lanes.entry(hwnd).or_default().active = true;
+        }
+    }
+    let result = write();
+    for &hwnd in hwnds {
+        if let Some(next) = take_next(hwnd) {
+            start(hwnd, next);
+        }
+    }
+    Some(result)
+}
+
 fn take_next(hwnd: isize) -> Option<Job> {
     let mut lanes = LANES.lock().unwrap();
     let lane = lanes.get_mut(&hwnd).unwrap();
@@ -241,6 +264,24 @@ mod tests {
     use std::time::Duration;
 
     const WATCHDOG: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn first_tile_group_is_inline_only_and_owns_every_peer_until_inverse() {
+        let child = 18110;
+        let peer = 18111;
+        let next = reserve(peer, true, || {});
+        assert_eq!(try_inline_group(&[child, peer], || panic!("busy group ran")), None::<()>);
+        assert!(!is_pending(child));
+        next();
+        let (send, receive) = channel();
+        assert_eq!(try_inline_group(&[child, peer], || {
+            let next = reserve(peer, true, move || { send.send(()).unwrap(); });
+            next();
+            assert!(try_inline(child, || ()).is_none());
+            assert!(receive.try_recv().is_err(), "a later peer turn escaped the transaction");
+        }), Some(()));
+        receive.recv_timeout(WATCHDOG).unwrap();
+    }
 
     #[test]
     fn inline_only_transfer_never_enqueues_a_late_write() {

@@ -14,7 +14,10 @@ pub(super) struct Target {
 }
 
 impl Target {
-    fn route(&self, wm: &WindowManager) -> Option<(usize, usize)> {
+    // Preparation still needs the original input/navigation. After resume the
+    // process is irrevocably launched: read only the captured destination, not
+    // the current foreground, pointer, or globally focused monitor.
+    fn destination(&self, wm: &WindowManager) -> Option<(usize, usize)> {
         let i = monitor_index(wm, self.origin.monitor, &self.device)?;
         let m = &wm.monitors()[i];
         let slot = m.focused_workspace_idx();
@@ -22,9 +25,12 @@ impl Target {
             && !crate::quit::requested()
             && on_associated_desktop(wm)
             && !super::super::special::overlays_monitor(i, m.id)
-            && self.navigation == observe_wm(wm)
             && location(m, slot) == Some(self.origin))
         .then_some((i, slot))
+    }
+    fn route(&self, wm: &WindowManager) -> Option<(usize, usize)> {
+        self.destination(wm)
+            .filter(|_| self.navigation == observe_wm(wm))
     }
     fn launcher_active(&self) -> bool {
         foreground_witness().is_some_and(|f| {
@@ -39,23 +45,58 @@ struct Startup {
     target: Target,
     pid: u32,
     process: Arc<OwnedHandle>,
+    first: Option<FirstRoot>,
+}
+
+struct FirstRoot {
+    hwnd: isize,
+    owner: (u32, u32),
+    eligible: bool,
 }
 static STARTUP: Mutex<Option<Startup>> = Mutex::new(None);
 
-pub(super) fn owns_placement(wm: &WindowManager, hwnd: isize) -> bool {
-    let startup = STARTUP.lock();
-    let Some(s) = startup.as_ref() else {
-        return false;
-    };
-    if pid_of(HWND(hwnd as _)) != s.pid || !alive(&s.process) {
-        return false;
+pub(super) fn initial_placement(
+    wm: &WindowManager,
+    hwnd: isize,
+) -> Option<ExistingWorkspacePlacement> {
+    let mut startup = STARTUP.lock();
+    let s = startup.as_mut()?;
+    let native = HWND(hwnd as _);
+    let owner = WindowsApi::window_thread_process_id(hwnd);
+    if owner.0 != s.pid
+        || owner.1 == 0
+        || !alive(&s.process)
+        || unsafe { GetAncestor(native, GA_ROOT) != native || GetWindow(native, GW_OWNER).is_ok() }
+        || !Window::from(hwnd).is_visible()
+    {
+        return None;
     }
-    s.target.route(wm).is_some_and(|pair| {
-        pair.0 == wm.focused_monitor_idx()
-            && policy::initial_placement_may_route(wm.known_hwnds.get(&hwnd).copied(), pair)
-            && (s.target.launcher_active()
-                || foreground_witness().is_some_and(|f| f.owner.0 == s.pid))
-    })
+    let pair = s.target.destination(wm)?;
+    // Latch only the first exact root. An ignored Uncloak is not admission:
+    // check today's workspace and rules before returning a placement for Show.
+    let first = s.first.get_or_insert(FirstRoot { hwnd, owner, eligible: true });
+    if (first.hwnd, first.owner) != (hwnd, owner) || !first.eligible {
+        return None;
+    }
+    let monitor = &wm.monitors()[pair.0];
+    let workspace = &monitor.workspaces()[pair.1];
+    first.eligible = !monitor.desktop_reveal.is_active()
+        && workspace.tile
+        && workspace.monocle_container.is_none()
+        && workspace.maximized_window.is_none()
+        && workspace.preselected_container_idx.is_none()
+        && policy::initial_placement_may_route(wm.known_hwnds.get(&hwnd).copied(), pair)
+        && !workspace.containers().iter().any(|container| container.locked)
+        && super::super::rules::launcher_allows_new_window(Window::from(hwnd));
+    first.eligible.then_some((pair, owner))
+}
+
+pub(super) fn placement_failed(hwnd: isize, owner: (u32, u32)) {
+    if let Some(first) = STARTUP.lock().as_mut().and_then(|s| s.first.as_mut())
+        && (first.hwnd, first.owner) == (hwnd, owner)
+    {
+        first.eligible = false;
+    }
 }
 
 fn alive(process: &OwnedHandle) -> bool {
@@ -355,10 +396,8 @@ pub(super) fn serve(
     if !released(pipe, deadline) {
         return;
     }
-    let device = target.device.clone();
-    let origin = target.origin;
     {
-        let Some(mut wm) = shared.try_lock_until(deadline) else {
+        let Some(wm) = shared.try_lock_until(deadline) else {
             reply(pipe, "changed\n");
             return;
         };
@@ -379,12 +418,13 @@ pub(super) fn serve(
             reply(pipe, "unsupported\n");
             return;
         }
-        // Select the monitor only, never allocate/switch its workspace. Install
-        // exact child placement before resume while the event owner is excluded.
+        // Install exact child placement before resume while the event owner is
+        // excluded. No monitor or workspace needs to be focused to route Show.
         *slot = Some(Startup {
             target: target.clone(),
             pid,
             process: process.clone(),
+            first: None,
         });
         let resumed = super::super::special::with_canvas_selection(|canvas| {
             canvas.is_none_or(|(m, _)| m != i)
@@ -398,9 +438,6 @@ pub(super) fn serve(
             slot.take();
             return;
         }
-        // Resume succeeded while the event lock is held; select only the monitor.
-        wm.focus_existing_monitor(i);
-        slot.as_mut().unwrap().target.navigation = observe_wm(&wm);
     }
     drop(custody);
     let until = Instant::now() + SHOW_DEADLINE;
@@ -412,13 +449,19 @@ pub(super) fn serve(
             break;
         };
         let slot = STARTUP.lock();
-        if !slot.as_ref().is_some_and(|s| s.target.route(&wm).is_some()) {
+        let Some(startup) = slot.as_ref() else {
+            break;
+        };
+        let Some(pair) = startup.target.destination(&wm) else {
+            break;
+        };
+        if startup.first.as_ref().is_some_and(|first| !first.eligible) {
             break;
         }
-        let window = placed_window(&wm, origin, &device, pid).filter(|&h| {
-            Window::from(h)
-                .visible_workspace_owner()
-                .is_some_and(|o| o.0 == pid)
+        let window = startup.first.as_ref().and_then(|first| {
+            (window_matches_slot(&wm, pair, startup.target.origin.monitor, pid, first.hwnd)
+                && Window::from(first.hwnd).visible_workspace_owner() == Some(first.owner))
+            .then_some(first.hwnd)
         });
         if witness.sample(window, Instant::now()) {
             outcome = "launched\n";

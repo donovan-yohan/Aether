@@ -101,6 +101,14 @@ pub extern "system" fn win_event_hook(
         Err(_) => return,
     };
 
+    // Ignore chooser activity before foreground/reveal accounting and startup
+    // close rules. Ordinary dialogs owned by other executables stay untouched.
+    if matches!(winevent, WinEvent::SystemForeground | WinEvent::ObjectShow | WinEvent::ObjectNameChange)
+        && crate::hypr::open_floating::is_chooser_window(window.hwnd)
+    {
+        return;
+    }
+
     // this forwards the message to the window's border when it moves or is destroyed
     // see border_manager/border.rs
     if matches!(
@@ -198,7 +206,7 @@ pub(crate) fn observe_top_level(
         let owner = WindowsApi::window_thread_process_id(window.hwnd);
         let activation = if kind == WinEvent::SystemForeground
             && owner.0 != 0
-            && crate::desktop_reveal::managed_presentation()
+            && owner.1 != 0
             && WindowsApi::foreground_window().ok() == Some(window.hwnd)
         {
             crate::desktop_reveal::observe_native_foreground(window.hwnd, owner, event_time, uptime())
