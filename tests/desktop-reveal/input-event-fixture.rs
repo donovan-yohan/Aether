@@ -181,6 +181,9 @@ mod hypr {
         pub fn owns_initial_placement(_: &crate::WindowManager, hwnd: isize) -> bool {
             crate::LAUNCHER_STARTUP.get() == hwnd
         }
+        pub fn existing_workspace_placement(_: &crate::WindowManager, _: isize) -> Option<((usize, usize), (u32, u32))> {
+            None // This fixture owns presentation, not the separate released process grant.
+        }
     }
 }
 fn current_virtual_desktop() -> Option<Vec<u8>> { Some(vec![1]) }

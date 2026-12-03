@@ -584,10 +584,17 @@ impl WindowManager {
 
             WindowManagerEvent::FocusChange(_, window) => {
                 // Do not use whichever workspace took focus in the meantime.
-                if existing_workspace_placement.is_some_and(|(pair, _)| {
-                    pair.0 != self.focused_monitor_idx()
-                        || WindowsApi::foreground_window().ok() != Some(window.hwnd)
-                }) {
+                if let Some((pair, owner)) = existing_workspace_placement {
+                    // Show may already have admitted the child on another display.
+                    // The still-active placement is not permission to activate it.
+                    if self.presentation_locations(window).eq([pair])
+                        && !self.managed_slot_is_stale(window, pair)
+                        && self.reconcile_first_launcher_foreground(window, owner, original_event, pair.0)
+                    {
+                        self.publish_managed_observation(event, true)?;
+                        transparency_manager::send_notification();
+                        stackbar_manager::send_notification();
+                    }
                     return Ok(());
                 }
                 // Hyprland mode: a focused window komorebi does not hold anywhere gets tiled (hypr::adopt_unmanaged)
@@ -1239,7 +1246,7 @@ impl WindowManager {
         owner: (u32, u32),
         original: WindowManagerEvent,
         monitor: usize,
-    ) {
+    ) -> bool {
         if let WindowManagerEvent::TopLevelObservation(WinEvent::SystemForeground, observed, captured, activation) = original
             && observed.hwnd == window.hwnd && captured == owner
             && crate::desktop_reveal::native_foreground_fresh(activation, window.hwnd, owner)
@@ -1249,7 +1256,9 @@ impl WindowManager {
         {
             // Corroborate the observed activation. Never request a new one.
             self.focus_existing_monitor(monitor);
+            return true;
         }
+        false
     }
 
     fn launcher_observation(
@@ -1502,6 +1511,12 @@ impl WindowManager {
                 .then_some((event, None, true)));
         }
         if !show {
+            if kind == WinEvent::SystemForeground
+                && crate::hypr::launch_workspace::existing_workspace_placement(self, window.hwnd) == Some((location, owner))
+            {
+                // Use the same no-activation launcher branch even after Reveal is enabled.
+                return Ok(Some((event, None, true)));
+            }
             return self.resolve_observed_foreground(event, window, owner, activation, location);
         }
         self.reassert_managed_presentation(window, owner, location);

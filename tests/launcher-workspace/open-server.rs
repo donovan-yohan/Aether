@@ -17,18 +17,31 @@ mod policy;
 use identity::WorkspaceRouteIdentity;
 use policy::{Location, StartupWitness};
 type ExistingWorkspacePlacement = ((usize, usize), (u32, u32));
+// TOP_LEVEL_RECEIPT
+mod desktop_reveal {
+    // FOREGROUND_LEDGER
+}
+mod transparency_manager { pub fn send_notification() {} }
+mod stackbar_manager { pub fn send_notification() {} }
+#[derive(Clone, Copy, PartialEq)]
+enum WinEvent { ObjectShow, ObjectNameChange, ObjectFocus, SystemForeground }
+
 #[derive(Clone, Copy)]
 enum WindowManagerEvent {
-    Show(u32, Window),
-    FocusChange(u32, Window),
+    Show(WinEvent, Window),
+    FocusChange(WinEvent, Window),
     Uncloak(u32, Window),
     Manage(Window),
     MoveResizeEnd(u32, Window),
+    TopLevelObservation(WinEvent, Window, (u32,u32), u64),
 }
 mod hypr {
     pub mod launch_workspace {
         use crate::WindowManager;
         pub(crate) type ExistingWorkspacePlacement = crate::ExistingWorkspacePlacement;
+        pub(crate) fn exact_window_monitor(hwnd: isize) -> isize {
+            if hwnd == 40 { crate::CHILD_PHYSICAL.load(crate::SeqCst) } else { crate::exact_window_monitor(hwnd) }
+        }
         pub(crate) fn existing_workspace_placement(wm: &WindowManager, hwnd: isize) -> Option<ExistingWorkspacePlacement> {
             crate::host::placement(wm, hwnd)
         }
@@ -96,6 +109,7 @@ mod workspace {
     }
 }
 impl Window {
+    fn hwnd(self) -> HWND { HWND(self.hwnd) }
     fn is_visible(self) -> bool {
         self.hwnd != 42
     }
@@ -123,6 +137,7 @@ impl Window {
 }
 static PHYSICAL: AtomicIsize = AtomicIsize::new(2);
 static CHILD_PHYSICAL: AtomicIsize = AtomicIsize::new(1);
+static CHILD_TID: AtomicU64 = AtomicU64::new(1);
 static INPUT: AtomicU64 = AtomicU64::new(41);
 fn exact_window_monitor(h: isize) -> isize {
     if h == 11 { PHYSICAL.load(SeqCst) } else { 2 }
@@ -239,11 +254,14 @@ impl WindowsApi {
     fn launcher_input_tick() -> Option<u32> {
         Some(INPUT.load(SeqCst) as u32)
     }
+    fn foreground_window() -> Result<isize, ()> { Ok(FG.load(SeqCst)) }
     fn window_thread_process_id(h: isize) -> (u32, u32) {
         (
             match h { 12 => 11, 41 | 42 => 40, _ => h as u32 },
             if h == 11 {
                 OWNER_TID.load(SeqCst) as u32
+            } else if h == 40 {
+                CHILD_TID.load(SeqCst) as u32
             } else {
                 1
             },
@@ -346,6 +364,7 @@ impl Ws {
                 owner,
                 consent,
                 staged,
+                // FIRST_PLAN_FIELD
             });
             if case().contains("desterror") {
                 return Err("peer layout refused".into());
@@ -415,6 +434,21 @@ struct WindowManager {
 }
 impl WindowManager {
     // LAUNCHER_OBSERVATION
+    fn presentation_locations(&self, window: Window) -> impl Iterator<Item = (usize,usize)> + '_ {
+        self.ms.iter().enumerate().flat_map(move |(m, monitor)| monitor.ws.iter().enumerate()
+            .filter_map(move |(s, ws)| ws.member_windows().any(|member| member.hwnd == window.hwnd).then_some((m,s))))
+    }
+    fn managed_slot_is_stale(&self, _: Window, (m,s): (usize,usize)) -> bool { self.ms[m].sel != s }
+    fn publish_managed_observation(&self, _: WindowManagerEvent, _: bool) -> Result<(), ()> { Ok(()) }
+    fn consume_later_foreground(&mut self, original_event: WindowManagerEvent) -> Result<(), ()> {
+        let WindowManagerEvent::TopLevelObservation(kind, window, _, activation) = original_event else { panic!("missing native receipt"); };
+        let (event, _, existing_workspace_placement) = self.launcher_observation(WindowManagerEvent::FocusChange(kind, window), None);
+        assert!(existing_workspace_placement.is_some()); // same still-active grant
+        let WindowManagerEvent::FocusChange(_, window) = event else { panic!("already admitted child was offered another Show"); };
+        assert_ne!(activation, 0);
+        // LAUNCHER_FOCUS_BRANCH
+        panic!("an active grant must not invoke the generic native focus/layout path");
+    }
     fn update_known_hwnds(&mut self) {
         self.known_hwnds.clear();
         for (i, m) in self.ms.iter().enumerate() {
@@ -560,9 +594,9 @@ impl Child {
             assert_eq!(host::placement(&w, 42), None);
             assert!(w.launcher_observation(WindowManagerEvent::MoveResizeEnd(1, Window::from(40)), None).2.is_none());
             let event = if case().contains("firstactivate") {
-                WindowManagerEvent::FocusChange(1, Window::from(40))
+                WindowManagerEvent::FocusChange(WinEvent::SystemForeground, Window::from(40))
             } else {
-                WindowManagerEvent::Show(1, Window::from(40))
+                WindowManagerEvent::Show(WinEvent::ObjectShow, Window::from(40))
             };
             if case().contains("afteruncloak") {
                 // The WM computes placement before its legacy Uncloak-ignore branch.
@@ -580,7 +614,7 @@ impl Child {
                 assert!(host::placement(&w, 40).is_none(), "a spent grant revived after unlock");
             }
             if case().contains("firstactivate") {
-                assert!(matches!(observed, WindowManagerEvent::Show(1, Window{hwnd:40})));
+                assert!(matches!(observed, WindowManagerEvent::Show(WinEvent::SystemForeground, Window{hwnd:40})));
                 assert_eq!(first_show, Some((40,1)));
             }
             let route = placement.map(|(pair, _)| pair);
@@ -590,6 +624,22 @@ impl Child {
             w.ms[i].ws[slot].members.push(Window::from(40));
             if !case().contains("wronggeometry") {
                 CHILD_PHYSICAL.store(w.ms[i].id, SeqCst);
+            }
+            if case().contains("showthenfg") {
+                assert_eq!(w.sel, 0, "background Show moved the model");
+                assert_eq!(w.known_hwnds.get(&40), Some(&(1, 1)));
+                assert!(!desktop_reveal::managed_presentation());
+                FG.store(40, SeqCst);
+                if case().contains("oldowner") { CHILD_TID.store(99, SeqCst); }
+                let foreground = observe_top_level(WindowManagerEvent::FocusChange(WinEvent::SystemForeground, Window::from(40)), 0, 5, || 5);
+                CHILD_TID.store(1, SeqCst);
+                if case().contains("changedfg") { FG.store(99, SeqCst); }
+                if case().contains("oldroute") { desktop_reveal::route_changed(); }
+                let native_before = FG.load(SeqCst);
+                w.consume_later_foreground(foreground).unwrap();
+                assert_eq!(w.sel, usize::from(case().ends_with("showthenfg")), "exact foreground after its Show was dropped or stale evidence changed the route");
+                assert_eq!(FG.load(SeqCst), native_before, "launcher reconciled through native activation");
+                assert_eq!(w.known_hwnds.get(&40), Some(&(1, 1)));
             }
             if case().contains("failedtile") {
                 host::placement_failed(40, (40, 1));
@@ -826,7 +876,7 @@ mod host {
             assert_eq!(FG.load(SeqCst),if case().contains("freshclick") {99} else {21});
             if !refused { let src = &w.ms[prior.0].ws[prior.1]; assert_eq!(src.placement_identity.get(),owed); assert_eq!(src.resize_dimensions,vec![Some(area(1));src.tiles.len()]); }
         }
-        if !moved && case().contains("cross") && !case().contains("freshclick") {
+        if !moved && case().contains("cross") && !case().contains("freshclick") && !case().contains("showthenfg") {
             assert_eq!(FG.load(SeqCst), if case().contains("aftergrant-focus") { 99 } else { 21 });
         }
         if case().contains("cross") && !case().contains("bounce") {

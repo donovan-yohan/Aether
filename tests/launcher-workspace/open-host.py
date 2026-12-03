@@ -8,8 +8,9 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 fixtures = Path(__file__).resolve().parent
-engine = root / 'engine/src/windows/system'
-wm = root / 'aetherwm/komorebi/src'
+source = Path(os.environ.get('AETHER_PROBE_SOURCE', root))
+engine = source / 'engine/src/windows/system'
+wm = source / 'aetherwm/komorebi/src'
 qt = Path(os.environ['QT_ROOT']).resolve()
 lib = qt / 'lib'
 
@@ -31,14 +32,27 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         server = server.replace(json.dumps(key), json.dumps(str(wm/file),ensure_ascii=False))
     server = server.replace('// WINDOW_MATCHES_SLOT', region((wm/'hypr/launch_workspace.rs').read_text(),
                             'fn window_matches_slot(', '\nfn finish('))
-    server = server.replace('// LAUNCHER_OBSERVATION', region((wm/'process_event.rs').read_text(),
-                            '    fn launcher_observation(', '    pub(crate) fn modifier_release_for_monitor('))
-    server = server.replace('// NATIVE_POSITION', region((wm/'windows_api.rs').read_text(),
-                            '    pub(crate) fn launcher_position(', '    pub fn bring_window_to_top('))
+    process = (wm/'process_event.rs').read_text()
+    server = server.replace('// LAUNCHER_OBSERVATION', region(process,
+                            '    fn reconcile_first_launcher_foreground(', '    pub(crate) fn modifier_release_for_monitor('))
+    server = server.replace('// LAUNCHER_FOCUS_BRANCH', region(process,
+                            '                // Do not use whichever workspace took focus in the meantime.',
+                            '                // Hyprland mode: a focused window'))
+    callbacks = (wm/'windows_callbacks.rs').read_text()
+    server = server.replace('// TOP_LEVEL_RECEIPT', callbacks[callbacks.index('pub(crate) fn observe_top_level('):])
+    reveal = (wm/'desktop_reveal.rs').read_text()
+    server = server.replace('// FOREGROUND_LEDGER', '\n'.join(line for line in reveal[:reveal.index('pub(crate) struct NativeForegroundScope')].splitlines() if not line.startswith('//!')))
+    api = (wm/'windows_api.rs').read_text()
+    first = '    /// Stage the exact child and only the existing peer rectangles'
+    native = region(api, '    pub(crate) fn launcher_position(', first if first in api else '    fn position_window_now(')
+    native += region(api, '    fn position_window_now(', '    pub fn bring_window_to_top(')
+    server = server.replace('// NATIVE_POSITION', native)
     # Exercise the actual workspace writer selection, not an owner-aware substitute.
     tiles = region((wm/'workspace.rs').read_text(), 'for (window, rect, top) in &moves {', '\n            }')
     server = server.replace('// TILE_WRITES', tiles)
-    server = server.replace('// LAUNCHER_TILE', '#[derive(Clone, Copy)]\n'+region((wm/'workspace.rs').read_text(), "struct LauncherTile<'a>", '#[allow(clippy::struct_field_names)]'))
+    tile = region((wm/'workspace.rs').read_text(), "struct LauncherTile<'a>", '#[allow(clippy::struct_field_names)]')
+    server = server.replace('// LAUNCHER_TILE', '#[derive(Clone, Copy)]\n'+tile)
+    server = server.replace('// FIRST_PLAN_FIELD', 'first_plan: None,' if 'first_plan:' in tile else '')
     server = server.replace('// NATIVE_CROSS', region((wm/'window.rs').read_text(),
                             '    pub(crate) fn launcher_cross_display(', '    pub fn move_to_area('))
     (out/'server.rs').write_text(server)
@@ -65,6 +79,10 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         'multi-visit': ('visited',0,1,0,1,'None'),
         'multi-here-visit': ('launched',1,1,1,0,'Some((1, 1))'),
         'multi-cross-aftergrant-focus': ('launched',1,1,1,0,'Some((1, 1))'),
+        'multi-cross-aftergrant-focus-showthenfg': ('launched',1,1,1,0,'Some((1, 1))'),
+        'multi-cross-aftergrant-focus-showthenfg-changedfg': ('launched',1,1,1,0,'Some((1, 1))'),
+        'multi-cross-aftergrant-focus-showthenfg-oldroute': ('launched',1,1,1,0,'Some((1, 1))'),
+        'multi-cross-aftergrant-focus-showthenfg-oldowner': ('launched',1,1,1,0,'Some((1, 1))'),
         'multi-cross-aftergrant-focus-afteruncloak-locked': ('unconfirmed',1,1,1,0,'Some((0, 0))'),
         'multi-cross-aftergrant-focus-afteruncloak': ('launched',1,1,1,0,'Some((1, 1))'),
         'multi-cross-aftergrant-focus-firstactivate': ('launched',1,1,1,0,'Some((1, 1))'),
@@ -122,7 +140,12 @@ with tempfile.TemporaryDirectory(prefix='open-wire-') as private:
         assert f'outcome={outcome} ordinary={ordinary}' in c,(case,c,s)
         assert f'starts={resumes} visits={visits}' in s and f'child={dest}' in s,(case,c,s)
         if case=='multi-canvas': assert 'current=0:1' in s, (case,c,s)
-        if 'aftergrant-focus' in case: assert 'current=0:1' in s and 'foreground=99' in s,(case,c,s)
+        if 'aftergrant-focus' in case:
+            if 'showthenfg' in case:
+                selected = 1 if case.endswith('showthenfg') else 0
+                assert f'current={selected}:1' in s,(case,c,s)
+            else:
+                assert 'current=0:1' in s and 'foreground=99' in s,(case,c,s)
         if 'aftergrant' in case: assert 'target=Some((0, 0))' in s and 'physical=1 writes=0' in s,(case,c,s)
         if result=='launched': assert 'child_display=2' in s,(case,c,s)
         if 'wronggeometry' in case: assert 'child_display=1' in s,(case,c,s)

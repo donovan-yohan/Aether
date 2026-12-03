@@ -891,6 +891,65 @@ impl WindowsApi {
         .ok_or_else(|| eyre::eyre!("launcher placement lane busy"))?
     }
 
+    /// Stage the exact child and only the existing peer rectangles this layout
+    /// would change. Hold their turns through readback or the one-shot inverse.
+    pub(crate) fn launcher_first_tile(
+        hwnd: isize,
+        owner: (u32, u32),
+        layout: Rect,
+        peers: &[(isize, Rect)],
+        consent: &dyn Fn() -> bool,
+        on_target: &dyn Fn() -> bool,
+        commit: impl FnOnce(),
+    ) -> eyre::Result<()> {
+        let mut hwnds = vec![hwnd];
+        hwnds.extend(peers.iter().map(|&(peer, _)| peer));
+        hwnds.sort_unstable();
+        hwnds.dedup();
+        if hwnds.len() != peers.len() + 1 {
+            eyre::bail!("launcher layout has duplicate window membership");
+        }
+        let owners: Vec<_> = peers.iter().map(|&(peer, _)| Self::window_thread_process_id(peer)).collect();
+        placement_lane::try_inline_group(&hwnds, || {
+            let mut inverse = Vec::new();
+            let applied = (|| -> eyre::Result<()> {
+                Self::position_window_owned_now(hwnd, &layout, false, Some((owner, consent)))?;
+                if !on_target() {
+                    eyre::bail!("launcher tile did not reach the destination display");
+                }
+                for (&(peer, next), &peer_owner) in peers.iter().zip(&owners) {
+                    if peer_owner.0 == 0 || peer_owner.1 == 0 || Self::window_thread_process_id(peer) != peer_owner {
+                        eyre::bail!("launcher tile peer was replaced");
+                    }
+                    let before = Self::window_rect(peer)?;
+                    if before != next {
+                        if !consent() || !on_target() {
+                            eyre::bail!("launcher tile left during peer placement");
+                        }
+                        inverse.push((peer, peer_owner, before));
+                        Self::position_window_owned_now(peer, &next, false, Some((peer_owner, consent)))?;
+                    }
+                }
+                if !consent() || !on_target() {
+                    eyre::bail!("launcher tile left during peer placement");
+                }
+                Ok(())
+            })();
+            if let Err(error) = applied {
+                for (peer, peer_owner, before) in inverse.into_iter().rev() {
+                    if Self::window_thread_process_id(peer) == peer_owner
+                        && let Err(error) = Self::position_window_owned_now(peer, &before, false, Some((peer_owner, &|| true)))
+                    {
+                        tracing::warn!(peer, %error, "could not restore launcher peer rectangle");
+                    }
+                }
+                return Err(error);
+            }
+            commit();
+            Ok(())
+        }).ok_or_else(|| eyre::eyre!("launcher layout lane busy"))?
+    }
+
     fn position_window_now(hwnd: isize, layout: &Rect, top: bool) -> eyre::Result<()> {
         Self::position_window_owned_now(hwnd, layout, top, None)
     }

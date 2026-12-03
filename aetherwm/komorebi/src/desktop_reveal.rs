@@ -67,9 +67,8 @@ pub(crate) fn forget_destroyed_overview_drop(hwnd: isize, is_gone: impl FnOnce()
 }
 
 pub(crate) fn route_changed() {
-    if managed_presentation() {
-        ROUTE.fetch_add(1, Ordering::AcqRel);
-    }
+    // Launcher foreground receipts also exist before managed presentation starts.
+    ROUTE.fetch_add(1, Ordering::AcqRel);
 }
 
 // Only raw SystemForeground, corroborated by a native read at ingress, can

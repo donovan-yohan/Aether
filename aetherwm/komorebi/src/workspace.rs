@@ -59,6 +59,8 @@ struct LauncherTile<'a> {
     owner: (u32, u32),
     consent: &'a dyn Fn() -> bool,
     staged: Option<Rect>,
+    /// First admission compiles a geometry plan without writing or changing peer visibility.
+    first_plan: Option<&'a std::cell::Cell<Vec<(Window, Rect, bool)>>>,
 }
 
 #[allow(clippy::struct_field_names)]
@@ -954,9 +956,8 @@ impl Workspace {
         preview.project_tiles().get(i).copied().flatten()
     }
 
-    /// First admission owns no prior membership. Stage just the child's native
-    /// placement before changing any live member or hiding an old stack head.
-    /// `Ok(false)` keeps the committed tile but cannot certify the final placement.
+    /// First admission stages a private layout. A late refusal cannot leave
+    /// its child in this workspace or publish speculative peer visibility.
     pub(crate) fn admit_launcher_tile(
         &mut self,
         window: Window,
@@ -988,36 +989,56 @@ impl Workspace {
             WindowsApi::window_thread_process_id(window.hwnd) == owner
                 && crate::hypr::launch_workspace::exact_window_monitor(window.hwnd) == monitor
         };
-        let staged = trial.project_tiles().get(index).copied().flatten()
-            .ok_or_eyre("launcher tile has no visible projection")
-            .and_then(|rect| {
-                WindowsApi::launcher_position(window.hwnd, owner, &rect, &consent)?;
-                if !on_target() {
-                    eyre::bail!("launcher tile did not reach the destination display");
-                }
-                Ok(rect)
-            });
-        let staged = match staged {
-            Ok(rect) => rect,
-            Err(error) => {
-                discard_split();
-                return Err(error);
-            }
-        };
-        // The child reached its destination: commit before sending any peer
-        // effects. A subsequent native move belongs to ordinary reconciliation,
-        // not a rollback that would orphan those peer writes.
-        self.containers = trial.containers;
-        self.resize_dimensions = trial.resize_dimensions;
-        self.latest_layout = trial.latest_layout;
-        self.layer = WorkspaceLayer::Tiling;
-        let settled = self.update_launcher_tiles(window.hwnd, owner, &consent, Some(staged)).is_ok();
+        trial.layer = WorkspaceLayer::Tiling;
+        let planned = self.plan_first_launcher_tile(&mut trial, window, owner, &consent);
+        let result = planned.and_then(|(child, peers)| {
+            WindowsApi::launcher_first_tile(window.hwnd, owner, child, &peers, &consent, &on_target, || {
+                // Preserve live workspace and pending display-layout identities.
+                self.containers = trial.containers;
+                self.resize_dimensions = trial.resize_dimensions;
+                self.latest_layout = trial.latest_layout;
+                self.layout = trial.layout;
+                self.layout_base = trial.layout_base;
+                self.window_container_behaviour = trial.window_container_behaviour;
+                self.layer = trial.layer;
+            })
+        });
+        if let Err(error) = result {
+            discard_split();
+            return Err(error);
+        }
         if appended && let Some(container) = self.container_for_window(window.hwnd) {
             for peer in container.windows().iter().filter(|peer| peer.hwnd != window.hwnd) {
                 peer.hide();
             }
         }
-        Ok(settled && on_target())
+        Ok(on_target())
+    }
+
+    fn plan_first_launcher_tile(
+        &self,
+        trial: &mut Self,
+        window: Window,
+        owner: (u32, u32),
+        consent: &dyn Fn() -> bool,
+    ) -> eyre::Result<(Rect, Vec<(isize, Rect)>)> {
+        let moves = std::cell::Cell::new(Vec::new());
+        let plan = LauncherTile { hwnd: window.hwnd, owner, consent, staged: None, first_plan: Some(&moves) };
+        if !trial.update_inner(false, None, false, Some(plan))? {
+            eyre::bail!("launcher placement deferred until configuration loads");
+        }
+        let mut child = None;
+        let mut peers = Vec::new();
+        for (member, rect, _) in moves.into_inner() {
+            if member == window {
+                if child.replace(rect).is_some() {
+                    eyre::bail!("launcher layout has duplicate child membership");
+                }
+            } else {
+                peers.push((member.hwnd, rect));
+            }
+        }
+        Ok((child.ok_or_eyre("launcher tile has no visible projection")?, peers))
     }
 
     pub(crate) fn update_launcher_tiles(
@@ -1027,7 +1048,7 @@ impl Workspace {
         consent: &dyn Fn() -> bool,
         staged: Option<Rect>,
     ) -> eyre::Result<()> {
-        if !self.update_inner(false, None, false, Some(LauncherTile { hwnd, owner, consent, staged }))? {
+        if !self.update_inner(false, None, false, Some(LauncherTile { hwnd, owner, consent, staged, first_plan: None }))? {
             eyre::bail!("launcher placement deferred until configuration loads");
         }
         Ok(())
@@ -1076,6 +1097,10 @@ impl Workspace {
                     && !crate::HIDDEN_HWNDS.lock().contains(hwnd)
             })
             .collect::<Vec<_>>();
+        let first_plan = launcher.and_then(|tile| tile.first_plan);
+        if first_plan.is_some() && !minimized.is_empty() {
+            eyre::bail!("first launcher tile would change minimized peer membership");
+        }
         for hwnd in minimized {
             tracing::info!("dropping minimized window {hwnd} from the layout");
             let _ = self.remove_window(hwnd);
@@ -1125,6 +1150,9 @@ impl Workspace {
                     }
                 };
             } else if let Some(window) = &mut self.maximized_window {
+                if first_plan.is_some() {
+                    eyre::bail!("first launcher tile would change maximized visibility");
+                }
                 window.maximize();
             } else if !self.containers().is_empty() {
                 let mut layouts = self.calculate_tiles(
@@ -1153,6 +1181,9 @@ impl Workspace {
                         if let Some(projection) = &mut projection {
                             projection.push(None);
                         }
+                        if first_plan.is_some() {
+                            eyre::bail!("first launcher tile would hide a scrolling window");
+                        }
                         for window in container.windows() {
                             if launcher.is_some_and(|t| t.hwnd == window.hwnd) {
                                 eyre::bail!("launcher tile outside visible layout");
@@ -1163,7 +1194,11 @@ impl Workspace {
                         continue;
                     }
                     for window in container.windows() {
-                        if SCROLLED_AWAY.lock().remove(&window.hwnd) {
+                        if first_plan.is_some() {
+                            if SCROLLED_AWAY.lock().contains(&window.hwnd) {
+                                eyre::bail!("first launcher tile would restore a scrolling window");
+                            }
+                        } else if SCROLLED_AWAY.lock().remove(&window.hwnd) {
                             if let Some(target) = launcher.filter(|t| t.hwnd == window.hwnd) {
                                 window.restore_for_workspace_owner(target.owner);
                             } else {
@@ -1184,7 +1219,8 @@ impl Workspace {
                             projection.push(Some(*layout));
                         }
                         for window in container.windows() {
-                            if !launcher.is_some_and(|t| t.hwnd == window.hwnd)
+                            if first_plan.is_none()
+                                && !launcher.is_some_and(|t| t.hwnd == window.hwnd)
                                 && container
                                     .focused_window()
                                     .is_some_and(|w| w.hwnd == window.hwnd)
@@ -1222,7 +1258,9 @@ impl Workspace {
             }
         }
 
-        if !moves.is_empty() {
+        if let Some(plan) = first_plan {
+            plan.set(moves);
+        } else if !moves.is_empty() {
             let targets = moves
                 .iter()
                 .map(|(window, rect, top)| (window.hwnd, *rect, *top))

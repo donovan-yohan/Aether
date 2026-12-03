@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-root = Path(__file__).resolve().parents[2]
+root = Path(os.environ.get('AETHER_PROBE_SOURCE', Path(__file__).resolve().parents[2]))
 source = Path(os.environ.get('AETHER_FIRST_ADMISSION_SOURCE', root / 'aetherwm/komorebi/src/process_event.rs')).read_text()
 start = source.index('                            let legacy_float = ')
 end = source.index('\n                        }\n\n                        if workspace_contains_window {', start)
@@ -15,6 +15,11 @@ repair = 'break \'admit_first;' in body
 native = (root / 'aetherwm/komorebi/src/workspace.rs').read_text()
 geometry = ''
 foreground = ''
+api = (root / 'aetherwm/komorebi/src/windows_api.rs').read_text()
+api_start = '    pub(crate) fn launcher_first_tile('
+api_body = api[api.index(api_start):api.index('    fn position_window_now(')] if api_start in api else ''
+plan = native[native.index("struct LauncherTile<'a>"):native.index('#[allow(clippy::struct_field_names)]')] if api_body else ''
+lanes = root / 'aetherwm/komorebi/src/placement_lane.rs'
 if repair:
     body = "'admit_first: {\n" + body + '\n}'
     geometry = native[native.index('    pub(crate) fn admit_launcher_tile('):native.index('    pub(crate) fn update_launcher_tiles(')]
@@ -27,11 +32,15 @@ extern crate self as eyre;
 macro_rules! warn { ($($anything:tt)*) => {{}} }
 #[macro_export]
 macro_rules! bail { ($e:literal) => { return Err($e) } }
+#[macro_export]
+macro_rules! eyre { ($e:literal) => { $e } }
+/* LANE */
+/* PLAN */
 use std::{cell::{Cell, RefCell}, collections::VecDeque, sync::atomic::{AtomicBool, Ordering}};
 type Result<T> = std::result::Result<T, &'static str>;
 type Owner = (u32, u32);
 static INITIAL_CONFIGURATION_LOADED: AtomicBool = AtomicBool::new(true);
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Rect(isize);
 thread_local! {
     static PHYSICAL: Cell<isize> = const { Cell::new(1) };
@@ -48,7 +57,25 @@ thread_local! {
 }
 struct WindowsApi;
 impl WindowsApi {
-    fn window_thread_process_id(_: isize) -> Owner { NATIVE_OWNER.get() }
+    /* API_BODY */
+    fn window_thread_process_id(hwnd: isize) -> Owner { if hwnd == PEER.hwnd { (51,61) } else { NATIVE_OWNER.get() } }
+    fn window_rect(hwnd: isize) -> Result<Rect> { assert_eq!(hwnd, PEER.hwnd); Ok(Rect(PEER_RECT.get() as isize)) }
+    fn position_window_owned_now(hwnd: isize, rect: &Rect, top: bool, expected: Option<(Owner, &dyn Fn() -> bool)>) -> Result<()> {
+        assert!(!top);
+        let (owner, consent) = expected.expect("owned geometry only");
+        assert_eq!(owner, Self::window_thread_process_id(hwnd));
+        assert!(consent());
+        if hwnd == APP.hwnd { return Self::launcher_position(hwnd, owner, rect, consent); }
+        assert_eq!(hwnd, PEER.hwnd);
+        PEER_RECT.set(rect.0 as i32);
+        if rect.0 == 100 {
+            effect("peer-rollback");
+        } else {
+            effect("peer-layout");
+            if BOUNCE.get() { PHYSICAL.set(1); }
+        }
+        Ok(())
+    }
     fn foreground_window() -> Result<isize> { NATIVE_FOREGROUND.get().ok_or("no foreground") }
     fn launcher_position(_: isize, owner: Owner, rect: &Rect, consent: &dyn Fn() -> bool) -> Result<()> {
         assert_eq!(NATIVE_OWNER.get(), owner);
@@ -128,6 +155,15 @@ impl Workspace {
     fn container_for_window(&self, hwnd: isize) -> Option<&Container> { self.container_idx_for_window(hwnd).map(|i| &self.containers[i]) }
     fn project_tiles(&self) -> Vec<Option<Rect>> { self.containers.iter().map(|_| Some(Rect(self.display))).collect() }
     /* GEOMETRY */
+    #[cfg(scoped_peer_turn)]
+    fn update_inner(&mut self, animate: bool, _: Option<()>, _: bool, plan: Option<LauncherTile<'_>>) -> Result<bool> {
+        assert!(!animate);
+        let plan = plan.unwrap();
+        let slots = plan.first_plan.expect("launcher plan only; cannot issue native effects");
+        slots.set(self.containers.iter().flat_map(|c| c.windows.iter()).map(|&w|
+            (w, Rect(if w == APP { self.display } else { 50 }), false)).collect());
+        Ok(true)
+    }
     fn update_launcher_tiles(&mut self, hwnd: isize, owner: Owner, consent: &dyn Fn() -> bool, rect: Option<Rect>) -> Result<()> {
         assert_eq!(owner, (41, 25));
         assert!(self.containers.iter().any(|c| c.windows.iter().any(|w| w.hwnd == hwnd)));
@@ -226,7 +262,7 @@ fn manager(chooser_grant: bool) -> WindowManager {
     }
 }
 fn expected(base: &[&'static str], repair_only: &[&'static str]) -> Vec<&'static str> {
-    base.iter().chain(if cfg!(repaired) {repair_only} else {&[]}).copied().collect()
+    base.iter().chain(if cfg!(repaired) && !cfg!(scoped_peer_turn) {repair_only} else {&[]}).copied().collect()
 }
 const APP: Window = Window { hwnd: 9, legacy_float: false };
 const PEER: Window = Window { hwnd: 8, legacy_float: false };
@@ -295,7 +331,9 @@ fn foreground_first_reconciles_model_without_claiming_native_focus() -> Result<(
     wm.admit(APP, WindowManagerEvent::TopLevelObservation(WinEvent::SystemForeground, APP, (41,25), 7), true, false)?;
     assert_eq!(wm.m[1].spaces[0].containers[0].windows, [APP]);
     assert_eq!(wm.selected, 1, "consumed native foreground was never reconciled");
-    assert_eq!(effects(), ["launcher-globals", "launcher-write", "peer-layout", "model-focus"]);
+    let mut expected = expected(&["launcher-globals", "launcher-write"], &["peer-layout"]);
+    expected.push("model-focus");
+    assert_eq!(effects(), expected);
     Ok(())
 }
 #[cfg(repaired)]
@@ -310,7 +348,7 @@ fn changed_foreground_or_retired_receipt_cannot_claim_the_model() -> Result<()> 
         wm.admit(APP, WindowManagerEvent::TopLevelObservation(WinEvent::SystemForeground, APP, (41,25), 7), true, false)?;
         assert_eq!(wm.m[1].spaces[0].containers[0].windows, [APP]);
         assert_eq!(wm.selected, 0);
-        assert_eq!(effects(), ["launcher-globals", "launcher-write", "peer-layout"]);
+        assert_eq!(effects(), expected(&["launcher-globals", "launcher-write"], &["peer-layout"]));
     }
     Ok(())
 }
@@ -347,28 +385,47 @@ fn replacement_during_the_inline_write_has_no_membership_or_fallback() -> Result
     Ok(())
 }
 #[cfg(repaired)]
+fn assert_late_move_rolls_back(append: bool) -> Result<()> {
+    let mut wm = manager(false);
+    wm.append = append;
+    wm.m[1].spaces[0].new_container_for_window(PEER);
+    wm.bounce = true;
+    wm.admit(APP, WindowManagerEvent::Show, true, false)?;
+    assert_eq!(PHYSICAL.get(), 1);
+    assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (100, true), "late move left B peer geometry or visibility speculative (append={append})");
+    assert_eq!(wm.m[1].spaces[0].containers.len(), 1);
+    assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER]);
+    assert_eq!(wm.m[0].spaces[0].containers[0].windows, [APP]);
+    assert_eq!(wm.selected, 0);
+    let seen = effects();
+    assert_eq!(seen.iter().filter(|&&e| e == "launcher-write").count(), 1);
+    assert_eq!(seen.iter().filter(|&&e| e == "ordinary-update").count(), 1);
+    assert!(seen.contains(&"launcher-unconfirmed"));
+    assert!(!seen.contains(&"focus") && !seen.contains(&"model-focus"));
+    assert_eq!(seen, ["launcher-globals", "launcher-write", "peer-layout", "peer-rollback",
+                      "launcher-unconfirmed", "launcher-globals", "ordinary-update"]);
+    Ok(())
+}
+#[cfg(repaired)]
 #[test]
-fn late_move_after_child_readback_cannot_leave_peer_geometry_ahead_of_membership() -> Result<()> {
-    for append in [false, true] {
-        let mut wm = manager(false);
-        wm.append = append;
-        wm.m[1].spaces[0].new_container_for_window(PEER);
-        wm.bounce = true; // Later native move during the first peer write.
-        wm.admit(APP, WindowManagerEvent::Show, true, false)?;
-        assert_eq!(PHYSICAL.get(), 1);
-        let peer_effects = (PEER_RECT.get(), PEER_VISIBLE.get());
-        if !wm.m[1].spaces[0].containers.iter().any(|c| c.windows.contains(&APP)) {
-            assert_eq!(peer_effects, (100, true), "rolled-back layout left a foreign native effect");
-        }
-        // The inline child write/readback was successful. The later move is not
-        // a failed insertion; there is no second first-admission on A.
-        assert!(!wm.m[0].spaces[0].containers.iter().any(|c| c.windows.contains(&APP)));
-        assert_eq!(wm.m[1].spaces[0].containers.last().unwrap().windows.back(), Some(&APP));
-        assert_eq!(peer_effects, if append { (100, false) } else { (50, true) });
-        let seen = effects();
-        assert_eq!(seen[..3], ["launcher-globals", "launcher-write", "peer-layout"]);
-        assert!(seen.contains(&"launcher-unconfirmed"), "late move was incorrectly confirmed");
-    }
+fn late_move_during_split_restores_b_peer_rectangle() -> Result<()> {
+    assert_late_move_rolls_back(false)
+}
+#[cfg(repaired)]
+#[test]
+fn late_move_during_append_keeps_the_previous_stack_head_visible() -> Result<()> {
+    assert_late_move_rolls_back(true)
+}
+#[cfg(scoped_peer_turn)]
+#[test]
+fn settled_append_hides_previous_head_only_after_geometry_commits() -> Result<()> {
+    let mut wm = manager(false);
+    wm.append = true;
+    wm.m[1].spaces[0].new_container_for_window(PEER);
+    wm.admit(APP, WindowManagerEvent::Show, true, false)?;
+    assert_eq!((PEER_RECT.get(), PEER_VISIBLE.get()), (50, false));
+    assert_eq!(wm.m[1].spaces[0].containers[0].windows, [PEER, APP]);
+    assert_eq!(effects(), ["launcher-globals", "launcher-write", "peer-layout", "hide-peer"]);
     Ok(())
 }
 #[cfg(repaired)]
@@ -418,8 +475,12 @@ assert fixture.count('/* FIRST_ADMISSION */') == 1
 with tempfile.TemporaryDirectory(prefix='aether-first-admission-') as td:
     path = Path(td)
     claim = ("pub fn claim(wm: &WindowManager, e: WindowManagerEvent, o: WindowManagerEvent, m: usize, s: usize, permits: bool) -> Option<bool> { let floats = claim_bool(wm,e,o,m,s,permits); wm.chooser_grant.then_some(floats) }" if repair else "pub use claim_bool as claim;")
-    generated = fixture.replace('/* FIRST_ADMISSION */', body).replace('/* CLAIM_RETURN */', claim).replace('/* GEOMETRY */', geometry).replace('/* FOREGROUND */', foreground)
+    generated = (fixture.replace('/* FIRST_ADMISSION */', body).replace('/* CLAIM_RETURN */', claim)
+                 .replace('/* GEOMETRY */', geometry).replace('/* FOREGROUND */', foreground)
+                 .replace('/* API_BODY */', api_body)
+                 .replace('/* PLAN */', '#[derive(Clone, Copy)]\n' + plan if plan else '')
+                 .replace('/* LANE */', f'#[path = "{lanes}"] mod placement_lane;' if plan else ''))
     (path/'fixture.rs').write_text(generated)
     exe = path/('fixture.exe' if os.name == 'nt' else 'fixture')
-    subprocess.run(['rustc', '--edition=2024', '--test', '-Awarnings', *(['--cfg', 'repaired'] if repair else []), str(path/'fixture.rs'), '-o', str(exe)], check=True)
+    subprocess.run(['rustc', '--edition=2024', '--test', '-Awarnings', *(['--cfg', 'repaired'] if repair else []), *(['--cfg', 'scoped_peer_turn'] if plan else []), str(path/'fixture.rs'), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
