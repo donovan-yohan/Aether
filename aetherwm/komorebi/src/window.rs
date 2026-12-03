@@ -1450,10 +1450,15 @@ fn window_is_eligible(
     event: Option<WindowManagerEvent>,
     debug: &mut RuleDebug,
 ) -> bool {
-    // The native snip surface belongs to Windows, not to a workspace. Reject
-    // its dedicated host before manage overrides can catch it during startup.
-    // The separately launched SnippingTool.exe editor is still an ordinary app.
-    if exe_name.eq_ignore_ascii_case("ScreenClippingHost.exe") {
+    // The native snip surface belongs to Windows, not to a workspace. The
+    // packaged tool shares its executable with the editor, and XamlWindow is a
+    // generic class: only its observed capture caption identifies that window.
+    // Reject these surfaces before manage overrides, independent of geometry.
+    if exe_name.eq_ignore_ascii_case("ScreenClippingHost.exe")
+        || (exe_name.eq_ignore_ascii_case("SnippingTool.exe")
+            && (class == "SnipOverlayRootWindow"
+                || (class == "XamlWindow" && title == "Snipping Tool Overlay")))
+    {
         return false;
     }
 
@@ -1613,18 +1618,18 @@ fn window_is_eligible(
 mod snipping_overlay_tests {
     use super::*;
 
-    fn eligible(exe: &str) -> bool {
+    fn eligible(exe: &str, class: &str, title: &str, event: Option<WindowManagerEvent>) -> bool {
         // Keep these styles ordinarily eligible. The native overlay must not
         // depend on its initial bounds or styles being fully settled.
         window_is_eligible(
             0,
-            &String::from("Capture"),
+            &String::from(title),
             &String::from(exe),
-            &String::from("AetherAdmissionFixture"),
+            &String::from(class),
             "",
             &WindowStyle::CAPTION,
             &ExtendedWindowStyle::WINDOWEDGE,
-            None,
+            event,
             &mut RuleDebug::default(),
         )
     }
@@ -1632,18 +1637,49 @@ mod snipping_overlay_tests {
     #[test]
     fn dedicated_capture_host_is_never_workspace_managed() {
         for exe in ["ScreenClippingHost.exe", "SCREENCLIPPINGHOST.EXE"] {
-            assert!(!eligible(exe), "managed the native overlay host {exe}");
+            assert!(!eligible(exe, "CaptureClass", "Capture", None), "managed {exe}");
+        }
+    }
+
+    #[test]
+    fn packaged_capture_surfaces_are_never_workspace_managed() {
+        use crate::winevent::WinEvent;
+
+        let window = Window::from(0);
+        for event in [
+            None,
+            Some(WindowManagerEvent::Show(WinEvent::ObjectShow, window)),
+            Some(WindowManagerEvent::Show(WinEvent::ObjectNameChange, window)),
+            Some(WindowManagerEvent::FocusChange(
+                WinEvent::SystemForeground,
+                window,
+            )),
+            Some(WindowManagerEvent::Manage(window)),
+            Some(WindowManagerEvent::Hide(WinEvent::ObjectHide, window)),
+            Some(WindowManagerEvent::Cloak(WinEvent::ObjectCloaked, window)),
+        ] {
+            for (exe, class, title) in [
+                ("SnippingTool.exe", "XamlWindow", "Snipping Tool Overlay"),
+                ("SNIPPINGTOOL.EXE", "XamlWindow", "Snipping Tool Overlay"),
+                ("SnippingTool.exe", "SnipOverlayRootWindow", "Snipping Tool Overlay"),
+                ("SnippingTool.exe", "SnipOverlayRootWindow", ""),
+            ] {
+                assert!(!eligible(exe, class, title, event), "managed {exe}: {class} {title:?} at {event:?}");
+            }
         }
     }
 
     #[test]
     fn editor_and_unrelated_windows_remain_eligible() {
-        for exe in [
-            "SnippingTool.exe",
-            "ScreenClippingHostHelper.exe",
-            "AetherAdmissionFixture.exe",
+        for (exe, class, title) in [
+            ("SnippingTool.exe", "XamlWindow", "Snipping Tool"),
+            ("SnippingTool.exe", "XamlWindow", "Snipping Tool Overlay Preview"),
+            ("SnippingTool.exe", "AnotherClass", "Snipping Tool Overlay"),
+            ("ScreenClippingHostHelper.exe", "CaptureClass", "Capture"),
+            ("AetherAdmissionFixture.exe", "XamlWindow", "Snipping Tool Overlay"),
+            ("AetherAdmissionFixture.exe", "SnipOverlayRootWindow", "Snipping Tool Overlay"),
         ] {
-            assert!(eligible(exe), "excluded an ordinary window from {exe}");
+            assert!(eligible(exe, class, title, None), "excluded {exe}: {class} {title:?}");
         }
     }
 }
