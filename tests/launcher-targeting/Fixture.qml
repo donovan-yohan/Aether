@@ -54,10 +54,14 @@ Window {
         check(isOpen('0000') && Input.samples === 0, 'press does not route before release');
         win.released();
         check(isOpen('0100') && Input.samples === 1, 'Win tap opens left with fullscreen foreground elsewhere');
+        check(Input.cursor === emptyLeft && Hypr.focusedMonitor === occupied.monitor,
+              'opening over an empty desktop does not change pointer or WM monitor');
         check(Hotkeys.drawers.isOpen('launcher') === '1', 'IPC reads the open left launcher, not stale focus');
         mark(emptyBelow, emptyBelow.name);
         Hotkeys.tap(binding);
         check(isOpen('0000'), 'Win closes the open launcher after moving to a different display');
+        check(Input.cursor === emptyBelow && Hypr.focusedMonitor === occupied.monitor,
+              'closing an existing launcher does not alter the new pointer or WM target');
 
         mark(emptyBelow, emptyLeft.name);
         Hotkeys.drawers.toggle('launcher');

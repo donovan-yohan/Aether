@@ -31,6 +31,7 @@ constexpr UINT WM_QS_HOOK_FAILED = WM_APP + 3;
 constexpr UINT WM_QS_MONITOR_CHANGED = WM_APP + 4;
 constexpr auto MESSAGE_WINDOW_CLASS = L"QuickshellInputMaskTracker";
 constexpr int CURSOR_INTERVAL_MS = 33;
+constexpr int MASK_REPAIR_INTERVAL_MS = 125;
 
 struct MaskedWindow {
 	HWND hwnd = nullptr;
@@ -191,8 +192,7 @@ InputMaskTracker::InputMaskTracker(QObject* parent): QObject(parent) {
 		qCWarning(logInputMask) << "Failed to create message window, input masks will be polled.";
 	}
 
-	this->pollTimer.setInterval(16);
-	QObject::connect(&this->pollTimer, &QTimer::timeout, this, &InputMaskTracker::refresh);
+	QObject::connect(&this->pollTimer, &QTimer::timeout, this, &InputMaskTracker::poll);
 
 	this->cursorTrailTimer.setSingleShot(true);
 	this->cursorTrailTimer.setInterval(CURSOR_INTERVAL_MS);
@@ -269,6 +269,18 @@ void InputMaskTracker::refresh() {
 	POINT cursor {};
 	if (!GetCursorPos(&cursor)) return;
 	this->evaluate(cursor);
+}
+
+void InputMaskTracker::poll() {
+	if (!this->hookRunning) {
+		this->refresh();
+		return;
+	}
+
+	// A registered low-level hook is not proof that a cursor update arrived. Repair
+	// stale hit styles from the current point without publishing a hover event.
+	POINT cursor {};
+	if (GetCursorPos(&cursor) && masksNeedEvaluation(cursor)) this->evaluate(cursor, false);
 }
 
 void InputMaskTracker::publish() {
@@ -365,8 +377,8 @@ void InputMaskTracker::onCursorTrail() {
 	if (position != this->lastCursor) this->emitCursor(position);
 }
 
-void InputMaskTracker::evaluate(POINT cursor) {
-	if (this->cursorWatchers > 0) this->emitCursor(QPoint(cursor.x, cursor.y));
+void InputMaskTracker::evaluate(POINT cursor, bool notifyCursor) {
+	if (notifyCursor && this->cursorWatchers > 0) this->emitCursor(QPoint(cursor.x, cursor.y));
 
 	auto pruned = false;
 
@@ -422,16 +434,16 @@ void InputMaskTracker::updateHookState() {
 	monitorWatched.store(this->hookRunning && this->monitorWatchers > 0);
 	if (this->cursorWatchers <= 0) this->cursorTrailTimer.stop();
 
-	if (needed && this->hookFailed && (!this->entries.isEmpty() || this->cursorWatchers > 0)
-	    && !this->pollTimer.isActive())
-	{
-		this->pollTimer.start();
-	}
-
-	if (!needed) {
-		this->stopHook();
+	if (!this->entries.isEmpty() || (this->hookFailed && this->cursorWatchers > 0)) {
+		auto interval = this->hookFailed ? 16 : MASK_REPAIR_INTERVAL_MS;
+		if (!this->pollTimer.isActive() || this->pollTimer.interval() != interval) {
+			this->pollTimer.start(interval);
+		}
+	} else {
 		this->pollTimer.stop();
 	}
+
+	if (!needed) this->stopHook();
 }
 
 bool InputMaskTracker::startHook() {
