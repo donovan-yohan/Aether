@@ -40,17 +40,28 @@ inline std::optional<WmStartup> earlyWmForShell(
     const QString& localData,
     const QString& executableDir,
     const QString& entryPath,
-    const QString& settingsPath
+    const QString& homeOverride,
+    const QString& configHomeOverride
 ) {
 	if (package.isEmpty() || profile.isEmpty() || localData.isEmpty()) return std::nullopt;
 	const auto executable = QFileInfo(executableDir).canonicalFilePath();
 	if (executable.isEmpty() || executable != QFileInfo(package + "/qs").canonicalFilePath()) return std::nullopt;
 	const auto entry = QFileInfo(entryPath).canonicalFilePath();
 	const auto packaged = QFileInfo(package + "/config/shell.qml").canonicalFilePath();
-	const auto user = QFileInfo(profile + "/.config/quickshell/aether/shell.qml").canonicalFilePath();
+	const auto userDir = profile + "/.config/quickshell/aether";
+	const auto user = QFileInfo(userDir + "/shell.qml").canonicalFilePath();
 	if (entry.isEmpty() || (entry != packaged && entry != user)) return std::nullopt;
+	if (entry != packaged && !QFileInfo(userDir + "/.aether/base.tsv").isFile()) return std::nullopt;
+	// The launcher and QML settings service must resolve the same account and
+	// settings root. Otherwise the QML service alone owns startup.
+	const auto defaultConfigHome = QDir::fromNativeSeparators(profile) + "/.config";
+	const auto samePath = [](const QString& a, const QString& b) {
+		return QDir::cleanPath(QDir::fromNativeSeparators(a)).compare(QDir::cleanPath(b), Qt::CaseInsensitive) == 0;
+	};
+	if ((!homeOverride.isEmpty() && !samePath(homeOverride, QDir::fromNativeSeparators(profile)))
+	    || (!configHomeOverride.isEmpty() && !samePath(configHomeOverride, defaultConfigHome))) return std::nullopt;
 
-	QFile file(settingsPath);
+	QFile file(defaultConfigHome + "/caelestia/windows.json");
 	constexpr qint64 maxSettingsBytes = 1024 * 1024;
 	if (!file.open(QIODevice::ReadOnly)) return std::nullopt;
 	const auto bytes = file.read(maxSettingsBytes + 1);

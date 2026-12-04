@@ -47,18 +47,14 @@ constexpr const char* PERUSER_FONT_FAMILY = "JetBrainsMono Nerd Font";
 
 void startAetherWmBeforeQml() {
 	const auto profile = qEnvironmentVariable("USERPROFILE");
-	// Match shell/utils/Paths.qml, including its empty-environment fallbacks.
-	auto home = qEnvironmentVariable("HOME");
-	if (home.isEmpty()) home = profile;
-	auto configHome = qEnvironmentVariable("XDG_CONFIG_HOME");
-	if (configHome.isEmpty()) configHome = QDir::fromNativeSeparators(home) + "/.config";
 	if (const auto settings = qs::windows::startup::earlyWmForShell(
 	        qEnvironmentVariable("CAELESTIA_PACKAGE_DIR"),
 	        profile,
 	        qEnvironmentVariable("LOCALAPPDATA"),
 	        QCoreApplication::applicationDirPath(),
 	        InstanceInfo::CURRENT.configPath,
-	        configHome + "/caelestia/windows.json"
+	        qEnvironmentVariable("HOME"),
+	        qEnvironmentVariable("XDG_CONFIG_HOME")
 	    )) {
 		qs::windows::VirtualDesktops::instance()->startAetherWmEarly(settings->directory, settings->alt);
 	}

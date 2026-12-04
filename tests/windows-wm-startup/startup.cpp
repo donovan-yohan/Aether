@@ -43,16 +43,20 @@ int main(int argc, char** argv) {
 	put(other, "");
 
 	auto save = [&](const QJsonObject& object) { put(settings, QJsonDocument(object).toJson()); };
-	auto read = [&] { return earlyWmForShell(package, profile, local, exeDir, entry, settings); };
+	auto read = [&] { return earlyWmForShell(package, profile, local, exeDir, entry, {}, {}); };
 	const QJsonObject ordinary {{"shellConfig", "aether"}, {"komorebi", wm}, {"hyprlandAlt", false}};
 	expect(!read(), "missing settings fall back");
 	save(ordinary);
+	expect(!read(), "an unmanaged user shell at the default path falls back");
+	put(profile + "/.config/quickshell/aether/.aether/base.tsv", "managed");
 	const auto plan = read();
 	expect(plan && plan->directory == wm && !plan->alt, "uses the exact saved WM and disabled Alt mapping");
-	expect(earlyWmForShell(package, profile, local, exeDir, fallback, settings).has_value(), "packaged default entry is eligible");
-	expect(!earlyWmForShell(package, profile, local, exeDir, other, settings), "unrelated QML entry falls back");
-	expect(!earlyWmForShell(package, profile, local, profile, entry, settings), "standalone Quickshell falls back");
-	expect(!earlyWmForShell({}, profile, local, exeDir, entry, settings), "missing package provenance falls back");
+	expect(earlyWmForShell(package, profile, local, exeDir, fallback, {}, {}).has_value(), "packaged default entry is eligible");
+	expect(!earlyWmForShell(package, profile, local, exeDir, other, {}, {}), "unrelated QML entry falls back");
+	expect(!earlyWmForShell(package, profile, local, profile, entry, {}, {}), "standalone Quickshell falls back");
+	expect(!earlyWmForShell({}, profile, local, exeDir, entry, {}, {}), "missing package provenance falls back");
+	expect(!earlyWmForShell(package, profile, local, exeDir, entry, other, {}), "different HOME keeps ordinary startup");
+	expect(!earlyWmForShell(package, profile, local, exeDir, entry, {}, other), "different XDG_CONFIG_HOME keeps ordinary startup");
 	save({{"komorebi", wm}});
 	const auto defaults = read();
 	expect(defaults && defaults->alt, "older complete settings use the existing Alt default");
