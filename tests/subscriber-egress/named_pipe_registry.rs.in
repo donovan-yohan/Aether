@@ -1,0 +1,345 @@
+#![allow(dead_code, unused_variables, private_interfaces)]
+use eyre::WrapErr;
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, mpsc};
+use std::time::Duration;
+
+extern crate self as tracing;
+#[macro_export]
+macro_rules! info { ($($t:tt)*) => {{}} }
+#[macro_export]
+macro_rules! warn { ($($t:tt)*) => {{}} }
+#[macro_export]
+macro_rules! error { ($($t:tt)*) => {{}} }
+#[macro_export]
+macro_rules! debug { ($($t:tt)*) => {{}} }
+
+const TIMEOUT: Duration = Duration::from_secs(4);
+const BEFORE_DRAIN: Duration = Duration::from_millis(500);
+
+struct Pipe {
+    stream: UnixStream,
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+}
+impl Write for &Pipe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(signal) = self.entered.lock().take() { let _ = signal.send(()); }
+        // A real socket blocks/fails. Translate only its disconnect error to
+        // ERROR_NO_DATA for the unchanged Windows-specific legacy policy.
+        (&self.stream).write(bytes).map_err(|err| {
+            if err.kind() == io::ErrorKind::BrokenPipe || err.kind() == io::ErrorKind::ConnectionReset {
+                io::Error::from_raw_os_error(232)
+            } else { err }
+        })
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+impl Write for Pipe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { (&*self).write(bytes) }
+    fn flush(&mut self) -> io::Result<()> { (&*self).flush() }
+}
+fn pipe(saturate: bool) -> (Pipe, UnixStream, usize, mpsc::Receiver<()>) {
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut filled = 0;
+    if saturate {
+        stream.set_nonblocking(true).unwrap();
+        loop {
+            match stream.write(&[b'X'; 4096]) {
+                Ok(n) if n > 0 => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("socket saturation: {other:?}"),
+            }
+            assert!(filled < 8 * 1024 * 1024);
+        }
+        stream.set_nonblocking(false).unwrap();
+        assert_ne!(filled, 0);
+    }
+    let (entered, writing) = mpsc::channel();
+    (Pipe { stream, entered: Mutex::new(Some(entered)) }, peer, filled, writing)
+}
+fn drain(peer: &mut UnixStream, len: usize) {
+    let mut prefix = vec![0; len];
+    peer.read_exact(&mut prefix).unwrap();
+    assert!(prefix.into_iter().all(|b| b == b'X'));
+}
+fn read_line(peer: &mut BufReader<UnixStream>, expected: &str) {
+    let mut line = String::new();
+    assert_ne!(peer.read_line(&mut line).unwrap(), 0);
+    assert_eq!(line, expected);
+}
+fn empty(peer: &UnixStream) {
+    peer.set_nonblocking(true).unwrap();
+    assert_eq!((&*peer).read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    peer.set_nonblocking(false).unwrap();
+}
+
+mod hypr {
+    pub(super) mod ipc {
+        use super::super::*;
+        // The host table is not the production listeners registry. It stands
+        // in for OS handle ownership, and never holds its lock while writing.
+        static HANDLES: Mutex<BTreeMap<isize, Arc<Pipe>>> = Mutex::new(BTreeMap::new());
+        static CLOSED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+        static WRITE_ENTRY: Mutex<Option<mpsc::Sender<isize>>> = Mutex::new(None);
+        #[allow(non_snake_case)] fn HANDLE(raw: isize) -> isize { raw }
+        fn write_all(raw: isize, bytes: &[u8]) -> bool {
+            let pipe = HANDLES.lock()[&raw].clone();
+            if let Some(signal) = WRITE_ENTRY.lock().as_ref() { let _ = signal.send(raw); }
+            (&*pipe).write_all(bytes).is_ok()
+        }
+        fn close(raw: isize) {
+            assert!(HANDLES.lock().remove(&raw).is_some());
+            CLOSED.lock().push(raw);
+        }
+        /*HYPR_REGISTRY*/
+        /*HYPR_EGRESS*/
+        pub(crate) fn on_state(_: &State) {}
+        pub(crate) fn listen(raw: isize, pipe: Pipe) {
+            assert!(HANDLES.lock().insert(raw, Arc::new(pipe)).is_none());
+            on_event_client(raw);
+        }
+        pub(crate) fn reset() {
+            let listeners = std::mem::take(&mut *LISTENERS.lock());
+            drop(listeners);
+            HANDLES.lock().clear();
+            CLOSED.lock().clear();
+            *WRITE_ENTRY.lock() = None;
+        }
+        pub(crate) fn closed() -> Vec<isize> { CLOSED.lock().clone() }
+        pub(crate) fn observe_writes() -> mpsc::Receiver<isize> {
+            let (send, rx) = mpsc::channel();
+            *WRITE_ENTRY.lock() = Some(send);
+            rx
+        }
+    }
+}
+use hypr::ipc;
+
+#[derive(Serialize)] struct State(u8);
+#[derive(Serialize)] struct Notification { event: NotificationEvent, state: State }
+#[derive(Serialize)] #[serde(untagged)]
+enum NotificationEvent { Socket(SocketMessage), WindowManager(WindowManagerEvent) }
+#[derive(Serialize)]
+enum SocketMessage {
+    AddSubscriberSocket(String), AddSubscriberSocketWithOptions(String, u8), Theme(u8),
+    ReloadStaticConfiguration(u8), AddSubscriberPipe(String), RemoveSubscriberPipe(String),
+}
+#[derive(Serialize)]
+enum WindowManagerEvent { TitleUpdate(u8, u8), Show(u8, u8), Uncloak(u8, u8) }
+#[derive(Clone, Copy, Default)] struct Options { filter_state_changes: bool }
+static SUBSCRIPTION_SOCKETS: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
+static SUBSCRIPTION_SOCKET_OPTIONS: Mutex<BTreeMap<String, Options>> = Mutex::new(BTreeMap::new());
+static SUBSCRIPTION_PIPES: LazyLock</*LEGACY_PIPE_TYPE*/> = LazyLock::new(|| Arc::new(Mutex::new(HashMap::new())));
+static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| std::env::current_dir().unwrap());
+static INCOMING: Mutex<BTreeMap<String, Pipe>> = Mutex::new(BTreeMap::new());
+fn connect(path: &str) -> io::Result<Pipe> {
+    INCOMING.lock().remove(path).ok_or(io::ErrorKind::NotFound.into())
+}
+fn add(name: &str, pipe: Pipe) {
+    let previous = INCOMING.lock().insert(format!(r"\\.\pipe\{name}"), pipe);
+    assert!(previous.is_none());
+    register(SocketMessage::AddSubscriberPipe(name.into())).unwrap();
+}
+fn register(message: SocketMessage) -> eyre::Result<()> {
+    match message {
+        /*SUBSCRIPTION_COMMANDS*/
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+/*LEGACY_EGRESS*/
+
+#[test]
+fn hypr_join_during_backpressure_receives_only_the_next_complete_event() {
+    ipc::reset();
+    let (old, mut old_peer, count, entered) = pipe(true);
+    ipc::listen(11, old);
+    let (steady, steady_peer, _, _) = pipe(false);
+    ipc::listen(12, steady);
+    let publisher = std::thread::spawn(|| ipc::aether_event("A"));
+    entered.recv_timeout(TIMEOUT).unwrap();
+    let (replacement, new_peer, _, _) = pipe(false);
+    let (joined, admission) = mpsc::channel();
+    let join = std::thread::spawn(move || {
+        ipc::listen(13, replacement);
+        joined.send(()).unwrap();
+    });
+    let admitted_before_drain = admission.recv_timeout(BEFORE_DRAIN).is_ok();
+    assert!(!publisher.is_finished(), "A finished without draining the saturated socket");
+    empty(&new_peer);
+    drain(&mut old_peer, count);
+    publisher.join().unwrap();
+    join.join().unwrap();
+    assert!(admitted_before_drain, "HYPR_ACCEPT_WAITS_ON_EXISTING_WRITE");
+    let (mut old, mut steady, mut new) = (BufReader::new(old_peer), BufReader::new(steady_peer), BufReader::new(new_peer));
+    read_line(&mut old, "aether>>A\n");
+    read_line(&mut steady, "aether>>A\n");
+    ipc::submap_changed(Some("B"));
+    for peer in [&mut old, &mut steady, &mut new] { read_line(peer, "submap>>B\n"); }
+    println!("Hypr: accepted next listener before drain; old and steady got A; all three got B");
+    ipc::reset();
+}
+
+#[test]
+fn hypr_failed_incarnation_is_closed_once_without_skipping_healthy_listener() {
+    ipc::reset();
+    let (old, old_peer, _, entered) = pipe(true);
+    let (steady, steady_peer, _, _) = pipe(false);
+    ipc::listen(11, old);
+    ipc::listen(12, steady);
+    let publisher = std::thread::spawn(|| ipc::aether_event("A"));
+    entered.recv_timeout(TIMEOUT).unwrap();
+    assert!(!publisher.is_finished());
+    drop(old_peer);
+    publisher.join().unwrap();
+    assert_eq!(ipc::closed(), [11]);
+    let (new, new_peer, _, _) = pipe(false);
+    // Model OS numeric handle reuse only after the old owner was closed.
+    ipc::listen(11, new);
+    ipc::submap_changed(Some("B"));
+    assert_eq!(ipc::closed(), [11]);
+    let (mut steady, mut new) = (BufReader::new(steady_peer), BufReader::new(new_peer));
+    read_line(&mut steady, "aether>>A\n");
+    read_line(&mut steady, "submap>>B\n");
+    read_line(&mut new, "submap>>B\n");
+    println!("Hypr: failed handle closed once; allowed reuse; healthy received A/B");
+    ipc::reset();
+}
+
+#[test]
+fn hypr_direct_publishers_keep_one_synchronous_writer() {
+    ipc::reset();
+    let (pipe, mut peer, count, entered) = pipe(true);
+    ipc::listen(14, pipe);
+    let first = std::thread::spawn(|| ipc::aether_event("A"));
+    entered.recv_timeout(TIMEOUT).unwrap();
+    let writes = ipc::observe_writes();
+    let (began, scheduled) = mpsc::channel();
+    let second = std::thread::spawn(move || {
+        began.send(()).unwrap();
+        ipc::submap_changed(Some("B"));
+    });
+    scheduled.recv_timeout(TIMEOUT).unwrap();
+    let before_drain = writes.recv_timeout(BEFORE_DRAIN);
+    assert!(!first.is_finished());
+    drain(&mut peer, count);
+    first.join().unwrap();
+    second.join().unwrap();
+    assert_eq!(before_drain, Err(mpsc::RecvTimeoutError::Timeout), "HYPR_PARALLEL_WRITERS");
+    assert_eq!(writes.recv_timeout(TIMEOUT).unwrap(), 14);
+    let mut peer = BufReader::new(peer);
+    read_line(&mut peer, "aether>>A\n");
+    read_line(&mut peer, "submap>>B\n");
+    println!("Hypr: second direct producer did not enter its write before A drained");
+    ipc::reset();
+}
+
+fn notification(value: u8) -> eyre::Result<()> {
+    notify_subscribers(Notification { event: NotificationEvent::Socket(SocketMessage::Theme(value)), state: State(value) }, false)
+}
+fn legacy_rebind(disconnect_old: bool) {
+    SUBSCRIPTION_PIPES.lock().clear();
+    let (old, mut old_peer, count, entered) = pipe(true);
+    add("same-name", old);
+    let (steady, steady_peer, _, _) = pipe(false);
+    add("healthy", steady);
+    let writer = std::thread::spawn(|| notification(1).unwrap());
+    entered.recv_timeout(TIMEOUT).unwrap();
+    let (replacing, new_peer, _, _) = pipe(false);
+    let (registered, receipt) = mpsc::channel();
+    let replace = std::thread::spawn(move || {
+        if !disconnect_old { register(SocketMessage::RemoveSubscriberPipe("same-name".into())).unwrap(); }
+        add("same-name", replacing);
+        registered.send(()).unwrap();
+    });
+    let registered_before_drain = receipt.recv_timeout(BEFORE_DRAIN).is_ok();
+    assert!(!writer.is_finished(), "A did not remain blocked on the exact original pipe");
+    empty(&new_peer);
+    let a = "{\"event\":{\"Theme\":1},\"state\":1}\n";
+    let b = "{\"event\":{\"Theme\":2},\"state\":2}\n";
+    if disconnect_old {
+        drop(old_peer);
+    } else {
+        drain(&mut old_peer, count);
+        read_line(&mut BufReader::new(old_peer), a);
+    }
+    writer.join().unwrap();
+    replace.join().unwrap();
+    assert!(registered_before_drain, "LEGACY_REPLACEMENT_WAITS_ON_EXISTING_WRITE");
+    let (mut steady, mut new) = (BufReader::new(steady_peer), BufReader::new(new_peer));
+    read_line(&mut steady, a);
+    empty(new.get_ref());
+    notification(2).unwrap();
+    read_line(&mut steady, b);
+    read_line(&mut new, b);
+    println!("legacy: exact same-name replacement before old {} survived; healthy got A/B; replacement got only B", if disconnect_old { "failure" } else { "drain" });
+    SUBSCRIPTION_PIPES.lock().clear();
+}
+
+#[test]
+fn legacy_same_name_replacement_survives_old_error() { legacy_rebind(true); }
+#[test]
+fn legacy_remove_and_readd_never_redirects_in_flight_bytes() { legacy_rebind(false); }
+
+#[test]
+fn legacy_replacement_before_its_turn_does_not_receive_the_captured_delivery() {
+    SUBSCRIPTION_PIPES.lock().clear();
+    let (left, left_peer, left_fill, left_enter) = pipe(true);
+    let (right, right_peer, right_fill, right_enter) = pipe(true);
+    add("left", left);
+    add("right", right);
+    let left_first = SUBSCRIPTION_PIPES.lock().keys().next().unwrap() == "left";
+    let (mut first, first_fill, first_enter, mut old, old_fill, name) = if left_first {
+        (left_peer, left_fill, left_enter, right_peer, right_fill, "right")
+    } else {
+        (right_peer, right_fill, right_enter, left_peer, left_fill, "left")
+    };
+    let writer = std::thread::spawn(|| notification(1).unwrap());
+    first_enter.recv_timeout(TIMEOUT).unwrap();
+    let (replacement, new, _, _) = pipe(false);
+    let (registered, receipt) = mpsc::channel();
+    let replace = std::thread::spawn(move || {
+        add(name, replacement);
+        registered.send(()).unwrap();
+    });
+    let registered_before_drain = receipt.recv_timeout(BEFORE_DRAIN).is_ok();
+    assert!(!writer.is_finished());
+    drain(&mut first, first_fill);
+    drain(&mut old, old_fill);
+    writer.join().unwrap();
+    replace.join().unwrap();
+    assert!(registered_before_drain, "LATER_REPLACEMENT_WAITS_ON_FIRST_WRITE");
+    let (mut first, mut old, mut new) = (BufReader::new(first), BufReader::new(old), BufReader::new(new));
+    let a = "{\"event\":{\"Theme\":1},\"state\":1}\n";
+    let b = "{\"event\":{\"Theme\":2},\"state\":2}\n";
+    read_line(&mut first, a);
+    empty(new.get_ref());
+    read_line(&mut old, a);
+    assert_eq!(old.read(&mut [0]).unwrap(), 0, "old captured file was not released");
+    notification(2).unwrap();
+    read_line(&mut first, b);
+    read_line(&mut new, b);
+    SUBSCRIPTION_PIPES.lock().clear();
+}
+
+#[test]
+fn legacy_retires_a_failed_current_pipe_but_not_an_unsuccessful_replacement() {
+    SUBSCRIPTION_PIPES.lock().clear();
+    let (old, peer, _, _) = pipe(false);
+    add("current", old);
+    assert!(register(SocketMessage::AddSubscriberPipe("current".into())).is_err());
+    notification(1).unwrap();
+    let mut peer = BufReader::new(peer);
+    read_line(&mut peer, "{\"event\":{\"Theme\":1},\"state\":1}\n");
+    drop(peer);
+    notification(2).unwrap();
+    assert!(!SUBSCRIPTION_PIPES.lock().contains_key("current"));
+    println!("legacy: refused replacement retained live file; failed current connection was retired");
+}

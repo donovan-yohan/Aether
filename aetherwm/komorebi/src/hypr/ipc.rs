@@ -509,7 +509,18 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static LAST: LazyLock<Mutex<Option<Model>>> = LazyLock::new(|| Mutex::new(None));
 static WM: LazyLock<Mutex<Option<Arc<Mutex<WindowManager>>>>> = LazyLock::new(|| Mutex::new(None));
 /// event-socket clients (pipe handles as isize: HANDLE is not Send)
-static LISTENERS: LazyLock<Mutex<Vec<isize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static LISTENERS: Mutex<Vec<Arc<EventListener>>> = Mutex::new(Vec::new());
+// Preserve the existing one-writer delivery while keeping listener admission
+// independent of pipe backpressure. This is not a queued publication lane.
+static EVENT_DELIVERY: Mutex<()> = Mutex::new(());
+
+struct EventListener(isize);
+
+impl Drop for EventListener {
+    fn drop(&mut self) {
+        close(self.0);
+    }
+}
 
 /// `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE` with forward slashes (sets both for children)
 pub fn socket_dir() -> String {
@@ -619,7 +630,7 @@ fn on_request_client(raw: isize) {
 
 fn on_event_client(raw: isize) {
     tracing::info!("hypr ipc: event listener connected");
-    LISTENERS.lock().push(raw);
+    LISTENERS.lock().push(Arc::new(EventListener(raw)));
 }
 
 fn broadcast(lines: &[String]) {
@@ -627,14 +638,16 @@ fn broadcast(lines: &[String]) {
         return;
     }
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    let mut listeners = LISTENERS.lock();
-    listeners.retain(|raw| {
-        let ok = write_all(HANDLE(*raw as _), text.as_bytes());
-        if !ok {
-            close(*raw);
+    let _delivery = EVENT_DELIVERY.lock();
+    let listeners = LISTENERS.lock().clone();
+    for listener in listeners {
+        if !write_all(HANDLE(listener.0 as _), text.as_bytes()) {
+            LISTENERS
+                .lock()
+                .retain(|live| !Arc::ptr_eq(live, &listener));
+            // `listener` retains the exact handle until after registry unlock.
         }
-        ok
-    });
+    }
 }
 
 /// a submap change (binds.rs) as Hyprland's `submap>>name`
