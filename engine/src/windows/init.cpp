@@ -16,6 +16,7 @@
 #include <qquickwindow.h>
 #include <qrawfont.h>
 #include <qstring.h>
+#include <qtenvironmentvariables.h>
 #include <qtimer.h>
 
 #include "../core/logcat.hpp"
@@ -28,6 +29,8 @@
 #include "../core/instanceinfo.hpp"
 #include "panel_window.hpp"
 #include "util.hpp"
+#include "virtual_desktops.hpp"
+#include "wm_startup.hpp"
 #include "../io/processcore.hpp"
 
 #include <dwmapi.h>
@@ -41,6 +44,25 @@ QS_LOGGING_CATEGORY(logStartup, "quickshell.startup", QtWarningMsg);
 constexpr const char* PERUSER_FONT_PREFIX = "jetbrainsmononerdfont-";
 constexpr const char* PERUSER_FONT_REGULAR_FILE = "jetbrainsmononerdfont-regular.ttf";
 constexpr const char* PERUSER_FONT_FAMILY = "JetBrainsMono Nerd Font";
+
+void startAetherWmBeforeQml() {
+	const auto profile = qEnvironmentVariable("USERPROFILE");
+	// Match shell/utils/Paths.qml, including its empty-environment fallbacks.
+	auto home = qEnvironmentVariable("HOME");
+	if (home.isEmpty()) home = profile;
+	auto configHome = qEnvironmentVariable("XDG_CONFIG_HOME");
+	if (configHome.isEmpty()) configHome = QDir::fromNativeSeparators(home) + "/.config";
+	if (const auto settings = qs::windows::startup::earlyWmForShell(
+	        qEnvironmentVariable("CAELESTIA_PACKAGE_DIR"),
+	        profile,
+	        qEnvironmentVariable("LOCALAPPDATA"),
+	        QCoreApplication::applicationDirPath(),
+	        InstanceInfo::CURRENT.configPath,
+	        configHome + "/caelestia/windows.json"
+	    )) {
+		qs::windows::VirtualDesktops::instance()->startAetherWmEarly(settings->directory, settings->alt);
+	}
+}
 
 bool allPeruserFontsPresent(const QDir& dir, const QDir& userFontsDir) {
 	if (!userFontsDir.exists()) return false;
@@ -176,6 +198,7 @@ class WindowsPlugin: public QsEnginePlugin {
 		qs::windows::optOutOfProcessPowerThrottling();
 		qs::io::process::stopOrphanedHelpers(); // cava left by an earlier (killed) shell
 		qs::windows::WinAppBar::removeStale();
+		startAetherWmBeforeQml();
 		qs::windows::installAnimationTiming();
 		auto timer = QElapsedTimer();
 		timer.start();

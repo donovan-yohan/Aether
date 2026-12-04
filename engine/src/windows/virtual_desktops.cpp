@@ -1121,6 +1121,16 @@ void VirtualDesktops::runKomorebic(const QStringList& args) const {
 	spawnHidden(wmClient(this->komorebiDir), args);
 }
 
+void VirtualDesktops::startAetherWmEarly(const QString& dir, bool alt) {
+	if (!this->sessionId || this->ext || processRunning(L"aetherwm.exe") || processRunning(L"komorebi.exe")) return;
+	this->setKomorebi(dir, {}, true, alt);
+}
+
+QString VirtualDesktops::runningKomorebiDirectory() const {
+	if (this->ext && processRunning(wmProc(this->komorebiDir).c_str())) return this->komorebiDir;
+	return {};
+}
+
 void VirtualDesktops::setKomorebi(const QString& dir, const QString& whkd, bool hyprland, bool hyprlandAlt) {
 	this->komorebiHyprland = hyprland;
 	this->komorebiHyprlandAlt = hyprlandAlt;

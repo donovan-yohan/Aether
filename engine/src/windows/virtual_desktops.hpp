@@ -89,6 +89,8 @@ public:
 	// Aether tiling: komorebi (the fork) owns the workspaces. Caelestia starts it (and whkd) when they don't run,
 	// subscribes to its state over a named pipe, shows its workspaces (focused monitor) and asks it to switch.
 	void setKomorebi(const QString& dir, const QString& whkd, bool hyprland = false, bool hyprlandAlt = false);
+	void startAetherWmEarly(const QString& dir, bool alt);
+	[[nodiscard]] QString runningKomorebiDirectory() const;
 	// Hyprland mode of the Rust WM (komorebi --hyprland): it handles the keybinds itself, so no whkd. Restarts komorebi
 	// (on a worker thread) when it changes while Aether tiling is on.
 	void setKomorebiHyprland(bool hyprland, bool hyprlandAlt, const QString& whkd);

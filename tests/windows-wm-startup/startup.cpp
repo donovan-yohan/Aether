@@ -1,0 +1,80 @@
+#include <cstdio>
+#include <cstdlib>
+
+#include <qcoreapplication.h>
+#include <qtemporarydir.h>
+
+#include "../../engine/src/windows/wm_startup.hpp"
+
+using qs::windows::startup::earlyWmForShell;
+
+void expect(bool condition, const char* label) {
+	if (!condition) {
+		std::fprintf(stderr, "FAIL: %s\n", label);
+		std::exit(1);
+	}
+	std::printf("PASS: %s\n", label);
+}
+
+void put(const QString& path, const QByteArray& bytes) {
+	QFile file(path);
+	if (!QDir().mkpath(QFileInfo(path).path()) || !file.open(QIODevice::WriteOnly)
+	    || file.write(bytes) != bytes.size() || !file.flush()) std::exit(2);
+}
+
+int main(int argc, char** argv) {
+	QCoreApplication app(argc, argv);
+	QTemporaryDir temp;
+	if (!temp.isValid()) return 2;
+	const auto package = temp.filePath("App with spaces");
+	const auto profile = temp.filePath("User");
+	const auto local = profile + "/Local";
+	const auto exeDir = package + "/qs";
+	const auto entry = profile + "/.config/quickshell/aether/shell.qml";
+	const auto fallback = package + "/config/shell.qml";
+	const auto other = profile + "/.config/quickshell/other/shell.qml";
+	const auto settings = profile + "/.config/caelestia/windows.json";
+	const auto wm = local + "/AetherShell/aetherwm/bin";
+	put(exeDir + "/qsw.exe", "");
+	put(wm + "/aetherwm.exe", "");
+	put(wm + "/aetherwmc.exe", "");
+	put(entry, "");
+	put(fallback, "");
+	put(other, "");
+
+	auto save = [&](const QJsonObject& object) { put(settings, QJsonDocument(object).toJson()); };
+	auto read = [&] { return earlyWmForShell(package, profile, local, exeDir, entry, settings); };
+	const QJsonObject ordinary {{"shellConfig", "aether"}, {"komorebi", wm}, {"hyprlandAlt", false}};
+	expect(!read(), "missing settings fall back");
+	save(ordinary);
+	const auto plan = read();
+	expect(plan && plan->directory == wm && !plan->alt, "uses the exact saved WM and disabled Alt mapping");
+	expect(earlyWmForShell(package, profile, local, exeDir, fallback, settings).has_value(), "packaged default entry is eligible");
+	expect(!earlyWmForShell(package, profile, local, exeDir, other, settings), "unrelated QML entry falls back");
+	expect(!earlyWmForShell(package, profile, local, profile, entry, settings), "standalone Quickshell falls back");
+	expect(!earlyWmForShell({}, profile, local, exeDir, entry, settings), "missing package provenance falls back");
+	save({{"komorebi", wm}});
+	const auto defaults = read();
+	expect(defaults && defaults->alt, "older complete settings use the existing Alt default");
+	save({{"komorebi", wm}, {"hyprlandAlt", true}});
+	const auto alt = read();
+	expect(alt && alt->alt, "explicit Alt mapping is preserved");
+	save({{"komorebi", wm}, {"hyprlandAlt", "false"}});
+	expect(!read(), "incorrectly typed mode falls back");
+	save({{"shellConfig", "ryoku"}, {"komorebi", wm}});
+	expect(!read(), "alternate saved shell falls back");
+	save({{"komorebi", ""}});
+	expect(!read(), "disabled tiling doesn't start");
+	save({{"komorebi", profile + "/other-wm"}});
+	expect(!read(), "external WM retains the normal path");
+	save({{"komorebi", wm + "/../bin"}});
+	expect(!read(), "ambiguous path falls back");
+	put(settings, "{\"komorebi\":");
+	expect(!read(), "partial write falls back");
+	put(settings, QJsonDocument(ordinary).toJson() + QByteArray(1024 * 1024, ' '));
+	expect(!read(), "oversized settings fall back even with a valid JSON prefix");
+	save(ordinary);
+	if (!QFile::remove(wm + "/aetherwmc.exe")) return 2;
+	expect(!read(), "incomplete WM installation falls back");
+	return 0;
+}

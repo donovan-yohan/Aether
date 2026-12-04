@@ -371,8 +371,10 @@ WindowManager::WindowManager(QObject* parent): QObject(parent) {
 	gWindowManagers.append(this);
 	// a reloaded shell: start from the mode the window manager already runs in, so setting the same values again
 	// is not a change (it used to restart the window manager on every reload)
-	this->mKomorebiHyprland = VirtualDesktops::instance()->hyprlandMode();
-	this->mKomorebiHyprlandAlt = VirtualDesktops::instance()->hyprlandAltMode();
+	auto* desktops = VirtualDesktops::instance();
+	this->mKomorebi = desktops->runningKomorebiDirectory();
+	this->mKomorebiHyprland = desktops->hyprlandMode();
+	this->mKomorebiHyprlandAlt = desktops->hyprlandAltMode();
 	QObject::connect(this, &QObject::destroyed, [this]() { gWindowManagers.removeAll(this); });
 	auto* decorations = DecorationManager::instance();
 	auto* behavior = WorkspaceBehavior::instance();
