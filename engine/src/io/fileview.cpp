@@ -99,12 +99,8 @@ QString FileViewError::toString(FileViewError::Enum value) {
 }
 
 bool FileViewData::operator==(const FileViewData& other) const {
-	if (this->data == other.data && !this->data.isEmpty()) return true;
-	if (this->text == other.text && !this->text.isEmpty()) return true;
 	return this->operator const QByteArray&() == other.operator const QByteArray&();
 }
-
-bool FileViewData::isEmpty() const { return this->data.isEmpty() && this->text.isEmpty(); }
 
 FileViewData::operator const QString&() const {
 	if (this->text.isEmpty() && !this->data.isEmpty()) {
@@ -270,24 +266,11 @@ void FileViewReader::read(
 }
 
 void FileViewWriter::run() {
-	if (!this->shouldCancel.loadAcquire()) {
-		FileViewWriter::write(this->owner, this->state, this->doAtomicWrite, this->shouldCancel);
-
-		if (this->shouldCancel.loadAcquire()) {
-			qCDebug(logFileView) << "Write" << this << "of" << this->state.path << "canceled for"
-			                     << this->owner;
-		}
-	}
-
+	FileViewWriter::write(this->owner, this->state, this->doAtomicWrite);
 	this->finishRun();
 }
 
-void FileViewWriter::write(
-    FileView* view,
-    FileViewState& state,
-    bool doAtomicWrite,
-    const QAtomicInteger<bool>& shouldCancel
-) {
+void FileViewWriter::write(FileView* view, FileViewState& state, bool doAtomicWrite) {
 	qCDebug(logFileView) << "Writer started for" << state.path;
 
 	auto info = QFileInfo(state.path);
@@ -313,8 +296,6 @@ void FileViewWriter::write(
 		return;
 	}
 
-	if (shouldCancel.loadAcquire()) return;
-
 	QScopedPointer<QFileDevice> file;
 	if (doAtomicWrite) {
 		file.reset(new QSaveFile(state.path));
@@ -328,14 +309,12 @@ void FileViewWriter::write(
 		return;
 	}
 
-	if (shouldCancel.loadAcquire()) return;
-
+	// Opening a direct write can truncate the destination before the first write().
+	state.mayHaveModifiedFile = !doAtomicWrite;
 	const QByteArray& data = state.data;
 	qint64 i = 0;
 
 	while (true) {
-		if (shouldCancel.loadAcquire()) return;
-
 		auto r = file->write(data.data() + i, data.length() - i); // NOLINT
 
 		if (r == -1) {
@@ -349,13 +328,13 @@ void FileViewWriter::write(
 		}
 	}
 
-	if (shouldCancel.loadAcquire()) return;
-
-	if (doAtomicWrite) {
-		if (!reinterpret_cast<QSaveFile*>(file.get())->commit()) {
-			qmlWarning(view) << "Write of " << state.path << " failed: Atomic commit failed.";
-		}
+	if (doAtomicWrite && !static_cast<QSaveFile*>(file.get())->commit()) {
+		qmlWarning(view) << "Write of " << state.path << " failed: Atomic commit failed.";
+		state.error = FileViewError::Unknown;
+		return;
 	}
+
+	state.exists = true;
 }
 
 FileView::~FileView() {
@@ -368,6 +347,7 @@ void FileView::loadAsync(bool doStringConversion) {
 	// Writes update via operationFinished, making a read both invalid and outdated.
 	if (!this->liveOperation || this->pathInFlight != this->targetPath) {
 		this->cancelAsync();
+		if (this->liveOperation) return; // a completion handler started another operation
 		this->pathInFlight = this->targetPath;
 
 		if (this->targetPath.isEmpty()) {
@@ -385,21 +365,36 @@ void FileView::loadAsync(bool doStringConversion) {
 	}
 }
 
-void FileView::saveAsync() {
+void FileView::save(FileViewData data) {
 	if (this->targetPath.isEmpty()) {
 		qmlWarning(this) << "Cannot write file, as no path has been specified.";
-		this->writeData = FileViewData();
+		return;
+	}
+
+	// Compare only against the result of the preceding write, not its attempted bytes or
+	// the older cache. A synchronous completion handler can submit a newer save or path.
+	const auto generation = ++this->saveGeneration;
+	if (this->liveWriter()) {
+		this->waitForJob();
+		if (generation != this->saveGeneration) return;
+	}
+
+	if (this->mPrepared && this->cacheCanDeduplicateWrites && this->state.path == this->targetPath &&
+	    this->state.data == data) return;
+
+	this->cancelAsync(); // disown any read superseded by this write
+	auto state = FileViewState(this->targetPath);
+	state.data = std::move(data);
+	state.printErrors = this->bPrintErrors;
+
+	if (this->bBlockWrites) {
+		FileViewWriter::write(this, state, this->bAtomicWrites);
+		this->finishWrite(state);
 	} else {
-		// cancel will blank the data if waiting
-		auto data = this->writeData;
-
-		this->cancelAsync();
-
 		qCDebug(logFileView) << "Starting async save for" << this << "of" << this->targetPath;
 		auto* writer = new FileViewWriter(this, this->bAtomicWrites);
-		writer->state.path = this->targetPath;
-		writer->state.data = std::move(data);
-		writer->state.printErrors = this->bPrintErrors;
+		writer->state = std::move(state);
+		this->pathInFlight = this->targetPath;
 		QObject::connect(writer, &FileViewOperation::done, this, &FileView::operationFinished);
 		QThreadPool::globalInstance()->start(writer); // takes ownership
 		this->liveOperation = writer;
@@ -408,15 +403,14 @@ void FileView::saveAsync() {
 
 void FileView::cancelAsync() {
 	if (!this->liveOperation) return;
-	this->liveOperation->tryCancel();
 
 	if (this->liveReader()) {
 		qCDebug(logFileView) << "Disowning async read for" << this;
+		this->liveOperation->tryCancel();
 		QObject::disconnect(this->liveOperation, nullptr, this, nullptr);
 		this->liveOperation = nullptr;
 	} else if (this->liveWriter()) {
-		// We don't want to start a read or write operation in the middle of a write.
-		// This really shouldn't block but it isn't worth fixing for now.
+		// Wait for the real write result before starting a competing operation.
 		qCDebug(logFileView) << "Blocking on write for" << this;
 		this->waitForJob();
 	}
@@ -429,18 +423,22 @@ void FileView::operationFinished() {
 	}
 
 	qCDebug(logFileView) << "Async operation finished for" << this;
-	this->writeData = FileViewData();
-	this->updateState(this->liveOperation->state);
+	this->finishOperation();
+}
 
-	if (this->liveReader()) {
-		if (this->state.error) emit this->loadFailed(this->state.error);
+void FileView::finishOperation() {
+	const auto isRead = this->liveReader() != nullptr;
+	// Retire the operation before publishing; a handler may immediately retry or read.
+	auto* operation = std::exchange(this->liveOperation, nullptr);
+
+	if (isRead) {
+		const auto error = operation->state.error;
+		this->updateState(operation->state);
+		if (error) emit this->loadFailed(error);
 		else emit this->loaded();
 	} else {
-		if (this->state.error) emit this->saveFailed(this->state.error);
-		else emit this->saved();
+		this->finishWrite(operation->state);
 	}
-
-	this->liveOperation = nullptr;
 }
 
 void FileView::reload() { this->updatePath(); }
@@ -449,54 +447,55 @@ bool FileView::waitForJob() {
 	if (this->liveOperation != nullptr) {
 		QObject::disconnect(this->liveOperation, nullptr, this, nullptr);
 		this->liveOperation->block();
-		this->writeData = FileViewData();
-		this->updateState(this->liveOperation->state);
-
-		if (this->liveReader()) {
-			if (this->state.error) emit this->loadFailed(this->state.error);
-			else emit this->loaded();
-		} else {
-			if (this->state.error) emit this->saveFailed(this->state.error);
-			else emit this->saved();
-		}
-
-		this->liveOperation = nullptr;
+		this->finishOperation();
 		return true;
 	} else return false;
 }
 
-void FileView::loadSync() {
+FileViewData FileView::loadSync() {
+	if (!this->targetPath.isEmpty() && this->waitForJob() && this->mPrepared) return this->state.data;
+
 	if (this->targetPath.isEmpty()) {
 		auto state = FileViewState();
 		this->updateState(state);
-	} else if (!this->waitForJob()) {
-		auto state = FileViewState(this->targetPath);
-		state.printErrors = this->bPrintErrors;
-		FileViewReader::read(this, state, false);
-		this->updateState(state);
-
-		if (this->state.error) emit this->loadFailed(this->state.error);
-		else emit this->loaded();
+		return this->state.data;
 	}
+
+	// The first receipt can start another job for the selected target. Wait for its
+	// worker, not its receipt: publishing that receipt here could start yet another job.
+	if (auto* job = this->liveOperation; job && this->pathInFlight == this->targetPath) {
+		job->block();
+		if (this->liveReader() || !job->state.error) {
+			// Return bytes only. Completion must retire the job before publishing any
+			// state changes, so callbacks can't reload or save against a completed reader.
+			return job->state.data;
+		}
+	}
+
+	// With no readable job result, perform a normal synchronous load of the file.
+	auto state = FileViewState(this->targetPath);
+	state.printErrors = this->bPrintErrors;
+	FileViewReader::read(this, state, false);
+	const auto error = state.error;
+	this->updateState(state);
+	if (error) emit this->loadFailed(error);
+	else emit this->loaded();
+	return this->state.data;
 }
 
-void FileView::saveSync() {
-	if (this->targetPath.isEmpty()) {
-		qmlWarning(this) << "Cannot write file, as no path has been specified.";
-		this->writeData = FileViewData();
+void FileView::finishWrite(FileViewState& writeState) {
+	// The writer holds attempted bytes. Only successful writes can replace the read cache.
+	if (writeState.error) {
+		if (writeState.mayHaveModifiedFile && writeState.path == this->state.path) {
+			// Keep the accepted display snapshot, but it no longer proves what's on disk.
+			this->cacheCanDeduplicateWrites = false;
+		}
+		emit this->saveFailed(writeState.error);
 	} else {
-		// Both reads and writes will be outdated.
-		if (this->liveOperation) this->cancelAsync();
-
-		auto state = FileViewState(this->targetPath);
-		state.data = this->writeData;
-		state.printErrors = this->bPrintErrors;
-		FileViewWriter::write(this, state, this->bAtomicWrites);
-		this->writeData = FileViewData();
-		this->updateState(state);
-
-		if (this->state.error) emit this->saveFailed(this->state.error);
-		else emit this->saved();
+		// A completion handler can have started this writer while setPath was waiting.
+		// Report its receipt, but don't let it prepare the cache for a different target.
+		if (writeState.path == this->targetPath) this->updateState(writeState);
+		emit this->saved();
 	}
 }
 
@@ -507,6 +506,7 @@ void FileView::updateState(FileViewState& newState) {
 	// DEFINE_DROP_EMIT_IF(newState.exists != this->state.exists, this, existsChanged);
 
 	this->mPrepared = true;
+	this->cacheCanDeduplicateWrites = !newState.path.isEmpty() && newState.exists && !newState.error;
 	auto loadedChanged = this->setLoadedOrAsync(!newState.path.isEmpty() && newState.exists);
 
 	this->state.path = std::move(newState.path);
@@ -544,6 +544,7 @@ void FileView::setPath(const QString& path) {
 		this->cancelAsync();
 	}
 
+	++this->saveGeneration;
 	this->targetPath = p;
 	this->updatePath();
 }
@@ -641,16 +642,13 @@ FileViewWriter* FileView::liveWriter() const {
 	return dynamic_cast<FileViewWriter*>(this->liveOperation);
 }
 
-const FileViewData& FileView::writeCmpData() const {
-	return this->writeData.isEmpty() ? this->state.data : this->writeData;
-}
 
 QByteArray FileView::data() {
 	auto guard = this->dataChangedEmitter.block();
 
 	if (!this->mPrepared) {
-		if (this->shouldBlockRead()) this->loadSync();
-		else this->loadAsync(false);
+		if (this->shouldBlockRead()) return this->loadSync();
+		this->loadAsync(false);
 	}
 
 	return this->state.data;
@@ -660,28 +658,16 @@ QString FileView::text() {
 	auto guard = this->textChangedEmitter.block();
 
 	if (!this->mPrepared) {
-		if (this->shouldBlockRead()) this->loadSync();
-		else this->loadAsync(true);
+		if (this->shouldBlockRead()) return this->loadSync();
+		this->loadAsync(true);
 	}
 
 	return this->state.data;
 }
 
-void FileView::setData(const QByteArray& data) {
-	if (this->writeCmpData().operator const QByteArray&() == data) return;
-	this->writeData = data;
+void FileView::setData(const QByteArray& data) { this->save(data); }
 
-	if (this->bBlockWrites) this->saveSync();
-	else this->saveAsync();
-}
-
-void FileView::setText(const QString& text) {
-	if (this->writeCmpData().operator const QString&() == text) return;
-	this->writeData = text;
-
-	if (this->bBlockWrites) this->saveSync();
-	else this->saveAsync();
-}
+void FileView::setText(const QString& text) { this->save(text); }
 
 void FileView::emitDataChanged() {
 	this->dataChangedEmitter.call(this);

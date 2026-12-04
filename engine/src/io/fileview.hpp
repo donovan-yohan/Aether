@@ -52,7 +52,6 @@ struct FileViewData {
 	FileViewData(QByteArray data): data(std::move(data)) {}
 
 	[[nodiscard]] bool operator==(const FileViewData& other) const;
-	[[nodiscard]] bool isEmpty() const;
 
 	operator const QString&() const;
 	operator const QByteArray&() const;
@@ -70,6 +69,7 @@ struct FileViewState {
 	FileViewData data;
 	bool exists = false;
 	bool printErrors = true;
+	bool mayHaveModifiedFile = false;
 	FileViewError::Enum error = FileViewError::Success;
 };
 
@@ -131,12 +131,7 @@ public:
 
 	void run() override;
 
-	static void write(
-	    FileView* view,
-	    FileViewState& state,
-	    bool doAtomicWrite,
-	    const QAtomicInteger<bool>& shouldCancel = false
-	);
+	static void write(FileView* view, FileViewState& state, bool doAtomicWrite);
 
 	bool doAtomicWrite;
 };
@@ -368,10 +363,11 @@ private slots:
 
 private:
 	void loadAsync(bool doStringConversion);
-	void saveAsync();
 	void cancelAsync();
-	void loadSync();
-	void saveSync();
+	[[nodiscard]] FileViewData loadSync();
+	void save(FileViewData data);
+	void finishOperation();
+	void finishWrite(FileViewState& state);
 	void updateState(FileViewState& newState);
 	void updatePath();
 	void updateWatchedFiles();
@@ -381,10 +377,10 @@ private:
 	[[nodiscard]] bool shouldBlockRead() const;
 	[[nodiscard]] FileViewReader* liveReader() const;
 	[[nodiscard]] FileViewWriter* liveWriter() const;
-	[[nodiscard]] const FileViewData& writeCmpData() const;
 
 	FileViewState state;
-	FileViewData writeData;
+	bool cacheCanDeduplicateWrites = false;
+	quint64 saveGeneration = 0;
 	FileViewOperation* liveOperation = nullptr;
 	QString pathInFlight;
 
