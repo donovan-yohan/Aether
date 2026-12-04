@@ -26,13 +26,17 @@ def main():
         print(f"source {hashlib.sha256(raw).hexdigest()} {name}", flush=True)
         return raw.decode()
 
-    command, event, wm, lib = map(read, ("process_command.rs", "process_event.rs", "window_manager.rs", "lib.rs"))
+    command, event, wm, lib, ipc, special, hypr = map(read, (
+        "process_command.rs", "process_event.rs", "window_manager.rs", "lib.rs",
+        "hypr/ipc.rs", "hypr/special.rs", "hypr/mod.rs",
+    ))
     # ApplyState uses the real entry, preamble, match arm, completion, and selection.
     # The rest of the match is out of scope; the event fixture mounts the real
     # dispatch and result gates and stops short of unrelated native handlers.
     command_return = "        if crate::hypr::numbered_workspaces() || !matches!(message, SocketMessage::ToggleDesktop)"
     command_arm = section(command, "            SocketMessage::ApplyState(ref state)", "            // Deprecated commands")
     command_arm += section(command, "            SocketMessage::ToggleDesktop => {", "            SocketMessage::CycleFocusEmptyWorkspace(")
+    command_arm += section(command, "            SocketMessage::Stop => {", "            SocketMessage::StopIgnoreRestore => {")
     if "struct CommandCompletion {" in command:
         types = section(command, "struct CommandCompletion {", "impl WindowManager {")
         command_wrapper = method(command, "    pub fn process_command(") + "\n" + method(command, "    fn process_command_from(")
@@ -59,12 +63,20 @@ def main():
         "FOCUS": section(wm, "    pub fn focus_workspace(", "    #[tracing::instrument(skip(self))]\n    pub fn monitor_workspace_index_by_name("),
         "COMMAND_TYPES": types,
         "COMMAND": command_wrapper + "\n" + command_body,
+        "COMMAND_INGRESS": section(command, "static COMMAND_SEQUENCE:", "pub fn read_commands_uds(")
+        + section(command, "pub fn read_commands_uds(", "pub fn read_commands_tcp("),
         "EVENT_TYPES": event_types,
         "EVENT_METHODS": event_methods,
         "EVENT_GATE": event_gate,
         "EVENT_TAIL": section(event, "        self.tidy_dynamic_workspaces();\n\n        // Update list of known_hwnds", "\n    }\n\n"),
         "DISPATCH": section(event, "fn dispatch_event(", "// Test-only admission edge"),
         "LEGACY": section(lib, "pub fn notify_subscribers(", "pub fn load_configuration()"),
+        "CANVAS": section(special, "fn canvas_announce(", "fn canvas_release(").replace("fn canvas_announce(", "pub(super) fn canvas_announce(", 1),
+        "HYPR_MODEL": section(ipc, "/// one workspace id block", "// -------------------------------------------------------------------------------------------- sockets"),
+        "HYPR_REGISTRY": section(ipc, "static STARTED:", "/// `$XDG_RUNTIME_DIR"),
+        "HYPR_PRODUCER": section(ipc, "fn on_event_client(", "pub fn start("),
+        "HYPR_START": section(ipc, "pub fn start(", "// ------------------------------------------------------------------------------------------- requests"),
+        "RELOAD_NOTIFY": section(hypr, "    if changed || numbered {\n        ipc::on_state(", "    if let Some(update) = global_update {"),
     }
     fixture = (HERE / "state_completion.rs.in").read_text()
     for name, body in parts.items():
