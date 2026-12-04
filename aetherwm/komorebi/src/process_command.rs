@@ -2107,13 +2107,14 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
                 sockets.remove(socket);
             }
             SocketMessage::AddSubscriberPipe(ref subscriber) => {
-                let mut pipes = SUBSCRIPTION_PIPES.lock();
                 let pipe_path = format!(r"\\.\pipe\{subscriber}");
                 let pipe = connect(&pipe_path).wrap_err(
                     format!("the named pipe '{}' has not yet been created; please create it before running this command", pipe_path)
                 )?;
 
-                pipes.insert(subscriber.clone(), pipe);
+                SUBSCRIPTION_PIPES
+                    .lock()
+                    .insert(subscriber.clone(), Arc::new(pipe));
             }
             SocketMessage::RemoveSubscriberPipe(ref subscriber) => {
                 let mut pipes = SUBSCRIPTION_PIPES.lock();

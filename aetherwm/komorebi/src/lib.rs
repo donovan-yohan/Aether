@@ -214,7 +214,7 @@ lazy_static! {
     ]));
     static ref DUPLICATE_MONITOR_SERIAL_IDS: Arc<RwLock<Vec<String>>> =
         Arc::new(RwLock::new(Vec::new()));
-    static ref SUBSCRIPTION_PIPES: Arc<Mutex<HashMap<String, File>>> =
+    static ref SUBSCRIPTION_PIPES: Arc<Mutex<HashMap<String, Arc<File>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     pub static ref SUBSCRIPTION_SOCKETS: Arc<Mutex<HashMap<String, PathBuf>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -450,10 +450,17 @@ pub fn notify_subscribers(
         }
     }
 
+    // The socket guard still serializes the legacy delivery turn, but pipe
+    // add/remove must not wait for a write to the old connection. A snapshot
+    // owns connected files, not just names that could be rebound mid-turn.
+    let pipes: Vec<_> = SUBSCRIPTION_PIPES
+        .lock()
+        .iter()
+        .map(|(name, file)| (name.clone(), Arc::clone(file)))
+        .collect();
     let mut stale_pipes = vec![];
-    let mut pipes = SUBSCRIPTION_PIPES.lock();
-    for (subscriber, pipe) in &mut *pipes {
-        match writeln!(pipe, "{notification}") {
+    for (subscriber, pipe) in pipes {
+        match writeln!(&*pipe, "{notification}") {
             Ok(()) => {
                 tracing::debug!("pushed notification to subscriber: {subscriber}");
             }
@@ -468,15 +475,21 @@ pub fn notify_subscribers(
 
                 // Remove the subscription; the process will have to subscribe again
                 if let Some(2 | 232) = error.raw_os_error() {
-                    stale_pipes.push(subscriber.clone());
+                    stale_pipes.push((subscriber, pipe));
                 }
             }
         }
     }
 
-    for subscriber in stale_pipes {
-        tracing::warn!("removing stale subscription: {}", subscriber);
-        pipes.remove(&subscriber);
+    for (subscriber, failed) in stale_pipes {
+        let mut pipes = SUBSCRIPTION_PIPES.lock();
+        if pipes
+            .get(&subscriber)
+            .is_some_and(|live| Arc::ptr_eq(live, &failed))
+        {
+            tracing::warn!("removing stale subscription: {}", subscriber);
+            pipes.remove(&subscriber);
+        }
     }
 
     Ok(())
