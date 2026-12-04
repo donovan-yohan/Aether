@@ -187,6 +187,32 @@ pub fn listen_for_commands_tcp(wm: Arc<Mutex<WindowManager>>, port: usize) {
     });
 }
 
+// An ordinary command can already have published a workspace selection by
+// this point. Its terminal notification is still required, and only that
+// publication's result admits these completion effects.
+struct CommandCompletion {
+    notification: Notification,
+    state_changed: bool,
+    force_update_borders: bool,
+}
+
+impl CommandCompletion {
+    fn publish(self) -> eyre::Result<()> {
+        notify_subscribers(self.notification, self.state_changed)?;
+
+        if self.force_update_borders {
+            border_manager::send_force_update();
+        } else {
+            border_manager::send_notification(None);
+        }
+        transparency_manager::send_notification();
+        stackbar_manager::send_notification();
+
+        tracing::info!("processed");
+        Ok(())
+    }
+}
+
 impl WindowManager {
     // TODO(raggi): wrap reply in a newtype that can decorate a human friendly
     // name for the peer, such as getting the pid of the komorebic process for
@@ -217,12 +243,27 @@ impl WindowManager {
     fn process_command_from(
         &mut self,
         message: SocketMessage,
-        mut reply: impl std::io::Write,
+        reply: impl std::io::Write,
         selected_rule_hwnd: Option<isize>,
         desktop_input_revision: Option<u64>,
     ) -> eyre::Result<()> {
+        if let Some(completion) =
+            self.prepare_command(message, reply, selected_rule_hwnd, desktop_input_revision)?
+        {
+            completion.publish()?;
+        }
+        Ok(())
+    }
+
+    fn prepare_command(
+        &mut self,
+        message: SocketMessage,
+        mut reply: impl std::io::Write,
+        selected_rule_hwnd: Option<isize>,
+        desktop_input_revision: Option<u64>,
+    ) -> eyre::Result<Option<CommandCompletion>> {
         if crate::quit::requested() {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(virtual_desktop_id) = &self.virtual_desktop_id
             && let Some(id) = current_virtual_desktop()
@@ -232,7 +273,7 @@ impl WindowManager {
                 "ignoring events and commands while not on virtual desktop {:?}",
                 virtual_desktop_id
             );
-            return Ok(());
+            return Ok(None);
         }
 
         #[allow(clippy::useless_asref)]
@@ -1200,7 +1241,7 @@ impl WindowManager {
             }
             SocketMessage::ToggleDesktop => {
                 if !self.toggle_desktop(desktop_input_revision)? {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             SocketMessage::CycleFocusEmptyWorkspace(direction) => {
@@ -1488,11 +1529,11 @@ impl WindowManager {
             }
             SocketMessage::Stop => {
                 crate::quit::request(crate::quit::Request::Stop { ignore_restore: false });
-                return Ok(());
+                return Ok(None);
             }
             SocketMessage::StopIgnoreRestore => {
                 crate::quit::request(crate::quit::Request::Stop { ignore_restore: true });
-                return Ok(());
+                return Ok(None);
             }
             SocketMessage::MonitorIndexPreference(index_preference, left, top, right, bottom) => {
                 let mut monitor_index_preferences = MONITOR_INDEX_PREFERENCES.lock();
@@ -2438,24 +2479,14 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
         // Update list of known_hwnds and their monitor/workspace index pair
         self.update_known_hwnds();
 
-        notify_subscribers(
-            Notification {
-                event: NotificationEvent::Socket(message.clone()),
+        Ok(Some(CommandCompletion {
+            notification: Notification {
+                event: NotificationEvent::Socket(message),
                 state: self.as_ref().into(),
             },
-            initial_state.has_been_modified(self.as_ref()),
-        )?;
-
-        if force_update_borders {
-            border_manager::send_force_update();
-        } else {
-            border_manager::send_notification(None);
-        }
-        transparency_manager::send_notification();
-        stackbar_manager::send_notification();
-
-        tracing::info!("processed");
-        Ok(())
+            state_changed: initial_state.has_been_modified(self.as_ref()),
+            force_update_borders,
+        }))
     }
 }
 
