@@ -1,0 +1,362 @@
+#![allow(dead_code, unused_variables, unused_mut, private_interfaces)]
+use eyre::OptionExt;
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+extern crate self as tracing;
+macro_rules! silent { ($($t:tt)*) => {{}} }
+use {silent as info, silent as debug, silent as warn, silent as trace};
+macro_rules! error { ($($t:tt)*) => {{ ERRORS.lock().push(format!($($t)*)); }} }
+use error;
+
+const WAIT: Duration = Duration::from_secs(4);
+static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static EFFECTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static CURRENT_VIRTUAL_DESKTOP: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static ACTUAL_DESKTOP: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static LAST_WORKSPACE_FOCUS: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[derive(Clone, Serialize)]
+struct Ring<T> { elements: Vec<T>, focused: usize }
+impl<T> Ring<T> {
+    fn elements(&self) -> &[T] { &self.elements }
+    fn focused_idx(&self) -> usize { self.focused }
+}
+#[derive(Clone, Serialize)]
+struct Workspace {
+    #[serde(skip)] maximized_window: Option<Window>,
+    #[serde(skip)] monocle_container: Option<Container>,
+    #[serde(skip)] layout_source: hypr::display_layout::WorkspaceLayoutSource,
+    #[serde(skip)] container_padding: (),
+    #[serde(skip)] workspace_padding: (),
+    #[serde(skip)] layout_options: (),
+    #[serde(skip)] layout: (),
+    #[serde(skip)] layout_base: Option<()>,
+    #[serde(skip)] preserve_layout_base: bool,
+    #[serde(skip)] layout_flip: (),
+    #[serde(skip)] layout_rules: Vec<()>,
+    #[serde(skip)] layout_options_rules: Vec<()>,
+    #[serde(skip)] layout_defaults_cache: Vec<()>,
+}
+#[derive(Clone)] struct Container;
+impl Container { fn windows(&self) -> &[Window] { &[] } }
+impl Workspace {
+    fn containers(&self) -> &[Container] { &[] }
+    fn floating_windows(&self) -> &[Window] { &[] }
+}
+#[derive(Clone, Serialize)]
+struct Monitor { workspaces: Ring<Workspace>, #[serde(skip)] display_layout_default: Option<()> }
+impl Monitor {
+    fn focused_workspace_idx(&self) -> usize { self.workspaces.focused }
+    fn workspaces(&self) -> &[Workspace] { self.workspaces.elements() }
+    fn workspaces_mut(&mut self) -> &mut Vec<Workspace> { &mut self.workspaces.elements }
+    fn fits_numbered_workspaces(&self) -> bool { true }
+    fn fresh_workspace(&self) -> Workspace { self.workspaces()[0].clone() }
+    fn install_display_layout_default(&mut self, _: Option<()>) { unreachable!() }
+    fn focus_workspace(&mut self, idx: usize) -> eyre::Result<()> {
+        assert!(idx < self.workspaces().len());
+        self.workspaces.focused = idx;
+        Ok(())
+    }
+    fn load_focused_workspace(&mut self, mouse: bool) -> eyre::Result<()> {
+        assert!(!mouse);
+        EFFECTS.lock().push("load");
+        Ok(())
+    }
+    fn update_focused_workspace(&mut self, _: ()) -> eyre::Result<()> { Ok(()) }
+}
+struct WindowManager {
+    monitors: Ring<Monitor>, work_area_offset: (), mouse_follows_focus: bool,
+    virtual_desktop_id: Option<Vec<u8>>, pad: Arc<str>, revision: u32,
+}
+impl AsRef<WindowManager> for WindowManager { fn as_ref(&self) -> &Self { self } }
+/*COMMAND_TYPES*/
+/*EVENT_TYPES*/
+impl WindowManager {
+    fn focused_monitor(&self) -> Option<&Monitor> { self.monitors.elements.get(self.monitors.focused) }
+    fn focused_monitor_mut(&mut self) -> Option<&mut Monitor> { self.monitors.elements.get_mut(self.monitors.focused) }
+    fn monitors_mut(&mut self) -> &mut [Monitor] { &mut self.monitors.elements }
+    fn focus_monitor(&mut self, idx: usize) -> eyre::Result<()> { assert_eq!(idx, 0); Ok(()) }
+    fn update_focused_workspace(&mut self, _: bool, _: bool) -> eyre::Result<()> { Ok(()) }
+    fn tidy_dynamic_workspaces(&mut self) {}
+    fn update_known_hwnds(&mut self) {}
+    fn toggle_desktop(&mut self, _: Option<u64>) -> eyre::Result<bool> { Ok(false) }
+    fn retile_all(&mut self, _: bool) -> eyre::Result<()> { EFFECTS.lock().push("retile"); Ok(()) }
+    /*APPLY*/
+    /*FOCUS*/
+    /*COMMAND*/
+    /*EVENT_METHODS*/
+    fn process_event(&mut self, event: WindowManagerEvent) -> eyre::Result<()> {
+        /*EVENT_GATE*/
+        let initial_state = State::from(&*self);
+        // Witness that the mid-turn error did not admit later state changes.
+        // Native event-specific admission/placement is outside this host cut.
+        self.revision += 1;
+        EFFECTS.lock().push("event-suffix");
+        /*EVENT_TAIL*/
+    }
+}
+/*DISPATCH*/
+
+#[derive(Clone, Serialize)]
+struct State { monitors: Ring<Monitor>, pad: String, revision: u32 }
+impl From<&WindowManager> for State {
+    fn from(wm: &WindowManager) -> Self {
+        Self { monitors: wm.monitors.clone(), pad: wm.pad.to_string(), revision: wm.revision }
+    }
+}
+impl State {
+    fn has_been_modified(&self, wm: &WindowManager) -> bool {
+        self.revision != wm.revision || self.monitors.elements[0].workspaces.focused != wm.focused_monitor().unwrap().focused_workspace_idx()
+    }
+}
+#[derive(Clone, Copy, Serialize)] struct Window { hwnd: isize }
+impl Window { fn exe(&self) -> Result<(), ()> { Ok(()) } }
+#[derive(Clone, Copy, Serialize)] enum WinEvent { ObjectNameChange, ObjectShow }
+#[derive(Clone, Copy, Serialize)] enum WindowManagerEvent { TitleUpdate(WinEvent, Window), Show(WinEvent, Window), Uncloak(WinEvent, Window) }
+impl WindowManagerEvent {
+    fn subscriber_event(self) -> Self { self }
+    fn window(self) -> Window { let Self::Show(_, window) = self else { unreachable!() }; window }
+    fn hwnd(self) -> isize { self.window().hwnd }
+}
+#[derive(Clone, Serialize)]
+enum SocketMessage { ApplyState(State), FocusWorkspaceNumber(usize), AddSubscriberSocket(u8), AddSubscriberSocketWithOptions(u8, u8), Theme(u8), ReloadStaticConfiguration(u8), ToggleDesktop }
+#[derive(Debug, Clone, Copy, Serialize)] enum VirtualDesktopNotification { LeftAssociatedVirtualDesktop, EnteredAssociatedVirtualDesktop }
+#[derive(Serialize)]
+#[serde(untagged)]
+enum NotificationEvent { Socket(SocketMessage), WindowManager(WindowManagerEvent), VirtualDesktop(VirtualDesktopNotification) }
+#[derive(Serialize)] struct Notification { event: NotificationEvent, state: State }
+mod hypr {
+    pub mod ipc { pub fn on_state(_: &super::super::State) {} }
+    pub mod launch_workspace { pub fn navigation_changed() { super::EFFECTS.lock().push("navigation"); } }
+    pub mod display_layout { #[derive(Clone)] pub enum WorkspaceLayoutSource { Inherit, Explicit } }
+    pub(super) use super::EFFECTS;
+    pub fn numbered_workspaces() -> bool { false }
+}
+mod quit { pub fn requested() -> bool { false } }
+mod border_manager {
+    pub fn send_notification(hwnd: Option<isize>) { super::EFFECTS.lock().push(if hwnd.is_some() { "event-border" } else { "command-border" }); }
+    pub fn send_force_update() { panic!("not a force case") }
+    pub fn destroy_all_borders() -> eyre::Result<()> { super::EFFECTS.lock().push("destroy-borders"); Ok(()) }
+}
+mod transparency_manager { pub fn send_notification() { super::EFFECTS.lock().push("transparency"); } }
+mod stackbar_manager { pub fn send_notification() { super::EFFECTS.lock().push("stackbar"); } }
+fn current_virtual_desktop() -> Option<Vec<u8>> { ACTUAL_DESKTOP.lock().clone() }
+#[derive(Clone, Copy, Default)] struct Options { filter_state_changes: bool }
+static SUBSCRIPTION_SOCKETS: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
+static SUBSCRIPTION_SOCKET_OPTIONS: Mutex<BTreeMap<String, Options>> = Mutex::new(BTreeMap::new());
+static SUBSCRIPTION_PIPES: Mutex<BTreeMap<String, Arc<UnixStream>>> = Mutex::new(BTreeMap::new());
+static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| std::env::current_dir().unwrap());
+/*LEGACY*/
+
+fn setup(desktop: Option<u8>, previous: Option<u8>, actual: Option<u8>, large: bool) -> WindowManager {
+    *ACTUAL_DESKTOP.lock() = actual.map(|id| vec![id]);
+    *CURRENT_VIRTUAL_DESKTOP.lock() = previous.map(|id| vec![id]);
+    ERRORS.lock().clear();
+    EFFECTS.lock().clear();
+    SUBSCRIPTION_SOCKETS.lock().clear();
+    SUBSCRIPTION_SOCKET_OPTIONS.lock().clear();
+    SUBSCRIPTION_PIPES.lock().clear();
+    let slot = Workspace { maximized_window: None, monocle_container: None,
+        layout_source: hypr::display_layout::WorkspaceLayoutSource::Inherit,
+        container_padding: (), workspace_padding: (), layout_options: (), layout: (), layout_base: None,
+        preserve_layout_base: false, layout_flip: (), layout_rules: vec![], layout_options_rules: vec![],
+        layout_defaults_cache: vec![] };
+    WindowManager { monitors: Ring { elements: vec![Monitor { display_layout_default: None,
+        workspaces: Ring { elements: vec![slot.clone(), slot], focused: 0 } }], focused: 0 },
+        work_area_offset: (), mouse_follows_focus: false, virtual_desktop_id: desktop.map(|id| vec![id]),
+        pad: if large { "x".repeat(2 * 1024 * 1024).into() } else { "".into() }, revision: 0 }
+}
+fn event() -> WindowManagerEvent { WindowManagerEvent::Show(WinEvent::ObjectShow, Window { hwnd: 13 }) }
+fn command(wm: &mut WindowManager) -> eyre::Result<()> {
+    let mut supplied = State::from(&*wm);
+    supplied.monitors.elements[0].workspaces.focused = 1;
+    wm.process_command(SocketMessage::ApplyState(supplied), std::io::sink())
+}
+fn pipe_reader() -> BufReader<UnixStream> {
+    let (tx, rx) = UnixStream::pair().unwrap();
+    rx.set_read_timeout(Some(WAIT)).unwrap();
+    SUBSCRIPTION_PIPES.lock().insert("good".into(), Arc::new(tx));
+    BufReader::new(rx)
+}
+fn frame(reader: &mut BufReader<UnixStream>) -> Value {
+    let mut line = String::new();
+    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+    serde_json::from_str(&line).unwrap()
+}
+fn no_next_frame(reader: &mut BufReader<UnixStream>) {
+    assert!(reader.buffer().is_empty());
+    reader.get_ref().set_nonblocking(true).unwrap();
+    assert_eq!(reader.read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+fn listener(name: &str) -> UnixListener {
+    let listener = UnixListener::bind(name).unwrap();
+    SUBSCRIPTION_SOCKETS.lock().insert(name.into(), name.into());
+    listener
+}
+fn reject_write(listener: &UnixListener) {
+    let (mut socket, _) = listener.accept().unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let mut first = [0; 4096];
+    socket.read_exact(&mut first).unwrap();
+    assert_eq!(first[0], b'{');
+    socket.shutdown(std::net::Shutdown::Both).unwrap();
+}
+
+#[test]
+fn apply_state_publishes_selection_then_exact_completion() {
+    let mut wm = setup(None, None, None, false);
+    let mut wire = pipe_reader();
+    command(&mut wm).unwrap();
+    let selected = frame(&mut wire);
+    let completed = frame(&mut wire);
+    assert_eq!(selected["event"], json!({"FocusWorkspaceNumber": 1}));
+    assert_eq!(selected["state"], completed["state"]);
+    assert_eq!(completed["event"]["ApplyState"], completed["state"]);
+    assert_eq!(*EFFECTS.lock(), ["load", "load", "command-border", "transparency", "stackbar"]);
+    no_next_frame(&mut wire);
+}
+
+#[test]
+fn apply_state_preserves_warning_only_selection_and_fatal_terminal_write() {
+    for fail_selection in [true, false] {
+        let mut wm = setup(None, None, None, true);
+        let mut wire = pipe_reader();
+        let subscriber = listener(if fail_selection { "cmd-select.sock" } else { "cmd-complete.sock" });
+        let service = std::thread::spawn(move || {
+            for fail in [fail_selection, !fail_selection] {
+                if fail { reject_write(&subscriber); }
+                else {
+                    let (mut socket, _) = subscriber.accept().unwrap();
+                    socket.set_read_timeout(Some(WAIT)).unwrap();
+                    let mut bytes = Vec::new();
+                    socket.read_to_end(&mut bytes).unwrap();
+                    let json: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert!(json.get("event").is_some());
+                }
+            }
+        });
+        // Drain the one successful legacy pipe frame while the producer writes.
+        let peer = std::thread::spawn(move || { let delivered = frame(&mut wire); no_next_frame(&mut wire); delivered });
+        let result = command(&mut wm);
+        service.join().unwrap();
+        let delivered = peer.join().unwrap();
+        assert_eq!(wm.focused_monitor().unwrap().focused_workspace_idx(), 1);
+        if fail_selection {
+            result.unwrap();
+            assert_eq!(delivered["event"]["ApplyState"], delivered["state"]);
+            assert_eq!(*EFFECTS.lock(), ["load", "load", "command-border", "transparency", "stackbar"]);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(delivered["event"], json!({"FocusWorkspaceNumber": 1}));
+            assert_eq!(*EFFECTS.lock(), ["load", "load"]);
+        }
+    }
+}
+
+#[test]
+fn event_owner_sends_enter_and_ordinary_but_left_is_terminal() {
+    let wm = Mutex::new(setup(Some(1), Some(2), Some(1), false));
+    let mut wire = pipe_reader();
+    dispatch_event(&wm, event());
+    let enter = frame(&mut wire);
+    let ordinary = frame(&mut wire);
+    assert_eq!(enter["event"], "EnteredAssociatedVirtualDesktop");
+    assert_eq!(enter["state"]["revision"], 0);
+    assert_eq!(ordinary["event"], json!({"Show": ["ObjectShow", {"hwnd": 13}]}));
+    assert_eq!(ordinary["state"]["revision"], 1);
+    assert_eq!(*EFFECTS.lock(), ["retile", "event-suffix", "event-border", "transparency", "stackbar"]);
+    *ACTUAL_DESKTOP.lock() = Some(vec![2]);
+    dispatch_event(&wm, event());
+    let left = frame(&mut wire);
+    assert_eq!(left["event"], "LeftAssociatedVirtualDesktop");
+    assert_eq!(left["state"], ordinary["state"]);
+    assert_eq!(&EFFECTS.lock()[5..], ["navigation", "destroy-borders"]);
+    assert!(ERRORS.lock().is_empty());
+    no_next_frame(&mut wire);
+}
+
+#[test]
+fn event_owner_preserves_first_stable_and_unknown_desktop_observations() {
+    for (previous, actual, expect_enter) in [
+        (None, Some(1), true),
+        (Some(1), Some(1), false),
+        (Some(2), None, false),
+    ] {
+        let wm = Mutex::new(setup(Some(1), previous, actual, false));
+        let mut wire = pipe_reader();
+        dispatch_event(&wm, event());
+        if expect_enter {
+            assert_eq!(frame(&mut wire)["event"], "EnteredAssociatedVirtualDesktop");
+        }
+        assert_eq!(frame(&mut wire)["event"], json!({"Show": ["ObjectShow", {"hwnd": 13}]}));
+        assert_eq!(CURRENT_VIRTUAL_DESKTOP.lock().clone(), actual.or(previous).map(|id| vec![id]));
+        assert!(ERRORS.lock().is_empty());
+        no_next_frame(&mut wire);
+    }
+}
+
+#[test]
+fn off_desktop_command_never_creates_a_completion() {
+    let mut wm = setup(Some(1), Some(2), Some(2), false);
+    let mut wire = pipe_reader();
+    command(&mut wm).unwrap();
+    assert_eq!(wm.focused_monitor().unwrap().focused_workspace_idx(), 0);
+    assert!(EFFECTS.lock().is_empty());
+    no_next_frame(&mut wire);
+}
+
+#[test]
+fn no_work_desktop_command_never_creates_a_completion() {
+    let mut wm = setup(None, None, None, false);
+    let mut wire = pipe_reader();
+    wm.process_command(SocketMessage::ToggleDesktop, std::io::sink()).unwrap();
+    assert!(EFFECTS.lock().is_empty());
+    no_next_frame(&mut wire);
+}
+
+#[test]
+fn event_owner_propagates_enter_and_terminal_write_errors() {
+    for fail_enter in [true, false] {
+        let wm = Mutex::new(setup(Some(1), Some(if fail_enter { 2 } else { 1 }), Some(1), true));
+        let listener = listener(if fail_enter { "enter.sock" } else { "event.sock" });
+        let service = std::thread::spawn(move || reject_write(&listener));
+        dispatch_event(&wm, event());
+        service.join().unwrap();
+        assert_eq!(ERRORS.lock().len(), 1);
+        assert_eq!(*EFFECTS.lock(), if fail_enter { ["retile"] } else { ["event-suffix"] });
+        assert_eq!(wm.lock().revision, u32::from(!fail_enter));
+    }
+}
+
+#[test]
+fn desktop_cache_readable_before_enter_delivery_finishes() {
+    let wm = Arc::new(Mutex::new(setup(Some(1), Some(2), Some(1), true)));
+    let listener = listener("blocked.sock");
+    let service = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut prefix = [0; 4096];
+        stream.read_exact(&mut prefix).unwrap();
+        (prefix, stream)
+    });
+    let producer = std::thread::spawn({ let wm = Arc::clone(&wm); move || dispatch_event(&wm, event()) });
+    let (prefix, stream) = service.join().unwrap();
+    assert!(wm.try_lock().is_none(), "this prerequisite must not unlock the WM turn");
+    assert_eq!(*EFFECTS.lock(), ["retile"]);
+    let observed = CURRENT_VIRTUAL_DESKTOP.try_lock().map(|snapshot| snapshot.clone());
+    stream.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(stream);
+    producer.join().unwrap();
+    assert!(prefix.starts_with(br#"{"event":"EnteredAssociatedVirtualDesktop""#));
+    assert_eq!(observed, Some(Some(vec![1])), "DESKTOP_CACHE_GUARD_HELD_DURING_EGRESS");
+    assert_eq!(*EFFECTS.lock(), ["retile"]);
+    assert_eq!(ERRORS.lock().len(), 1);
+}

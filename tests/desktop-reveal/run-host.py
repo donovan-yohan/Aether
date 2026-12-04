@@ -99,6 +99,11 @@ public_command = commands[commands.index("    pub fn process_command("):
                           commands.index("    /// Only for a rule whose source selection")]
 raw_start = commands.index("            SocketMessage::ToggleDesktop => {")
 raw_arm = commands[raw_start:commands.index("            SocketMessage::", raw_start + 1)]
+# This fixture ends at the desktop policy: its command facade does not
+# build a subscriber completion. Map only the extracted no-work result.
+if "fn prepare_command(" in commands:
+    assert raw_arm.count("return Ok(None);") == 1
+    raw_arm = raw_arm.replace("return Ok(None);", "return Ok(());", 1)
 fixture = fixture.replace("/* PUBLIC_COMMAND */", public_command).replace("/* RAW_TOGGLE_ARM */", raw_arm)
 events = (root / "process_event.rs").read_text(encoding="utf-8")
 settled_start = events.index("        if let WindowManagerEvent::DesktopRevealSettled")
