@@ -153,6 +153,32 @@ struct ModifierSource {
     ordinary_tile: Option<usize>,
 }
 
+struct DesktopEventPublication {
+    transition: VirtualDesktopNotification,
+    state: State,
+}
+
+impl DesktopEventPublication {
+    fn publish(self) -> eyre::Result<std::ops::ControlFlow<()>> {
+        notify_subscribers(
+            Notification {
+                event: NotificationEvent::VirtualDesktop(self.transition),
+                state: self.state,
+            },
+            true,
+        )?;
+
+        Ok(match self.transition {
+            VirtualDesktopNotification::LeftAssociatedVirtualDesktop => {
+                std::ops::ControlFlow::Break(())
+            }
+            VirtualDesktopNotification::EnteredAssociatedVirtualDesktop => {
+                std::ops::ControlFlow::Continue(())
+            }
+        })
+    }
+}
+
 type ResolvedObservation = (WindowManagerEvent, Option<(u32, u32)>, bool);
 
 impl WindowManager {
@@ -351,68 +377,10 @@ impl WindowManager {
             }
         }
 
-        let mut last_known_virtual_desktop_id = CURRENT_VIRTUAL_DESKTOP.lock();
-
-        if let Some(virtual_desktop_id) = &self.virtual_desktop_id {
-            let latest_virtual_desktop_id = current_virtual_desktop();
-            if let Some(id) = latest_virtual_desktop_id {
-                // if we are on the vd associated with komorebi
-                let should_retile = id == *virtual_desktop_id
-                    // and we came from a vd not associated with komorebi
-                    && (*last_known_virtual_desktop_id).clone().unwrap_or_default() != id;
-
-                *last_known_virtual_desktop_id = Some(id.clone());
-                if id != *virtual_desktop_id {
-                    crate::hypr::launch_workspace::navigation_changed();
-                    tracing::info!(
-                        "ignoring events and commands while not on virtual desktop {:?}",
-                        virtual_desktop_id
-                    );
-
-                    // TODO: when returning from another VD to the VD associated with komorebi
-                    // if borders are enabled, they will not be drawn again until the user interacts
-                    // with the workspace or forces a retile
-                    border_manager::destroy_all_borders()?;
-
-                    // to be consumed by integrating gui applications like bars to know
-                    // when to hide visual components which don't make sense when not on
-                    // komorebi's associated virtual desktop
-                    tracing::debug!(
-                        "notifying subscribers that we have left komorebi's associated virtual desktop"
-                    );
-                    notify_subscribers(
-                        Notification {
-                            event: NotificationEvent::VirtualDesktop(
-                                VirtualDesktopNotification::LeftAssociatedVirtualDesktop,
-                            ),
-                            state: self.as_ref().into(),
-                        },
-                        true,
-                    )?;
-
-                    return Ok(());
-                }
-
-                if should_retile {
-                    self.retile_all(true)?;
-
-                    // to be consumed by integrating gui applications like bars to know
-                    // when to show visual components associated with komorebi's virtual
-                    // desktop
-                    tracing::debug!(
-                        "notifying subscribers that we are back on komorebi's associated virtual desktop"
-                    );
-                    notify_subscribers(
-                        Notification {
-                            event: NotificationEvent::VirtualDesktop(
-                                VirtualDesktopNotification::EnteredAssociatedVirtualDesktop,
-                            ),
-                            state: self.as_ref().into(),
-                        },
-                        true,
-                    )?;
-                }
-            }
+        if let Some(publication) = self.prepare_event_desktop_publication()?
+            && publication.publish()?.is_break()
+        {
+            return Ok(());
         }
 
         if matches!(event, WindowManagerEvent::Show(_, _) | WindowManagerEvent::Manage(_) | WindowManagerEvent::Uncloak(_, _))
@@ -1323,6 +1291,53 @@ impl WindowManager {
         }
 
         Ok(())
+    }
+
+    fn prepare_event_desktop_publication(&mut self) -> eyre::Result<Option<DesktopEventPublication>> {
+        let Some(associated) = self.virtual_desktop_id.as_ref() else {
+            return Ok(None);
+        };
+        let Some(actual) = current_virtual_desktop() else {
+            return Ok(None);
+        };
+        let is_associated = &actual == associated;
+        let changed = {
+            // Only the cached observation belongs to this lock. The caller
+            // still owns the WM turn across notification and continuation.
+            let mut last = CURRENT_VIRTUAL_DESKTOP.lock();
+            // An unobserved desktop used the empty ID on the existing path.
+            let changed = last.as_deref().unwrap_or_default() != actual.as_slice();
+            *last = Some(actual);
+            changed
+        };
+
+        let transition = if !is_associated {
+            crate::hypr::launch_workspace::navigation_changed();
+            tracing::info!(
+                "ignoring events and commands while not on virtual desktop {:?}",
+                associated
+            );
+            // Tell integrations to hide associated-desktop UI. Preserve the
+            // existing border teardown and its failure before publication.
+            border_manager::destroy_all_borders()?;
+            tracing::debug!(
+                "notifying subscribers that we have left komorebi's associated virtual desktop"
+            );
+            VirtualDesktopNotification::LeftAssociatedVirtualDesktop
+        } else if changed {
+            self.retile_all(true)?;
+            tracing::debug!(
+                "notifying subscribers that we are back on komorebi's associated virtual desktop"
+            );
+            VirtualDesktopNotification::EnteredAssociatedVirtualDesktop
+        } else {
+            return Ok(None);
+        };
+
+        Ok(Some(DesktopEventPublication {
+            transition,
+            state: self.as_ref().into(),
+        }))
     }
 
     fn reconcile_first_launcher_foreground(

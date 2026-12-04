@@ -589,8 +589,7 @@ fn canvas_leave_inner(wm: &Arc<Mutex<WindowManager>>, go_back: bool, visit: Opti
 
 /// tells the shells (IPC) that the canvas came or went: its windows are listed on the canvas workspace while shown
 fn canvas_announce(wm: &Arc<Mutex<WindowManager>>) {
-    let state: crate::State = (&*wm.lock()).into();
-    super::ipc::on_state(&state);
+    super::ipc::announce_canvas(wm);
 }
 
 fn canvas_release(hwnd: isize) {

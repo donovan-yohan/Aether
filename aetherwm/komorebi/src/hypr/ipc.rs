@@ -637,8 +637,16 @@ fn broadcast(lines: &[String]) {
     if lines.is_empty() {
         return;
     }
-    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    let _delivery = EVENT_DELIVERY.lock();
+    let text = encode_events(lines);
+    let delivery = EVENT_DELIVERY.lock();
+    deliver_events(&text, &delivery);
+}
+
+fn encode_events(lines: &[String]) -> String {
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+fn deliver_events(text: &str, _delivery: &parking_lot::MutexGuard<'_, ()>) {
     let listeners = LISTENERS.lock().clone();
     for listener in listeners {
         if !write_all(HANDLE(listener.0 as _), text.as_bytes()) {
@@ -678,7 +686,15 @@ pub fn on_state(state: &State) {
     }
     let model = Model::from_wm_state(state);
     let mut last = LAST.lock();
-    if let Some(old) = last.as_ref() {
+    observe_model(last.as_ref(), &model);
+    let events = last.as_ref().map(|old| events_between(old, &model)).unwrap_or_default();
+    *last = Some(model);
+    drop(last);
+    broadcast(&events);
+}
+
+fn observe_model(old: Option<&Model>, model: &Model) {
+    if let Some(old) = old {
         for client in &model.clients {
             if !old.clients.iter().any(|c| c.hwnd == client.hwnd) {
                 super::rules::window_opened(client.hwnd as isize);
@@ -692,19 +708,59 @@ pub fn on_state(state: &State) {
         super::rules::workspace_shown(workspace_id(m, w), empty);
         super::special::canvas_workspace_shown(m, w);
     }
-    let events = last.as_ref().map(|old| events_between(old, &model)).unwrap_or_default();
-    *last = Some(model);
-    drop(last);
-    broadcast(&events);
+}
+
+// Other state publishers already keep WM from capture through broadcast.
+// Canvas drops WM before writing, so it must reserve the same writer at
+// commit, or a later WM turn can overtake it (or an old snapshot can replay).
+pub(super) fn announce_canvas(wm: &Mutex<WindowManager>) {
+    loop {
+        let manager = wm.lock();
+        if !STARTED.load(Ordering::SeqCst) {
+            return;
+        }
+        let model = Model::from_wm_state(&State::from(&*manager));
+        let mut last = LAST.lock();
+        let events = last.as_ref().map(|old| events_between(old, &model)).unwrap_or_default();
+        let delivery = if events.is_empty() {
+            None
+        } else if let Some(delivery) = EVENT_DELIVERY.try_lock() {
+            Some(delivery)
+        } else {
+            // Never wait for the writer with WM or LAST held. This projection
+            // was not admitted: neither hooks nor LAST advance on this attempt.
+            drop(last);
+            drop(manager);
+            drop(EVENT_DELIVERY.lock());
+            continue;
+        };
+
+        observe_model(last.as_ref(), &model);
+        *last = Some(model);
+        drop(last);
+        drop(manager);
+        if let Some(delivery) = delivery {
+            deliver_events(&encode_events(&events), &delivery);
+        }
+        return;
+    }
 }
 
 pub fn start(wm: Arc<Mutex<WindowManager>>) {
-    if STARTED.swap(true, Ordering::SeqCst) {
+    if STARTED.load(Ordering::SeqCst) {
         return;
     }
-    super::launch_workspace::observe_wm(&wm.lock());
-    *WM.lock() = Some(wm);
-    *LAST.lock() = Some(current_model());
+    {
+        let manager = wm.lock();
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        super::launch_workspace::observe_wm(&manager);
+        // The initial LAST seed is also a WM-owned observation; no request
+        // listener has started yet, and no writer is acquired to seed it.
+        *LAST.lock() = Some(Model::from_wm_state(&State::from(&*manager)));
+        *WM.lock() = Some(Arc::clone(&wm));
+    }
     let dir = socket_dir();
     tracing::info!("hypr ipc: listening on {dir}/.socket.sock and .socket2.sock (named pipes)");
     serve(pipe_name(&format!("{dir}/.socket.sock")), on_request_client);
