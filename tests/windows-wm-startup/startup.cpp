@@ -94,5 +94,9 @@ int main(int argc, char** argv) {
 	expect(reconcileWm(false, true, false, true, true, true, true) == Handoff::Wait, "a later match cannot undo cancellation");
 	expect(reconcileWm(false, false, true, false, false, false, false) == Handoff::Retire, "unclaimed early child expires");
 	expect(reconcileWm(true, true, true, true, true, true, true) == Handoff::FallBack, "exact exit authorizes fallback even with a stale ready event");
+	using qs::windows::startup::waitForProvisionalOwner;
+	expect(waitForProvisionalOwner(false, false), "replacement shell waits through old child restoration");
+	expect(!waitForProvisionalOwner(false, true), "replacement shell may launch after exact child exit");
+	expect(!waitForProvisionalOwner(true, false), "replacement can attach to a surviving accepted WM");
 	return 0;
 }

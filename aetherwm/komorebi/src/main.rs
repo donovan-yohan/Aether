@@ -206,6 +206,7 @@ struct Opts {
 fn main() -> eyre::Result<()> {
     let opts: Opts = Opts::parse();
     let early = opts.early_shell.as_deref().map(komorebi::early_shell::EarlyShell::open).transpose()?;
+    let _provisional_lifetime = early.as_ref().map(komorebi::early_shell::EarlyShell::process_marker);
     // Legacy startup scripts have no deferred-delivery contract. A normal
     // settings-driven launch will run them in the usual order instead.
     if early.is_some() && (opts.await_configuration || opts.config.is_some() || opts.niri

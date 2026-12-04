@@ -163,8 +163,13 @@ private:
 	void runKomorebic(const QStringList& args) const;
 	struct EarlyWm;
 	std::unique_ptr<EarlyWm> earlyWm;
+	struct ProvisionalIncumbent;
+	std::unique_ptr<ProvisionalIncumbent> retiringWm;
+	bool provisionalWmPending();
 	void reconcileEarlyWm();
 	void applyKomorebi(const QString& dir, const QString& whkd, bool adoptingEarly);
+	bool waitingForProvisional = false;
+	QString deferredWmDirectory, deferredWhkd;
 	bool ext = false;
 	bool komorebiHyprland = false;
 	bool komorebiHyprlandAlt = false;

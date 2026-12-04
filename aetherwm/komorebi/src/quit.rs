@@ -34,6 +34,7 @@ static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
 static REQUESTED: Condvar = Condvar::new();
 static CLOSING: AtomicBool = AtomicBool::new(false);
 static FINAL_VISIBILITY: AtomicBool = AtomicBool::new(false);
+static RETRY_PROVISIONAL: AtomicBool = AtomicBool::new(false);
 
 pub fn request(request: Request) {
     let mut active = REQUEST.lock().unwrap();
@@ -49,18 +50,27 @@ pub(crate) fn requested() -> bool {
 }
 
 pub fn wait() -> Request {
-    REQUESTED
+    let request = REQUESTED
         .wait_while(REQUEST.lock().unwrap(), |request| request.is_none())
         .unwrap()
-        .unwrap()
+        .unwrap();
+    if RETRY_PROVISIONAL.swap(false, Ordering::AcqRel) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    request
 }
 
 // Only the main-thread quit owner may reopen ingress, under the WM lock, and
-// only after every selected native receipt returned. No automatic retry.
+// only after every selected native receipt returned. Ordinary quit requires
+// an explicit retry; a rejected provisional child cannot be adopted again.
 pub(crate) fn resume_after_failed_restore() {
     let mut request = REQUEST.lock().unwrap();
-    *request = None;
     FINAL_VISIBILITY.store(false, Ordering::Release);
+    if *request == Some(Request::EarlyShellCancelled) {
+        RETRY_PROVISIONAL.store(true, Ordering::Release);
+        return;
+    }
+    *request = None;
     CLOSING.store(false, Ordering::Release);
 }
 
@@ -77,7 +87,10 @@ pub(crate) fn final_visibility() -> bool {
 #[cfg(test)]
 #[allow(dead_code)] // The source-extracted host fixture models independent process runs.
 pub(crate) fn reset_final_visibility_for_fixture() {
+    *REQUEST.lock().unwrap() = None;
+    CLOSING.store(false, Ordering::Release);
     FINAL_VISIBILITY.store(false, Ordering::Release);
+    RETRY_PROVISIONAL.store(false, Ordering::Release);
 }
 
 enum Receipt {

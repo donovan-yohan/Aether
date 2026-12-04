@@ -28,6 +28,10 @@ constexpr Handoff reconcileWm(bool exited, bool retiring, bool expired, bool req
 	return requested && matches && shell && child ? Handoff::Adopt : Handoff::Wait;
 }
 
+// A replacement shell waits for restoration by the pinned incumbent, not a
+// momentary basename census. Acceptance is the surviving-incumbent case.
+constexpr bool waitForProvisionalOwner(bool accepted, bool exited) { return !accepted && !exited; }
+
 // Only the bundled AetherWM is eligible for the fast path. Other integrations
 // and incomplete or invalid saves continue through the shell's normal loader.
 inline std::optional<WmStartup> readWmStartup(const QByteArray& bytes, const QString& installedDirectory) {
