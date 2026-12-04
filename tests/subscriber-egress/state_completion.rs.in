@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::str::FromStr;
+use std::sync::{Arc, LazyLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 extern crate self as tracing;
@@ -22,6 +24,11 @@ static EFFECTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 static CURRENT_VIRTUAL_DESKTOP: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static ACTUAL_DESKTOP: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static LAST_WORKSPACE_FOCUS: Mutex<Option<Instant>> = Mutex::new(None);
+static CANVAS_CUT: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+static WORKSPACE_OBSERVED: AtomicU64 = AtomicU64::new(0);
+static STOP_ACCEPTED: AtomicBool = AtomicBool::new(false);
+
+/*COMMAND_INGRESS*/
 
 #[derive(Clone, Serialize)]
 struct Ring<T> { elements: Vec<T>, focused: usize }
@@ -31,6 +38,7 @@ impl<T> Ring<T> {
 }
 #[derive(Clone, Serialize)]
 struct Workspace {
+    name: &'static str,
     #[serde(skip)] maximized_window: Option<Window>,
     #[serde(skip)] monocle_container: Option<Container>,
     #[serde(skip)] layout_source: hypr::display_layout::WorkspaceLayoutSource,
@@ -58,6 +66,7 @@ impl Monitor {
     fn workspaces(&self) -> &[Workspace] { self.workspaces.elements() }
     fn workspaces_mut(&mut self) -> &mut Vec<Workspace> { &mut self.workspaces.elements }
     fn fits_numbered_workspaces(&self) -> bool { true }
+    fn shows_numbered_workspace(&self, _: usize, _: usize) -> bool { true }
     fn fresh_workspace(&self) -> Workspace { self.workspaces()[0].clone() }
     fn install_display_layout_default(&mut self, _: Option<()>) { unreachable!() }
     fn focus_workspace(&mut self, idx: usize) -> eyre::Result<()> {
@@ -74,7 +83,7 @@ impl Monitor {
 }
 struct WindowManager {
     monitors: Ring<Monitor>, work_area_offset: (), mouse_follows_focus: bool,
-    virtual_desktop_id: Option<Vec<u8>>, pad: Arc<str>, revision: u32,
+    virtual_desktop_id: Option<Vec<u8>>, pad: Arc<str>, revision: u32, is_paused: bool,
 }
 impl AsRef<WindowManager> for WindowManager { fn as_ref(&self) -> &Self { self } }
 /*COMMAND_TYPES*/
@@ -106,19 +115,35 @@ impl WindowManager {
 /*DISPATCH*/
 
 #[derive(Clone, Serialize)]
-struct State { monitors: Ring<Monitor>, pad: String, revision: u32 }
+struct State {
+    monitors: Ring<Monitor>, pad: String, revision: u32,
+}
 impl From<&WindowManager> for State {
     fn from(wm: &WindowManager) -> Self {
         Self { monitors: wm.monitors.clone(), pad: wm.pad.to_string(), revision: wm.revision }
     }
 }
+mod state { pub(super) use crate::State; }
 impl State {
     fn has_been_modified(&self, wm: &WindowManager) -> bool {
         self.revision != wm.revision || self.monitors.elements[0].workspaces.focused != wm.focused_monitor().unwrap().focused_workspace_idx()
     }
 }
 #[derive(Clone, Copy, Serialize)] struct Window { hwnd: isize }
-impl Window { fn exe(&self) -> Result<(), ()> { Ok(()) } }
+impl Window {
+    fn from(hwnd: isize) -> Self { Self { hwnd } }
+    fn exe(&self) -> Result<String, ()> { Ok("fixture.exe".into()) }
+}
+mod windows_api {
+    pub struct WindowsApi;
+    pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+    impl WindowsApi {
+        pub fn window_rect(_: isize) -> Result<Rect, ()> { unreachable!() }
+        pub fn window_text_w(_: isize) -> Result<String, ()> { unreachable!() }
+        pub fn foreground_window() -> Result<isize, ()> { Err(()) }
+        pub fn window_thread_process_id(_: isize) -> (u32, u32) { unreachable!() }
+    }
+}
 #[derive(Clone, Copy, Serialize)] enum WinEvent { ObjectNameChange, ObjectShow }
 #[derive(Clone, Copy, Serialize)] enum WindowManagerEvent { TitleUpdate(WinEvent, Window), Show(WinEvent, Window), Uncloak(WinEvent, Window) }
 impl WindowManagerEvent {
@@ -127,20 +152,99 @@ impl WindowManagerEvent {
     fn hwnd(self) -> isize { self.window().hwnd }
 }
 #[derive(Clone, Serialize)]
-enum SocketMessage { ApplyState(State), FocusWorkspaceNumber(usize), AddSubscriberSocket(u8), AddSubscriberSocketWithOptions(u8, u8), Theme(u8), ReloadStaticConfiguration(u8), ToggleDesktop }
+enum SocketMessage {
+    ApplyState(State), FocusWorkspaceNumber(usize), FocusWorkspaceNumbers(u8), FocusMonitorWorkspaceNumber(u8, u8), FocusNamedWorkspace(String),
+    AddSubscriberSocket(u8), AddSubscriberSocketWithOptions(u8, u8), Theme(u8), ReloadStaticConfiguration(u8), ToggleDesktop,
+    State, GlobalState, Query(u8), TogglePause, Stop,
+}
+impl FromStr for SocketMessage {
+    type Err = eyre::Report;
+    fn from_str(line: &str) -> Result<Self, Self::Err> {
+        match serde_json::from_str::<String>(line)?.as_str() {
+            "Stop" => Ok(Self::Stop),
+            _ => eyre::bail!("only Stop enters the UDS fixture"),
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, Serialize)] enum VirtualDesktopNotification { LeftAssociatedVirtualDesktop, EnteredAssociatedVirtualDesktop }
 #[derive(Serialize)]
 #[serde(untagged)]
 enum NotificationEvent { Socket(SocketMessage), WindowManager(WindowManagerEvent), VirtualDesktop(VirtualDesktopNotification) }
 #[derive(Serialize)] struct Notification { event: NotificationEvent, state: State }
 mod hypr {
-    pub mod ipc { pub fn on_state(_: &super::super::State) {} }
-    pub mod launch_workspace { pub fn navigation_changed() { super::EFFECTS.lock().push("navigation"); } }
+    pub mod ipc {
+        use super::super::*;
+        /*HYPR_MODEL*/
+        /*HYPR_REGISTRY*/
+        /*HYPR_PRODUCER*/
+        /*HYPR_START*/
+        static HANDLES: Mutex<BTreeMap<isize, Arc<UnixStream>>> = Mutex::new(BTreeMap::new());
+        static WRITING: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+        #[allow(non_snake_case)] fn HANDLE(raw: isize) -> isize { raw }
+        fn write_all(raw: isize, bytes: &[u8]) -> bool {
+            let pipe = Arc::clone(&HANDLES.lock()[&raw]);
+            if let Some(entered) = WRITING.lock().take() { let _ = entered.send(()); }
+            (&*pipe).write_all(bytes).is_ok()
+        }
+        fn close(raw: isize) { HANDLES.lock().remove(&raw); }
+        pub(crate) fn listen(pipe: UnixStream, entered: mpsc::Sender<()>) {
+            *WRITING.lock() = Some(entered);
+            assert!(HANDLES.lock().insert(101, Arc::new(pipe)).is_none());
+            on_event_client(101);
+        }
+        pub(crate) fn reset() {
+            LISTENERS.lock().clear();
+            *WM.lock() = None;
+            *LAST.lock() = None;
+            STARTED.store(false, Ordering::SeqCst);
+        }
+        fn socket_dir() -> String { "fixture".into() }
+        fn pipe_name(_: &str) -> Vec<u16> { vec![] }
+        fn serve(_: Vec<u16>, _: fn(isize)) {}
+        fn on_request_client(_: isize) { unreachable!() }
+        pub(crate) fn model_slot() -> usize { current_model().monitors[0].focused_workspace }
+        pub(crate) fn published_slot() -> usize { LAST.lock().as_ref().unwrap().monitors[0].focused_workspace }
+    }
+    mod special {
+        use super::super::*;
+        /*CANVAS*/
+        pub fn canvas_snapshot() -> (Vec<isize>, Option<(usize, usize)>) {
+            let cut = CANVAS_CUT.lock().take();
+            if let Some((reached, release)) = cut {
+                reached.send(()).unwrap();
+                release.recv_timeout(WAIT).unwrap();
+            }
+            (vec![], None)
+        }
+        pub fn canvas_workspace_shown(_: usize, _: usize) {}
+    }
+    pub(crate) fn canvas(wm: &std::sync::Arc<parking_lot::Mutex<super::WindowManager>>) { special::canvas_announce(wm); }
+    pub(crate) fn unchanged_reload(wm: &parking_lot::Mutex<super::WindowManager>) {
+        let manager = wm.lock();
+        let (changed, numbered) = (false, true);
+        /*RELOAD_NOTIFY*/
+    }
+    mod rules {
+        pub fn window_opened(_: isize) {}
+        pub fn workspace_shown(_: i64, _: bool) { super::super::WORKSPACE_OBSERVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    }
+    mod looks { pub fn window_opened(_: isize) {} }
+    pub mod launch_workspace {
+        pub fn navigation_changed() { super::EFFECTS.lock().push("navigation"); }
+        pub fn observe_wm(_: &super::super::WindowManager) {}
+    }
     pub mod display_layout { #[derive(Clone)] pub enum WorkspaceLayoutSource { Inherit, Explicit } }
     pub(super) use super::EFFECTS;
     pub fn numbered_workspaces() -> bool { false }
 }
-mod quit { pub fn requested() -> bool { false } }
+mod quit {
+    pub enum Request { Stop { ignore_restore: bool } }
+    pub fn requested() -> bool { false }
+    pub fn request(request: Request) {
+        assert!(matches!(request, Request::Stop { ignore_restore: false }));
+        super::STOP_ACCEPTED.store(true, super::Ordering::SeqCst);
+    }
+}
 mod border_manager {
     pub fn send_notification(hwnd: Option<isize>) { super::EFFECTS.lock().push(if hwnd.is_some() { "event-border" } else { "command-border" }); }
     pub fn send_force_update() { panic!("not a force case") }
@@ -157,6 +261,9 @@ static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| std::env::current_dir().un
 /*LEGACY*/
 
 fn setup(desktop: Option<u8>, previous: Option<u8>, actual: Option<u8>, large: bool) -> WindowManager {
+    hypr::ipc::reset();
+    WORKSPACE_OBSERVED.store(0, Ordering::SeqCst);
+    STOP_ACCEPTED.store(false, Ordering::SeqCst);
     *ACTUAL_DESKTOP.lock() = actual.map(|id| vec![id]);
     *CURRENT_VIRTUAL_DESKTOP.lock() = previous.map(|id| vec![id]);
     ERRORS.lock().clear();
@@ -164,15 +271,15 @@ fn setup(desktop: Option<u8>, previous: Option<u8>, actual: Option<u8>, large: b
     SUBSCRIPTION_SOCKETS.lock().clear();
     SUBSCRIPTION_SOCKET_OPTIONS.lock().clear();
     SUBSCRIPTION_PIPES.lock().clear();
-    let slot = Workspace { maximized_window: None, monocle_container: None,
+    let slot = Workspace { name: "initial", maximized_window: None, monocle_container: None,
         layout_source: hypr::display_layout::WorkspaceLayoutSource::Inherit,
         container_padding: (), workspace_padding: (), layout_options: (), layout: (), layout_base: None,
         preserve_layout_base: false, layout_flip: (), layout_rules: vec![], layout_options_rules: vec![],
         layout_defaults_cache: vec![] };
     WindowManager { monitors: Ring { elements: vec![Monitor { display_layout_default: None,
-        workspaces: Ring { elements: vec![slot.clone(), slot], focused: 0 } }], focused: 0 },
+        workspaces: Ring { elements: vec![slot.clone(), Workspace { name: "A", ..slot.clone() }, Workspace { name: "B", ..slot }], focused: 0 } }], focused: 0 },
         work_area_offset: (), mouse_follows_focus: false, virtual_desktop_id: desktop.map(|id| vec![id]),
-        pad: if large { "x".repeat(2 * 1024 * 1024).into() } else { "".into() }, revision: 0 }
+        pad: if large { "x".repeat(2 * 1024 * 1024).into() } else { "".into() }, revision: 0, is_paused: false }
 }
 fn event() -> WindowManagerEvent { WindowManagerEvent::Show(WinEvent::ObjectShow, Window { hwnd: 13 }) }
 fn command(wm: &mut WindowManager) -> eyre::Result<()> {
@@ -227,7 +334,9 @@ fn apply_state_publishes_selection_then_exact_completion() {
 #[test]
 fn apply_state_preserves_warning_only_selection_and_fatal_terminal_write() {
     for fail_selection in [true, false] {
-        let mut wm = setup(None, None, None, true);
+        let wm = Arc::new(Mutex::new(setup(None, None, None, true)));
+        let mut supplied = State::from(&*wm.lock());
+        supplied.monitors.elements[0].workspaces.focused = 1;
         let mut wire = pipe_reader();
         let subscriber = listener(if fail_selection { "cmd-select.sock" } else { "cmd-complete.sock" });
         let service = std::thread::spawn(move || {
@@ -245,10 +354,10 @@ fn apply_state_preserves_warning_only_selection_and_fatal_terminal_write() {
         });
         // Drain the one successful legacy pipe frame while the producer writes.
         let peer = std::thread::spawn(move || { let delivered = frame(&mut wire); no_next_frame(&mut wire); delivered });
-        let result = command(&mut wm);
+        let result = run_command(&wm, SocketMessage::ApplyState(supplied));
         service.join().unwrap();
         let delivered = peer.join().unwrap();
-        assert_eq!(wm.focused_monitor().unwrap().focused_workspace_idx(), 1);
+        assert_eq!(wm.lock().focused_monitor().unwrap().focused_workspace_idx(), 1);
         if fail_selection {
             result.unwrap();
             assert_eq!(delivered["event"]["ApplyState"], delivered["state"]);
@@ -359,4 +468,250 @@ fn desktop_cache_readable_before_enter_delivery_finishes() {
     assert_eq!(observed, Some(Some(vec![1])), "DESKTOP_CACHE_GUARD_HELD_DURING_EGRESS");
     assert_eq!(*EFFECTS.lock(), ["retile"]);
     assert_eq!(ERRORS.lock().len(), 1);
+}
+
+fn started() -> (Arc<Mutex<WindowManager>>, SocketMessage) {
+    let wm = Arc::new(Mutex::new(setup(Some(1), Some(2), Some(1), false)));
+    let mut state = State::from(&*wm.lock());
+    state.monitors.elements[0].workspaces.focused = 2;
+    hypr::ipc::start(Arc::clone(&wm));
+    (wm, SocketMessage::ApplyState(state))
+}
+
+fn hypr_peer(full: bool) -> (BufReader<UnixStream>, usize, mpsc::Receiver<()>) {
+    let (mut tx, rx) = UnixStream::pair().unwrap();
+    let mut filled = 0;
+    if full {
+        tx.set_nonblocking(true).unwrap();
+        loop {
+            match tx.write(&[b'X'; 4096]) {
+                Ok(n) if n > 0 => filled += n,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                other => panic!("saturating Hypr transport: {other:?}"),
+            }
+            assert!(filled < 8 * 1024 * 1024);
+        }
+        assert!(filled > 0);
+        tx.set_nonblocking(false).unwrap();
+    }
+    tx.set_write_timeout(Some(WAIT)).unwrap();
+    rx.set_read_timeout(Some(WAIT)).unwrap();
+    let (entered, observed) = mpsc::channel();
+    hypr::ipc::listen(tx, entered);
+    (BufReader::new(rx), filled, observed)
+}
+
+fn drain_hypr(peer: &mut BufReader<UnixStream>, filled: usize) {
+    let mut prefix = vec![0; filled];
+    peer.read_exact(&mut prefix).unwrap();
+    assert!(prefix.iter().all(|byte| *byte == b'X'));
+}
+
+fn workspace_lines(peer: BufReader<UnixStream>) -> Vec<String> {
+    hypr::ipc::reset();
+    peer.lines().map(Result::unwrap)
+        .filter_map(|line| line.strip_prefix("workspace>>").map(str::to_owned)).collect()
+}
+
+#[test]
+fn held_canvas_write_leaves_the_live_wm_read_available() {
+    let (wm, _) = started();
+    let (mut wire, filled, writing) = hypr_peer(true);
+    wm.lock().monitors.elements[0].workspaces.focused = 1;
+    let canvas = std::thread::spawn(move || hypr::canvas(&wm));
+    writing.recv_timeout(WAIT).unwrap();
+    let (read, model) = mpsc::channel();
+    let observer = std::thread::spawn(move || read.send(hypr::ipc::model_slot()).unwrap());
+    let before_drain = model.recv_timeout(Duration::from_millis(400)).ok();
+    drain_hypr(&mut wire, filled);
+    canvas.join().unwrap();
+    observer.join().unwrap();
+    assert_eq!(workspace_lines(wire), ["A"]);
+    assert_eq!(before_drain, Some(1), "CANVAS_WRITE_HELD_WM");
+}
+
+#[test]
+fn ordinary_state_committed_during_canvas_write_follows_it_on_the_wire() {
+    let (wm, message) = started();
+    let (mut wire, filled, writing) = hypr_peer(true);
+    let mut legacy = pipe_reader();
+    wm.lock().monitors.elements[0].workspaces.focused = 1;
+    let canvas = std::thread::spawn({ let wm = Arc::clone(&wm); move || hypr::canvas(&wm) });
+    writing.recv_timeout(WAIT).unwrap();
+    let ordinary = std::thread::spawn({ let wm = Arc::clone(&wm); move || run_command(&wm, message).unwrap() });
+
+    // The normal producer still commits under WM before awaiting Hypr. That
+    // must not displace the already admitted Canvas frame in the writer.
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline && hypr::ipc::published_slot() != 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let last_during_canvas = hypr::ipc::published_slot();
+    drain_hypr(&mut wire, filled);
+    canvas.join().unwrap();
+    ordinary.join().unwrap();
+    let selection = frame(&mut legacy);
+    let completion = frame(&mut legacy);
+    assert_eq!(selection["event"], json!({"FocusWorkspaceNumber": 2}));
+    assert_eq!(completion["event"]["ApplyState"], completion["state"]);
+    assert_eq!(workspace_lines(wire), ["A", "B"]);
+    assert_eq!(last_during_canvas, 2);
+}
+
+#[test]
+fn canvas_discarded_attempt_does_not_commit_and_resamples_after_wait() {
+    let (wm, _) = started();
+    let (mut wire, filled, writing) = hypr_peer(true);
+    let direct = std::thread::spawn(|| hypr::ipc::aether_event("hold-window"));
+    writing.recv_timeout(WAIT).unwrap();
+    wm.lock().monitors.elements[0].workspaces.focused = 1;
+    let (reached, at_projection) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *CANVAS_CUT.lock() = Some((reached, resume));
+    let canvas = std::thread::spawn({ let wm = Arc::clone(&wm); move || hypr::canvas(&wm) });
+    at_projection.recv_timeout(WAIT).unwrap();
+    release.send(()).unwrap();
+
+    // Give this released projection a chance to attempt the held writer.
+    // No delivery or state commit may occur before that writer is free.
+    let until = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < until && WORKSPACE_OBSERVED.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let last_before = hypr::ipc::published_slot();
+    let callbacks_before = WORKSPACE_OBSERVED.load(Ordering::SeqCst);
+    let changed = wm.try_lock_for(Duration::from_millis(350)).map(|mut manager| {
+        manager.monitors.elements[0].workspaces.focused = 2;
+    }).is_some();
+    drain_hypr(&mut wire, filled);
+    direct.join().unwrap();
+    canvas.join().unwrap();
+    let last_after = hypr::ipc::published_slot();
+    let callbacks_after = WORKSPACE_OBSERVED.load(Ordering::SeqCst);
+    let workspaces = workspace_lines(wire);
+    assert_eq!((last_before, callbacks_before, changed, last_after, callbacks_after, workspaces),
+               (0, 0, true, 2, 1, vec!["B".into()]), "CANVAS_RETAINED_UNADMITTED_PROJECTION");
+}
+
+fn uds_stop(wm: Arc<Mutex<WindowManager>>) -> (std::thread::JoinHandle<()>, mpsc::Receiver<()>) {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client.write_all(b"\"Stop\"\n").unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    let (done, finished) = mpsc::channel();
+    let worker = std::thread::spawn(move || { read_commands_uds(&wm, server).unwrap(); done.send(()).unwrap(); });
+    (worker, finished)
+}
+
+#[test]
+fn empty_reload_canvas_and_uds_stop_do_not_wait_for_direct_hypr() {
+    let (wm, _) = started();
+    let (mut wire, filled, writing) = hypr_peer(true);
+    let direct = std::thread::spawn(|| hypr::ipc::submap_changed(Some("ordinary")));
+    writing.recv_timeout(WAIT).unwrap();
+    let (done, finished) = mpsc::channel();
+    let empty = std::thread::spawn({ let wm = Arc::clone(&wm); move || {
+        hypr::unchanged_reload(&wm);
+        hypr::canvas(&wm);
+        done.send(()).unwrap();
+    }});
+    let empty_finished = finished.recv_timeout(Duration::from_millis(400)).is_ok();
+    let (stop, finished) = uds_stop(Arc::clone(&wm));
+    let stop_finished = finished.recv_timeout(Duration::from_millis(500)).is_ok();
+    let accepted = STOP_ACCEPTED.swap(false, Ordering::SeqCst);
+
+    // Existing timed WM admission is still bounded if someone else holds WM.
+    // Skip this subcase only for an earlier observed failure, avoiding a hang
+    // when running an intentionally broken variant that takes WM on egress.
+    let bounded = if empty_finished && stop_finished {
+        let manager = wm.lock();
+        let (contended, finished) = uds_stop(Arc::clone(&wm));
+        let settled = finished.recv_timeout(Duration::from_millis(1500)).is_ok();
+        let refused = !STOP_ACCEPTED.load(Ordering::SeqCst);
+        drop(manager);
+        contended.join().unwrap();
+        settled && refused
+    } else { false };
+
+    drain_hypr(&mut wire, filled);
+    direct.join().unwrap();
+    empty.join().unwrap();
+    stop.join().unwrap();
+    let mut line = String::new();
+    wire.read_line(&mut line).unwrap();
+    assert_eq!(line, "submap>>ordinary\n");
+    no_next_frame(&mut wire);
+    assert_eq!(WORKSPACE_OBSERVED.load(Ordering::SeqCst), 2);
+    assert_eq!((empty_finished, stop_finished, accepted, bounded), (true, true, true, true), "DIRECT_BACKPRESSURE_BLOCKED_EMPTY_OR_STOP");
+}
+
+#[test]
+fn delayed_canvas_never_overwrites_a_newer_apply_state() {
+    let (wm, message) = started();
+    let (wire, _, _) = hypr_peer(false);
+    wm.lock().monitors.elements[0].workspaces.focused = 1;
+    let (reached, at_projection) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *CANVAS_CUT.lock() = Some((reached, resume));
+    let canvas = std::thread::spawn({ let wm = Arc::clone(&wm); move || hypr::canvas(&wm) });
+    at_projection.recv_timeout(WAIT).unwrap();
+
+    // Stop Canvas at a native projection leaf, not in the sequencer. On the
+    // predecessor, ApplyState overtakes this already captured Canvas state.
+    let (done, outcome) = mpsc::channel();
+    let command = std::thread::spawn({ let wm = Arc::clone(&wm); move || done.send(run_command(&wm, message)).unwrap() });
+    let before_release = outcome.recv_timeout(Duration::from_millis(300));
+    release.send(()).unwrap();
+    canvas.join().unwrap();
+    let overtook = before_release.is_ok();
+    before_release.unwrap_or_else(|_| outcome.recv_timeout(WAIT).unwrap()).unwrap();
+    command.join().unwrap();
+    let published = hypr::ipc::published_slot();
+    let model = hypr::ipc::model_slot();
+    let wire = workspace_lines(wire);
+    assert_eq!((wire, published, model, overtook), (vec!["A".into(), "B".into()], 2, 2, false), "CANVAS_REPLAYED_OLDER_WM_STATE");
+}
+
+#[test]
+fn direct_hypr_still_bypasses_blocked_legacy_delivery() {
+    let wm = Arc::new(Mutex::new(setup(Some(1), Some(1), Some(1), true)));
+    hypr::ipc::start(Arc::clone(&wm));
+    let (mut wire, _, _) = hypr_peer(false);
+    let listener = listener("one-owner.sock");
+    let event = std::thread::spawn(move || dispatch_event(&wm, event()));
+    let (mut old, _) = listener.accept().unwrap();
+    old.set_read_timeout(Some(WAIT)).unwrap();
+    let mut first = [0; 4096];
+    old.read_exact(&mut first).unwrap();
+    assert!(first.starts_with(br#"{"event":{"Show"#));
+    let (started, ready) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let direct = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        hypr::ipc::aether_event(" retained-direct ");
+        hypr::ipc::submap_changed(Some("nav"));
+        done.send(()).unwrap();
+    });
+    ready.recv_timeout(WAIT).unwrap();
+    let early = finished.recv_timeout(Duration::from_millis(250)).is_ok();
+    wire.get_ref().set_nonblocking(true).unwrap();
+    let early_bytes = match wire.fill_buf() {
+        Ok(bytes) => !bytes.is_empty(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("checking direct Hypr delivery: {error}"),
+    };
+    wire.get_ref().set_nonblocking(false).unwrap();
+    old.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(old);
+    event.join().unwrap();
+    direct.join().unwrap();
+    let mut present = String::new();
+    wire.read_line(&mut present).unwrap();
+    assert_eq!(present, "aether>>retained-direct\n");
+    present.clear();
+    wire.read_line(&mut present).unwrap();
+    assert_eq!(present, "submap>>nav\n");
+    no_next_frame(&mut wire);
+    assert_eq!(*EFFECTS.lock(), ["event-suffix"]);
+    assert_eq!(ERRORS.lock().len(), 1);
+    assert!(early && early_bytes, "LEGACY_BACKPRESSURE_REACHED_DIRECT_HYPR");
 }
