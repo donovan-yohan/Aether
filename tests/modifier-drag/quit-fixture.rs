@@ -442,6 +442,32 @@ fn rejected_provisional_quit_keeps_ownership_until_a_successful_restore() {
 }
 
 #[test]
+fn parent_loss_during_a_refused_ordinary_stop_is_not_discarded() {
+    quit::reset_final_visibility_for_fixture();
+    let hwnd = 1325;
+    let app = Window { hwnd };
+    app.hide_for_desktop(None, None);
+    placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap();
+    *FAIL_WRITE.lock().unwrap() = Some((hwnd, 0x40));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![]))));
+    let stop = quit::Request::Stop { ignore_restore: false };
+    quit::request(stop);
+    assert_eq!(quit::wait(), stop);
+    let (entered, release) = hold_native(hwnd, 0x40);
+    let refused = start_exit(wm.clone(), stop);
+    entered.recv_timeout(WATCHDOG).unwrap();
+    quit::request(quit::Request::EarlyShellCancelled);
+    release.send(()).unwrap();
+    assert_eq!(refused.recv_timeout(WATCHDOG).unwrap(), -1);
+    assert!(quit::requested(), "the occupied ordinary quit latch discarded parent loss");
+    assert!(app.has_desktop_visibility());
+    assert_eq!(quit::wait(), quit::Request::EarlyShellCancelled);
+    let retry = start_exit(wm, quit::Request::EarlyShellCancelled);
+    assert_eq!(retry.recv_timeout(WATCHDOG).unwrap(), 0);
+    assert!(!app.has_desktop_visibility());
+}
+
+#[test]
 fn quit_native_success_without_show_readback_is_not_restoration() {
     quit::reset_final_visibility_for_fixture();
     let hwnd = 325;

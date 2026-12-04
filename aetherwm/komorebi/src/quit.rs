@@ -30,16 +30,31 @@ impl Request {
     }
 }
 
-static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+#[derive(Default)]
+struct Pending {
+    active: Option<Request>,
+    provisional_cancelled: bool,
+    retry_after_restore: bool,
+}
+
+static REQUEST: Mutex<Pending> = Mutex::new(Pending {
+    active: None,
+    provisional_cancelled: false,
+    retry_after_restore: false,
+});
 static REQUESTED: Condvar = Condvar::new();
 static CLOSING: AtomicBool = AtomicBool::new(false);
 static FINAL_VISIBILITY: AtomicBool = AtomicBool::new(false);
-static RETRY_PROVISIONAL: AtomicBool = AtomicBool::new(false);
 
 pub fn request(request: Request) {
-    let mut active = REQUEST.lock().unwrap();
-    if active.is_none() {
-        *active = Some(request);
+    let mut pending = REQUEST.lock().unwrap();
+    // A Stop might already be restoring windows when our shell disappears.
+    // Don't interrupt that transaction, but retain cancellation if it refuses.
+    if request == Request::EarlyShellCancelled {
+        pending.provisional_cancelled = true;
+    }
+    if pending.active.is_none() {
+        pending.active = Some(request);
         CLOSING.store(true, Ordering::Release);
         REQUESTED.notify_one();
     }
@@ -50,11 +65,13 @@ pub(crate) fn requested() -> bool {
 }
 
 pub fn wait() -> Request {
-    let request = REQUESTED
-        .wait_while(REQUEST.lock().unwrap(), |request| request.is_none())
-        .unwrap()
-        .unwrap();
-    if RETRY_PROVISIONAL.swap(false, Ordering::AcqRel) {
+    let (request, retry) = {
+        let mut pending = REQUESTED
+            .wait_while(REQUEST.lock().unwrap(), |pending| pending.active.is_none())
+            .unwrap();
+        (pending.active.unwrap(), std::mem::take(&mut pending.retry_after_restore))
+    };
+    if retry {
         std::thread::sleep(Duration::from_secs(1));
     }
     request
@@ -64,13 +81,14 @@ pub fn wait() -> Request {
 // only after every selected native receipt returned. Ordinary quit requires
 // an explicit retry; a rejected provisional child cannot be adopted again.
 pub(crate) fn resume_after_failed_restore() {
-    let mut request = REQUEST.lock().unwrap();
+    let mut pending = REQUEST.lock().unwrap();
     FINAL_VISIBILITY.store(false, Ordering::Release);
-    if *request == Some(Request::EarlyShellCancelled) {
-        RETRY_PROVISIONAL.store(true, Ordering::Release);
+    if pending.provisional_cancelled {
+        pending.active = Some(Request::EarlyShellCancelled);
+        pending.retry_after_restore = true;
         return;
     }
-    *request = None;
+    pending.active = None;
     CLOSING.store(false, Ordering::Release);
 }
 
@@ -87,10 +105,9 @@ pub(crate) fn final_visibility() -> bool {
 #[cfg(test)]
 #[allow(dead_code)] // The source-extracted host fixture models independent process runs.
 pub(crate) fn reset_final_visibility_for_fixture() {
-    *REQUEST.lock().unwrap() = None;
+    *REQUEST.lock().unwrap() = Pending::default();
     CLOSING.store(false, Ordering::Release);
     FINAL_VISIBILITY.store(false, Ordering::Release);
-    RETRY_PROVISIONAL.store(false, Ordering::Release);
 }
 
 enum Receipt {
