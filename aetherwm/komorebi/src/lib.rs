@@ -9,6 +9,8 @@ pub mod container;
 pub mod core;
 pub mod focus_manager;
 pub mod hypr;
+#[doc(hidden)]
+pub mod early_shell;
 pub mod lockable_sequence;
 mod desktop_foreground;
 mod desktop_reveal;

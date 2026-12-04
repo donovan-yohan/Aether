@@ -9,6 +9,7 @@ use std::time::Duration;
 pub enum Request {
     Stop { ignore_restore: bool },
     CtrlC,
+    EarlyShellCancelled,
 }
 
 impl Request {
@@ -23,7 +24,7 @@ impl Request {
 
     pub const fn exit_code(self) -> i32 {
         match self {
-            Self::Stop { .. } => 0,
+            Self::Stop { .. } | Self::EarlyShellCancelled => 0,
             Self::CtrlC => 130,
         }
     }

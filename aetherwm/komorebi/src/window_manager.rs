@@ -1403,7 +1403,10 @@ impl WindowManager {
             let global_animation = ANIMATION_ENABLED_GLOBAL.swap(false, Ordering::SeqCst);
             (State::from(&*wm), wm.windows_for_restoration(), animation_policy, global_animation)
         };
-        if let Err(error) = serde_json::to_string_pretty(&state)
+        // A provisional WM can be rejected for a different startup mode. Its
+        // windows must be restored, but its state must not seed that successor.
+        if request != quit::Request::EarlyShellCancelled
+            && let Err(error) = serde_json::to_string_pretty(&state)
             .map_err(eyre::Report::from)
             .and_then(|state| std::fs::write(state_path, state).map_err(eyre::Report::from))
         {

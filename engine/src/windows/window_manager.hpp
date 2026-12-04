@@ -177,6 +177,7 @@ signals:
 
 private:
 	QString mKomorebi;
+	bool mKomorebiApplied = false;
 	QString mWhkd;
 	bool mKomorebiHyprland = false;
 	bool mKomorebiHyprlandAlt = false;

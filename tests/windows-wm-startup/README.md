@@ -1,8 +1,8 @@
 # Windows AetherWM startup
 
-A packaged Aether launch can start its installed AetherWM from the saved Windows settings before Quickshell loads the desktop QML. This advances tiling and its native hotkeys, not the shell's own panels or shortcuts. AetherWM still starts only in an interactive Windows session. Quickshell remains its launch owner; do not add a second WM startup task.
+A packaged Aether launch can start a compatible installed AetherWM from the saved Windows settings before Quickshell loads the desktop QML. This advances native tiling and hotkeys, not the shell's own panels. The provisional WM holds its `exec-once` and `exec` commands until the loaded shell accepts the exact child with matching settings. Cancellation restores windows without saving the provisional state over the predecessor's state. Quickshell remains the launch owner. There is no second Windows startup task.
 
-The fast path requires the normal Aether shell and the installed AetherWM executable and client. Disabled tiling, unreadable settings, alternate shells and other WM installs keep the normal settings-driven path. AetherWM still reads its own mode and layout files.
+The fast path requires the stock top-level Aether config and the standard AetherWM install. Disabled tiling, unreadable settings, alternate/custom entry points, and other WM installs keep the normal settings-driven path. Older AetherWM binaries decline the internal flag and then receive the normal launch. Legacy `komorebi.json`, `.ps1`, and `.ahk` startup retains its ordinary order.
 
 ## Tests
 
@@ -17,4 +17,6 @@ clang++ -std=c++20 -Wall -Wextra -Werror -I"$qt/include/QtCore" -I"$qt/include" 
 "$out/wm-startup-test"
 ```
 
-The fixture uses the production settings reader; its files are not runnable Windows apps. On Windows, use a fresh sign-in with the packaged shell and the standard AetherWM install. Compare the `qsw.exe` and `aetherwm.exe` start times with the shell's `Configuration Loaded` event. Verify there is one WM, the saved mode is active, a native tile binding works, and the shell connects to it. Repeat with tiling disabled and with an already-running instance to check that startup doesn't add a process. Process creation alone is not a hotkey or visible-frame readiness measurement.
+The fixture uses the production settings reader and handoff policy. Run the Win32 wait/accept/cancel tests with `cargo test -p komorebi --lib early_shell::tests` from `aetherwm/` on Windows.
+
+For a signed-in smoke test, compare `qsw.exe` and `aetherwm.exe` creation times to `Configuration Loaded`. While QML is delayed, check a native WM binding and verify no shell-directed startup command fires. After load, require the same WM PID, the saved mode, a live shell connection, and one receipt from a startup command addressed to a QML IPC handler. Repeat with changed or disabled settings, an already-running WM, and an older WM binary. Process creation alone is not evidence of usable hotkeys or a visible frame.

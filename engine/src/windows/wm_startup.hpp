@@ -17,6 +17,17 @@ struct WmStartup {
 	bool alt = true;
 };
 
+enum class Handoff { Wait, Retire, FallBack, Adopt };
+
+// Cancellation is sticky: a later match cannot reclaim a child on its way out.
+// Only the kernel process-exit receipt permits the ordinary fallback.
+constexpr Handoff reconcileWm(bool exited, bool retiring, bool expired, bool requested, bool matches, bool shell, bool child) {
+	if (exited) return Handoff::FallBack;
+	if (retiring) return Handoff::Wait;
+	if (expired || (requested && !matches)) return Handoff::Retire;
+	return requested && matches && shell && child ? Handoff::Adopt : Handoff::Wait;
+}
+
 // Only the bundled AetherWM is eligible for the fast path. Other integrations
 // and incomplete or invalid saves continue through the shell's normal loader.
 inline std::optional<WmStartup> readWmStartup(const QByteArray& bytes, const QString& installedDirectory) {
@@ -51,7 +62,17 @@ inline std::optional<WmStartup> earlyWmForShell(
 	const auto userDir = profile + "/.config/quickshell/aether";
 	const auto user = QFileInfo(userDir + "/shell.qml").canonicalFilePath();
 	if (entry.isEmpty() || (entry != packaged && entry != user)) return std::nullopt;
-	if (entry != packaged && !QFileInfo(userDir + "/.aether/base.tsv").isFile()) return std::nullopt;
+	if (entry != packaged) {
+		if (!QFileInfo(userDir + "/.aether/base.tsv").isFile() || packaged.isEmpty()) return std::nullopt;
+		// The sync metadata alone does not mean the user kept the managed root.
+		QFile stock(packaged), active(user);
+		constexpr qint64 maxRootBytes = 1024 * 1024;
+		if (!stock.open(QIODevice::ReadOnly) || !active.open(QIODevice::ReadOnly)) return std::nullopt;
+		const auto stockBytes = stock.read(maxRootBytes + 1);
+		const auto activeBytes = active.read(maxRootBytes + 1);
+		if (stock.error() != QFileDevice::NoError || active.error() != QFileDevice::NoError
+		    || stockBytes.size() > maxRootBytes || stockBytes != activeBytes) return std::nullopt;
+	}
 	// The launcher and QML settings service must resolve the same account and
 	// settings root. Otherwise the QML service alone owns startup.
 	const auto defaultConfigHome = QDir::fromNativeSeparators(profile) + "/.config";

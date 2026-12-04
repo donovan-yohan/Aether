@@ -18,6 +18,7 @@
 #include <qstring.h>
 #include <qtenvironmentvariables.h>
 #include <qtimer.h>
+#include <utility>
 
 #include "../core/logcat.hpp"
 #include "../core/plugin.hpp"
@@ -45,7 +46,7 @@ constexpr const char* PERUSER_FONT_PREFIX = "jetbrainsmononerdfont-";
 constexpr const char* PERUSER_FONT_REGULAR_FILE = "jetbrainsmononerdfont-regular.ttf";
 constexpr const char* PERUSER_FONT_FAMILY = "JetBrainsMono Nerd Font";
 
-void startAetherWmBeforeQml() {
+bool startAetherWmBeforeQml() {
 	const auto profile = qEnvironmentVariable("USERPROFILE");
 	if (const auto settings = qs::windows::startup::earlyWmForShell(
 	        qEnvironmentVariable("CAELESTIA_PACKAGE_DIR"),
@@ -56,8 +57,9 @@ void startAetherWmBeforeQml() {
 	        qEnvironmentVariable("HOME"),
 	        qEnvironmentVariable("XDG_CONFIG_HOME")
 	    )) {
-		qs::windows::VirtualDesktops::instance()->startAetherWmEarly(settings->directory, settings->alt);
+		return qs::windows::VirtualDesktops::instance()->startAetherWmEarly(settings->directory, settings->alt);
 	}
+	return false;
 }
 
 bool allPeruserFontsPresent(const QDir& dir, const QDir& userFontsDir) {
@@ -185,6 +187,7 @@ public:
 };
 
 class WindowsPlugin: public QsEnginePlugin {
+	bool earlyWmPending = false;
 	QString name() override { return "windows"; }
 	QList<QString> dependencies() override { return {"window"}; }
 
@@ -194,7 +197,7 @@ class WindowsPlugin: public QsEnginePlugin {
 		qs::windows::optOutOfProcessPowerThrottling();
 		qs::io::process::stopOrphanedHelpers(); // cava left by an earlier (killed) shell
 		qs::windows::WinAppBar::removeStale();
-		startAetherWmBeforeQml();
+		this->earlyWmPending = startAetherWmBeforeQml();
 		qs::windows::installAnimationTiming();
 		auto timer = QElapsedTimer();
 		timer.start();
@@ -204,6 +207,10 @@ class WindowsPlugin: public QsEnginePlugin {
 		qs::windows::WindowsDesktopEntryBackend::install();
 		QCoreApplication::instance()->installEventFilter(new FirstFrameCloak());
 		qCDebug(logStartup) << "Installed the desktop entry backend in" << timer.restart() << "ms";
+	}
+
+	void onReload() override {
+		if (std::exchange(this->earlyWmPending, false)) qs::windows::VirtualDesktops::instance()->initialShellLoaded();
 	}
 
 	// key binds for every config, not only the ones whose QML uses Aether's Hotkeys: a Linux shell installed from the

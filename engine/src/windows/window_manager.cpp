@@ -372,7 +372,6 @@ WindowManager::WindowManager(QObject* parent): QObject(parent) {
 	// a reloaded shell: start from the mode the window manager already runs in, so setting the same values again
 	// is not a change (it used to restart the window manager on every reload)
 	auto* desktops = VirtualDesktops::instance();
-	this->mKomorebi = desktops->runningKomorebiDirectory();
 	this->mKomorebiHyprland = desktops->hyprlandMode();
 	this->mKomorebiHyprlandAlt = desktops->hyprlandAltMode();
 	QObject::connect(this, &QObject::destroyed, [this]() { gWindowManagers.removeAll(this); });
@@ -462,7 +461,8 @@ qint32 WindowManager::followMouse() const { return WorkspaceBehavior::instance()
 void WindowManager::setFollowMouse(qint32 mode) { WorkspaceBehavior::instance()->setFollowMouse(mode); }
 
 void WindowManager::setKomorebi(const QString& dir) {
-	if (dir == this->mKomorebi) return;
+	if (this->mKomorebiApplied && dir == this->mKomorebi) return;
+	this->mKomorebiApplied = true;
 	this->mKomorebi = dir;
 	VirtualDesktops::instance()->setKomorebi(dir, this->mWhkd, this->mKomorebiHyprland, this->mKomorebiHyprlandAlt);
 	emit this->komorebiChanged();

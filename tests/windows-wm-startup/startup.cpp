@@ -49,6 +49,9 @@ int main(int argc, char** argv) {
 	save(ordinary);
 	expect(!read(), "an unmanaged user shell at the default path falls back");
 	put(profile + "/.config/quickshell/aether/.aether/base.tsv", "managed");
+	put(entry, "// custom root");
+	expect(!read(), "user-modified root stays on the ordinary path despite the sync marker");
+	put(entry, "");
 	const auto plan = read();
 	expect(plan && plan->directory == wm && !plan->alt, "uses the exact saved WM and disabled Alt mapping");
 	expect(earlyWmForShell(package, profile, local, exeDir, fallback, {}, {}).has_value(), "packaged default entry is eligible");
@@ -80,5 +83,16 @@ int main(int argc, char** argv) {
 	save(ordinary);
 	if (!QFile::remove(wm + "/aetherwmc.exe")) return 2;
 	expect(!read(), "incomplete WM installation falls back");
+
+	using qs::windows::startup::Handoff;
+	using qs::windows::startup::reconcileWm;
+	expect(reconcileWm(false, false, false, false, false, true, true) == Handoff::Wait, "never adopt without authoritative settings");
+	expect(reconcileWm(false, false, false, true, true, false, true) == Handoff::Wait, "wait for QML before releasing startup commands");
+	expect(reconcileWm(false, false, false, true, true, true, false) == Handoff::Wait, "wait for the exact child readiness receipt");
+	expect(reconcileWm(false, false, false, true, true, true, true) == Handoff::Adopt, "adopt matching live WM after both readiness receipts");
+	expect(reconcileWm(false, false, false, true, false, true, true) == Handoff::Retire, "changed or disabled settings retire the early child");
+	expect(reconcileWm(false, true, false, true, true, true, true) == Handoff::Wait, "a later match cannot undo cancellation");
+	expect(reconcileWm(false, false, true, false, false, false, false) == Handoff::Retire, "unclaimed early child expires");
+	expect(reconcileWm(true, true, true, true, true, true, true) == Handoff::FallBack, "exact exit authorizes fallback even with a stale ready event");
 	return 0;
 }
