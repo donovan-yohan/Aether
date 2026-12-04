@@ -72,6 +72,7 @@ int main() {
     auto expect = [](POINT p, QuickshellScreenInfo* wanted) {
         cursor = p;
         assert(Input::cursorScreen() == wanted);
+        assert(cursor.x == p.x && cursor.y == p.y);
     };
     expect({-1400, -100}, &leftInfo);
     expect({0, 0}, &mainInfo);

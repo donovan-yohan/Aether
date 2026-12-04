@@ -59,7 +59,8 @@ private:
 		QRegion region;
 	};
 
-	void evaluate(POINT cursor);
+	void evaluate(POINT cursor, bool notifyCursor = true);
+	void poll();
 	void publish();
 	void emitCursor(QPoint position);
 	void onCursorTrail();
