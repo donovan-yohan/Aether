@@ -569,6 +569,11 @@ fn apply_keyword(wm: &Arc<Mutex<WindowManager>>, key: &str, value: &str) -> colo
 /// `komorebi --hyprland`: reads hyprland.conf, applies it, starts the keybinds, runs `exec-once`.
 /// `alt_too` (`--hyprland-alt`): every SUPER bind also works with ALT.
 pub fn start(wm: Arc<Mutex<WindowManager>>, alt_too: bool) {
+	let _ = start_with_startup_commands(wm, alt_too, false);
+}
+
+#[doc(hidden)]
+pub fn start_with_startup_commands(wm: Arc<Mutex<WindowManager>>, alt_too: bool, deferred: bool) -> Vec<String> {
     let path = if lua_path().is_file() && std::env::var_os("HYPRLAND_CONFIG").is_none() { lua_path() } else { config_path() };
     let conf = load_config();
     for error in &conf.errors {
@@ -596,11 +601,11 @@ pub fn start(wm: Arc<Mutex<WindowManager>>, alt_too: bool) {
     }
 
 
-    for command in &conf.exec_once {
-        binds::exec(command);
-    }
-    for command in &conf.exec {
-        binds::exec(command);
+    let mut commands = conf.exec_once.into_iter().chain(conf.exec).collect::<Vec<_>>();
+    if !deferred {
+        for command in commands.drain(..) {
+            binds::exec(&command);
+        }
     }
 
     ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -608,6 +613,7 @@ pub fn start(wm: Arc<Mutex<WindowManager>>, alt_too: bool) {
     adopt_open_windows(&wm);
     ipc::start(wm.clone());
     binds::start(wm);
+    commands
 }
 
 #[cfg(test)]

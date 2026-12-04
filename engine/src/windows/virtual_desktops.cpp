@@ -21,16 +21,47 @@
 #include <qthread.h>
 #include <qtimer.h>
 #include <qtypes.h>
+#include <vector>
 
 #include "keyboard_hook.hpp"
 #include "startup.hpp"
 #include "util.hpp"
+#include "wm_startup.hpp"
 
 #include <objbase.h>
 #include <shobjidl_core.h>
 #include <tlhelp32.h>
 
 namespace qs::windows {
+
+struct VirtualDesktops::EarlyWm {
+	QString directory;
+	bool alt = false;
+	HANDLE process = nullptr;
+	HANDLE ready = nullptr;
+	HANDLE accept = nullptr;
+	HANDLE cancel = nullptr;
+	HANDLE marker = nullptr;
+	QString requestedDirectory, whkd;
+	bool requested = false;
+	bool shellLoaded = false;
+	bool cancelling = false;
+	ULONGLONG deadline = 0;
+	~EarlyWm() {
+		for (auto handle: {process, ready, accept, cancel, marker}) {
+			if (handle) CloseHandle(handle);
+		}
+	}
+};
+
+struct VirtualDesktops::ProvisionalIncumbent {
+	HANDLE process = nullptr;
+	HANDLE marker = nullptr;
+	~ProvisionalIncumbent() {
+		if (marker) CloseHandle(marker);
+		if (process) CloseHandle(process);
+	}
+};
 
 namespace {
 Q_LOGGING_CATEGORY(logDesktops, "quickshell.windows.desktops", QtWarningMsg);
@@ -1003,6 +1034,7 @@ void VirtualDesktops::showOwn(HWND hwnd, bool show) {
 namespace {
 
 constexpr const char* KOMOREBI_PIPE = "caelestia-komorebi";
+constexpr const wchar_t* EARLY_WM_MARKER = L"Local\\AetherWmProvisional-v1";
 
 bool processRunning(const wchar_t* exe) {
 	auto* snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1076,6 +1108,8 @@ QJsonArray elementsOf(const QJsonValue& ring) { return ring.toObject().value("el
 } // namespace
 
 void VirtualDesktops::setKomorebiHyprland(bool hyprland, bool hyprlandAlt, const QString& whkd) {
+	if (this->earlyWm) this->earlyWm->whkd = whkd;
+	if (this->waitingForProvisional && !this->deferredWmDirectory.isEmpty()) this->deferredWhkd = whkd;
 	if (this->komorebiHyprland == hyprland && (!hyprland || this->komorebiHyprlandAlt == hyprlandAlt)) {
 		this->komorebiHyprlandAlt = hyprlandAlt;
 		return;
@@ -1121,9 +1155,162 @@ void VirtualDesktops::runKomorebic(const QStringList& args) const {
 	spawnHidden(wmClient(this->komorebiDir), args);
 }
 
+bool VirtualDesktops::provisionalWmPending() {
+	if (this->retiringWm) {
+		if (startup::waitForProvisionalOwner(WaitForSingleObject(this->retiringWm->marker, 0) == WAIT_OBJECT_0,
+		                                    WaitForSingleObject(this->retiringWm->process, 0) == WAIT_OBJECT_0)) return true;
+		this->retiringWm.reset();
+	}
+	auto incumbent = std::make_unique<ProvisionalIncumbent>();
+	incumbent->marker = OpenEventW(SYNCHRONIZE, FALSE, EARLY_WM_MARKER);
+	if (!incumbent->marker) return GetLastError() != ERROR_FILE_NOT_FOUND;
+	if (WaitForSingleObject(incumbent->marker, 0) == WAIT_OBJECT_0) return false;
+	const auto bin = qEnvironmentVariable("LOCALAPPDATA");
+	if (bin.isEmpty()) return true;
+	const auto expected = QDir::toNativeSeparators(bin + "/AetherShell/aetherwm/bin/aetherwm.exe");
+	const auto snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snap == INVALID_HANDLE_VALUE) return true;
+	PROCESSENTRY32W entry {};
+	entry.dwSize = sizeof(entry);
+	for (auto ok = Process32FirstW(snap, &entry); ok; ok = Process32NextW(snap, &entry)) {
+		DWORD session = 0;
+		if (_wcsicmp(entry.szExeFile, L"aetherwm.exe") != 0
+		    || !ProcessIdToSessionId(entry.th32ProcessID, &session) || session != this->sessionId) continue;
+		const auto owner = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+		if (!owner) continue;
+		wchar_t path[32768];
+		DWORD length = std::size(path);
+		if (QueryFullProcessImageNameW(owner, 0, path, &length)
+		    && QString::fromWCharArray(path, length).compare(expected, Qt::CaseInsensitive) == 0) {
+			incumbent->process = owner;
+			break;
+		}
+		CloseHandle(owner);
+	}
+	CloseHandle(snap);
+	// Only retain a marker alongside a waitable process. If spawn never ran,
+	// the next observation needs to see the marker disappear on its own.
+	if (incumbent->process) this->retiringWm = std::move(incumbent);
+	return true;
+}
+
+bool VirtualDesktops::startAetherWmEarly(const QString& dir, bool alt) {
+	if (!this->sessionId || this->earlyWm || this->ext || processRunning(L"aetherwm.exe") || processRunning(L"komorebi.exe")) return false;
+	auto launch = std::make_unique<EarlyWm>();
+	launch->directory = dir;
+	launch->alt = alt;
+	launch->deadline = GetTickCount64() + 120000;
+	SECURITY_ATTRIBUTES security {sizeof(security), nullptr, TRUE};
+	launch->marker = CreateEventW(&security, TRUE, FALSE, EARLY_WM_MARKER);
+	if (!launch->marker || GetLastError() == ERROR_ALREADY_EXISTS) return false;
+	launch->ready = CreateEventW(&security, TRUE, FALSE, nullptr);
+	launch->accept = CreateEventW(&security, TRUE, FALSE, nullptr);
+	launch->cancel = CreateEventW(&security, TRUE, FALSE, nullptr);
+	HANDLE shell = nullptr;
+	const auto self = GetCurrentProcess();
+	if (!launch->ready || !launch->accept || !launch->cancel
+	    || !DuplicateHandle(self, self, self, &shell, SYNCHRONIZE, TRUE, 0)) return false;
+	HANDLE inherited[] {shell, launch->cancel, launch->accept, launch->ready, launch->marker};
+	auto line = komorebiStartLine(dir, true, alt) + L" --early-shell ";
+	for (const auto handle: inherited) line += std::to_wstring(reinterpret_cast<quintptr>(handle)) + L",";
+	line.pop_back();
+	const auto executable = QDir::toNativeSeparators(wmServer(dir)).toStdWString();
+	SIZE_T size = 0;
+	InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+	std::vector<unsigned char> buffer(size);
+	auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
+	if (!size || !InitializeProcThreadAttributeList(attributes, 1, 0, &size)) {
+		CloseHandle(shell);
+		return false;
+	}
+	STARTUPINFOEXW si {};
+	si.StartupInfo.cb = sizeof(si);
+	si.lpAttributeList = attributes;
+	PROCESS_INFORMATION pi {};
+	const auto created = UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), nullptr, nullptr)
+	                     && CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, TRUE,
+	                                       CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &si.StartupInfo, &pi);
+	DeleteProcThreadAttributeList(attributes);
+	CloseHandle(shell);
+	if (!created) return false;
+	// Only the selected child may inherit these receipts. Quickshell will run
+	// unrelated helpers while the provisional launch is awaiting adoption.
+	for (const auto handle: {launch->cancel, launch->accept, launch->ready, launch->marker}) {
+		SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+	}
+	CloseHandle(pi.hThread);
+	launch->process = pi.hProcess;
+	this->earlyWm = std::move(launch);
+	QTimer::singleShot(40, this, [this]() { this->reconcileEarlyWm(); });
+	return true;
+}
+
+void VirtualDesktops::initialShellLoaded() {
+	if (this->earlyWm) this->earlyWm->shellLoaded = true;
+}
+
+void VirtualDesktops::reconcileEarlyWm() {
+	if (!this->earlyWm) return;
+	auto& launch = *this->earlyWm;
+	const auto exited = WaitForSingleObject(launch.process, 0) == WAIT_OBJECT_0;
+	const auto matches = launch.requested && launch.requestedDirectory == launch.directory
+	                     && this->komorebiHyprland && this->komorebiHyprlandAlt == launch.alt;
+	using startup::Handoff;
+	const auto action = startup::reconcileWm(exited, launch.cancelling, GetTickCount64() >= launch.deadline,
+	                                         launch.requested, matches, launch.shellLoaded,
+	                                         WaitForSingleObject(launch.ready, 0) == WAIT_OBJECT_0);
+	if (action == Handoff::Retire) {
+		launch.cancelling = true;
+		SetEvent(launch.cancel);
+	}
+	const auto adopted = action == Handoff::Adopt && SetEvent(launch.accept);
+	if (action == Handoff::FallBack || adopted) {
+		const auto dir = this->earlyWm->requestedDirectory;
+		const auto whkd = this->earlyWm->whkd;
+		const auto requested = this->earlyWm->requested;
+		this->earlyWm.reset(); // release our marker before looking for a predecessor
+		if (requested) {
+			// On adoption use the live child, without a second process-name probe as
+			// launch authority. On refusal, retry the latest settings the normal way.
+			this->applyKomorebi(dir, whkd, adopted);
+		}
+		return;
+	}
+	QTimer::singleShot(40, this, [this]() { this->reconcileEarlyWm(); });
+}
+
 void VirtualDesktops::setKomorebi(const QString& dir, const QString& whkd, bool hyprland, bool hyprlandAlt) {
 	this->komorebiHyprland = hyprland;
 	this->komorebiHyprlandAlt = hyprlandAlt;
+	if (this->earlyWm) {
+		this->earlyWm->requested = true;
+		this->earlyWm->requestedDirectory = dir;
+		this->earlyWm->whkd = whkd;
+		return;
+	}
+	this->applyKomorebi(dir, whkd, false);
+}
+
+void VirtualDesktops::applyKomorebi(const QString& dir, const QString& whkd, bool adoptingEarly) {
+	if (!adoptingEarly && !dir.isEmpty() && provisionalWmPending()) {
+		this->deferredWmDirectory = dir;
+		this->deferredWhkd = whkd;
+		if (!this->waitingForProvisional) {
+			this->waitingForProvisional = true;
+			QTimer::singleShot(150, this, [this]() {
+				this->waitingForProvisional = false;
+				const auto latestDir = std::exchange(this->deferredWmDirectory, {});
+				const auto latestWhkd = std::exchange(this->deferredWhkd, {});
+				if (!latestDir.isEmpty()) this->applyKomorebi(latestDir, latestWhkd, false);
+			});
+		}
+		return;
+	}
+	this->deferredWmDirectory.clear();
+	this->deferredWhkd.clear();
+	if (dir.isEmpty()) this->retiringWm.reset();
+	const auto hyprland = this->komorebiHyprland;
+	const auto hyprlandAlt = this->komorebiHyprlandAlt;
 	if (dir.isEmpty()) {
 		if (!this->ext) return;
 		this->ext = false;
@@ -1154,7 +1341,7 @@ void VirtualDesktops::setKomorebi(const QString& dir, const QString& whkd, bool 
 	this->ext = true;
 
 	// start komorebi and the hotkey daemon with the shell
-	if (!processRunning(wmProc(dir).c_str())) {
+	if (!adoptingEarly && !processRunning(wmProc(dir).c_str())) {
 		auto line = komorebiStartLine(dir, hyprland, hyprlandAlt);
 		STARTUPINFOW si {};
 		si.cb = sizeof(si);

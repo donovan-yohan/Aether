@@ -193,6 +193,9 @@ struct Opts {
     /// Aether: niri mode - read ~/.config/niri/config.kdl (scrollable columns), written with defaults when missing
     #[clap(long)]
     niri: bool,
+    /// Internal: pair this child with the packaged shell's provisional startup.
+    #[clap(long, hide = true, requires = "hyprland")]
+    early_shell: Option<String>,
     /// Level of log output verbosity
     #[clap(long, value_enum, default_value_t=LogLevel::Info)]
     log_level: LogLevel,
@@ -202,6 +205,15 @@ struct Opts {
 #[allow(clippy::cognitive_complexity)]
 fn main() -> eyre::Result<()> {
     let opts: Opts = Opts::parse();
+    let early = opts.early_shell.as_deref().map(komorebi::early_shell::EarlyShell::open).transpose()?;
+    let _provisional_lifetime = early.as_ref().map(komorebi::early_shell::EarlyShell::process_marker);
+    // Legacy startup scripts have no deferred-delivery contract. A normal
+    // settings-driven launch will run them in the usual order instead.
+    if early.is_some() && (opts.await_configuration || opts.config.is_some() || opts.niri
+        || ["komorebi.json", "komorebi.ps1", "komorebi.ahk"].iter().any(|name| HOME_DIR.join(name).exists()))
+    {
+        return Ok(());
+    }
     CUSTOM_FFM.store(opts.focus_follows_mouse, Ordering::SeqCst);
 
     let mut set_foreground_window_retries = 5;
@@ -307,7 +319,7 @@ fn main() -> eyre::Result<()> {
         INITIAL_CONFIGURATION_LOADED.store(true, Ordering::SeqCst);
     };
 
-    if static_config.is_none() {
+    if static_config.is_none() && early.is_none() {
         std::thread::spawn(|| load_configuration().expect("could not load configuration"));
 
         if opts.await_configuration {
@@ -350,9 +362,11 @@ fn main() -> eyre::Result<()> {
     if opts.niri {
         komorebi::niri::set_mode(true);
     }
-    if opts.hyprland || opts.niri {
-        komorebi::hypr::start(wm.clone(), opts.hyprland_alt);
-    }
+    let startup_commands = if opts.hyprland || opts.niri {
+        komorebi::hypr::start_with_startup_commands(wm.clone(), opts.hyprland_alt, early.is_some())
+    } else {
+        Vec::new()
+    };
 
     if let Some(port) = opts.tcp_port {
         listen_for_commands_tcp(wm.clone(), port);
@@ -362,6 +376,10 @@ fn main() -> eyre::Result<()> {
 
     if CUSTOM_FFM.load(Ordering::SeqCst) {
         listen_for_movements(wm.clone());
+    }
+
+    if let Some(early) = early {
+        early.publish(startup_commands);
     }
 
     loop {

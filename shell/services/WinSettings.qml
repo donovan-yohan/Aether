@@ -466,6 +466,7 @@ Singleton {
             retryLoad.tries = 0;
             if (root.restoreGood()) return;
             if (err === FileViewError.FileNotFound) writeAdapter();   // first run: write the defaults once
+            if (!root.loaded) Win.WindowManager.komorebi = ""; // no authoritative startup settings: retire an early child
             root.apply();
             root.loaded = true;
         }
