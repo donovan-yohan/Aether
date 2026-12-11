@@ -2570,6 +2570,14 @@ pub fn read_commands_uds(
 /// Runs one command the way `read_commands_uds` does (pause, superseded workspace switches), without a
 /// reply: used by the Hyprland keybinds and IPC (`hypr/`), so a key press costs no komorebic process.
 pub fn run_command(wm: &Arc<Mutex<WindowManager>>, message: SocketMessage) -> eyre::Result<()> {
+    run_command_if(wm, message, |_| true)
+}
+
+pub(crate) fn run_command_if(
+    wm: &Arc<Mutex<WindowManager>>,
+    message: SocketMessage,
+    still_current: impl FnOnce(&WindowManager) -> bool,
+) -> eyre::Result<()> {
     let workspace_focus = superseded_workspace_focus(&message);
     let Some(mut wm) = wm.try_lock_for(Duration::from_secs(1)) else {
         tracing::warn!("could not acquire window manager lock, not processing message: {message}");
@@ -2589,6 +2597,9 @@ pub fn run_command(wm: &Arc<Mutex<WindowManager>>, message: SocketMessage) -> ey
     {
         tracing::info!("skipping {message}, a newer workspace switch is pending");
         return Ok(());
+    }
+    if !still_current(&wm) {
+        eyre::bail!("panel workspace target changed before dispatch");
     }
     wm.process_command(message, std::io::sink())
 }

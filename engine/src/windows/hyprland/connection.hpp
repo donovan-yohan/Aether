@@ -96,6 +96,8 @@ public:
 	// active workspaces and the workspace of each window come from it (j/monitors, j/workspaces, j/clients,
 	// refreshed on its events) instead of this emulation - so every shell sees the WM's real state
 	[[nodiscard]] bool wmMode() const { return this->mWmMode; }
+	[[nodiscard]] bool wmConnected() const;
+	void dispatchPanelWorkspace(const QString& request);
 	[[nodiscard]] QVariantList appearanceMonitors() const { return this->mAppearanceMonitors; }
 	[[nodiscard]] QBindable<quint32> bindableWmVersion() const { return &this->bWmVersion; }
 	// No client row is different from a known client whose workspace is not resolved yet.

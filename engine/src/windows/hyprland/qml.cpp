@@ -65,6 +65,7 @@ QString HyprlandIpcQml::appearanceSource(QuickshellScreenInfo* screen) {
 }
 
 void HyprlandIpcQml::refreshMonitors() { HyprlandIpc::instance()->refreshMonitors(); }
+bool HyprlandIpcQml::wmConnected() { return HyprlandIpc::instance()->wmConnected(); }
 void HyprlandIpcQml::refreshWorkspaces() { HyprlandIpc::instance()->refreshWorkspaces(); }
 void HyprlandIpcQml::refreshToplevels() { HyprlandIpc::instance()->refreshToplevels(); }
 QString HyprlandIpcQml::requestSocketPath() { return HyprlandIpc::instance()->requestSocketPath(); }

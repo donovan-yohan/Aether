@@ -569,14 +569,23 @@ pub fn canvas_leave(wm: &Arc<Mutex<WindowManager>>, go_back: bool) {
 fn canvas_leave_inner(wm: &Arc<Mutex<WindowManager>>, go_back: bool, visit: Option<u64>) {
     let (back, hwnds) = {
         let mut canvas = CANVAS.lock();
-        if !canvas.shown || visit.is_some_and(|visit| visit != canvas.visit) {
-            return;
-        }
-        canvas.shown = false;
-        canvas.at = None;
+        let Some(departure) = take_canvas_departure(&mut canvas, visit) else { return };
         signal(&mut canvas, false);
-        (canvas.back.take(), canvas.hwnds.clone())
+        departure
     };
+    finish_canvas_leave(wm, go_back, back, hwnds);
+}
+
+fn take_canvas_departure(canvas: &mut Canvas, visit: Option<u64>) -> Option<(Option<usize>, Vec<isize>)> {
+    if !canvas.shown || visit.is_some_and(|visit| visit != canvas.visit) {
+        return None;
+    }
+    canvas.shown = false;
+    canvas.at = None;
+    Some((canvas.back.take(), canvas.hwnds.clone()))
+}
+
+fn finish_canvas_leave(wm: &Arc<Mutex<WindowManager>>, go_back: bool, back: Option<usize>, hwnds: Vec<isize>) {
     let here = wm.lock().focused_monitor().map(|m| m.focused_workspace_idx()).unwrap_or(0);
     let forward = back.map(|b| b > here).unwrap_or(true);
     slide(wm, hwnds, false, forward);
@@ -590,6 +599,26 @@ fn canvas_leave_inner(wm: &Arc<Mutex<WindowManager>>, go_back: bool, visit: Opti
 /// tells the shells (IPC) that the canvas came or went: its windows are listed on the canvas workspace while shown
 fn canvas_announce(wm: &Arc<Mutex<WindowManager>>) {
     super::ipc::announce_canvas(wm);
+}
+
+/// Validate the absolute route before clearing Canvas state. The native signal,
+/// slide and publication do not hold the window manager lock.
+pub(super) fn canvas_leave_for_workspace<T>(
+    wm: &Arc<Mutex<WindowManager>>,
+    admit: impl FnOnce(&WindowManager) -> Option<T>,
+) -> Option<T> {
+    let _transition = CANVAS_TRANSITION.try_lock_for(std::time::Duration::from_secs(1))?;
+    let manager = wm.try_lock_for(std::time::Duration::from_secs(1))?;
+    let target = admit(&manager)?;
+    let mut canvas = CANVAS.lock();
+    let departure = take_canvas_departure(&mut canvas, None);
+    drop(manager);
+    if let Some((back, hwnds)) = departure {
+        signal(&mut canvas, false);
+        drop(canvas);
+        finish_canvas_leave(wm, false, back, hwnds);
+    }
+    Some(target)
 }
 
 fn canvas_release(hwnd: isize) {

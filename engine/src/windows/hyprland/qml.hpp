@@ -39,6 +39,7 @@ public:
 
 	Q_INVOKABLE static HyprlandMonitor* monitorFor(QuickshellScreenInfo* screen);
 	Q_INVOKABLE static QString appearanceSource(QuickshellScreenInfo* screen);
+	Q_INVOKABLE static bool wmConnected();
 
 	Q_INVOKABLE static void refreshMonitors();
 
