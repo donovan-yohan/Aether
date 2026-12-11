@@ -471,7 +471,16 @@ void Dispatcher::dispatchClassic(const QString& name, const QString& args) {
 	auto* tracker = this->ipc->tracker();
 
 	if (name == "workspace") {
-		this->focusWorkspace(args);
+		if (args.startsWith("id:")) {
+			// Without AetherWM, Windows virtual desktops are shared by all displays.
+			if (!this->ipc->wmMode()) {
+				bool ok = false;
+				const auto id = args.mid(3).toInt(&ok);
+				if (ok && id > 0) this->focusWorkspace(QString::number(id));
+			}
+		} else {
+			this->focusWorkspace(args);
+		}
 	} else if (name == "movetoworkspace" || name == "movetoworkspacesilent") {
 		auto comma = args.indexOf(',');
 		auto workspace = comma == -1 ? args : args.left(comma);

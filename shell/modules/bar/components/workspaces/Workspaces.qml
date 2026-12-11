@@ -173,12 +173,12 @@ ClipRect {
             anchors.fill: workspaces
             onClicked: event => {
                 const ws = (workspaces.itemAt(event.x, event.y) as Workspace)?.ws;
-                if (!ws)
+                if (!root.monitor || !ws)
                     return;
-                if (Hypr.activeWsId !== ws)
-                    Hypr.focusWorkspace(ws);
-                else
+                if (Hypr.focusedMonitor === root.monitor && Hypr.activeWsId === ws)
                     Hypr.toggleSpecial("special");
+                else
+                    Hypr.focusPanelWorkspace(ws);
             }
         }
 

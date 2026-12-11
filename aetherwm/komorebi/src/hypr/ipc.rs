@@ -893,8 +893,14 @@ pub fn handle_request(request: &str) -> String {
     }
 }
 
-/// Workspace ids 11+ name a monitor (1-10 stay on the focused monitor).
+/// `workspace id:N` addresses a published workspace ID, including IDs on monitor 0.
+/// Bare workspace numbers 1-10 stay relative to the focused monitor.
 pub(super) fn cross_monitor_workspace_message(dispatcher: &str, arg: &str) -> Option<crate::core::SocketMessage> {
+    if dispatcher == "workspace" && let Some(id) = arg.strip_prefix("id:") {
+        let (monitor, slot) = workspace_of(i64::from(id.parse::<i32>().ok()?))?;
+        return Some(crate::core::SocketMessage::FocusMonitorWorkspaceNumber(monitor, slot));
+    }
+
     if matches!(dispatcher, "workspace" | "movetoworkspace" | "movetoworkspacesilent")
         && let Ok(id) = arg.split(',').next().unwrap_or("").trim().parse::<i64>()
         && id > IDS_PER_MONITOR as i64

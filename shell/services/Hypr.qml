@@ -48,6 +48,13 @@ Singleton {
         dispatch(usingLua ? `hl.dsp.focus({ workspace = "${ws}" })` : `workspace ${ws}`);
     }
 
+    function focusPanelWorkspace(ws: int): void {
+        if (Qt.platform.os === "windows")
+            root.dispatch(`workspace id:${ws}`);
+        else
+            root.focusWorkspace(ws);
+    }
+
     function toggleSpecial(name: string): void {
         dispatch(usingLua ? `hl.dsp.workspace.toggle_special("${name}")` : `togglespecialworkspace ${name}`);
     }

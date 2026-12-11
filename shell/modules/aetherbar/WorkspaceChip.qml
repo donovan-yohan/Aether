@@ -37,8 +37,8 @@ Chip {
         ? appearance.inkFor(activeFill) : AetherStyle.palette.m3onPrimary
     onWheel: e => {
         const next = wsChip.activeId + (e.angleDelta.y < 0 ? 1 : -1);
-        if (next > wsChip.base && next <= wsChip.base + wsChip.count)
-            Hypr.focusWorkspace(next);
+        if (wsChip.mon && next > wsChip.base && next <= wsChip.base + wsChip.count)
+            Hypr.focusPanelWorkspace(next);
     }
     Item {
         width: wsRow.width
@@ -89,7 +89,7 @@ Chip {
                         anchors.fill: parent
                         anchors.margins: -2
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: if (!cell.on) Hypr.focusWorkspace(cell.ws)
+                        onClicked: if (wsChip.mon && !cell.on) Hypr.focusPanelWorkspace(cell.ws)
                     }
                 }
             }
