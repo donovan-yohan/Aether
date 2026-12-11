@@ -47,7 +47,7 @@ private:
 		winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession session {nullptr};
 		winrt::event_token mediaToken {};
 		winrt::event_token playbackToken {};
-		winrt::event_token timelineToken {};
+		std::optional<winrt::event_token> timelineToken;
 		QString trackKey;
 		quint32 uniqueId = 0;
 		QString cachedArtUrl;
@@ -82,6 +82,7 @@ private:
 	    const winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession& session
 	) const;
 
+	const bool mTimelineEnabled;
 	QPointer<Mpris> mFrontend;
 
 	winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager mManager {

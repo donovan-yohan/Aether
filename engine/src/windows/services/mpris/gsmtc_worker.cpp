@@ -8,6 +8,7 @@
 #include <qmetaobject.h>
 #include <qpair.h>
 #include <qstring.h>
+#include <qtenvironmentvariables.h>
 #include <qtimer.h>
 #include <qtimezone.h>
 
@@ -86,7 +87,9 @@ MprisPlaybackState::Enum mapPlaybackStatus(GlobalSystemMediaTransportControlsSes
 }
 } // namespace
 
-GsmtcWorker::GsmtcWorker(Mpris* frontend): mFrontend(frontend) {}
+GsmtcWorker::GsmtcWorker(Mpris* frontend)
+    : mTimelineEnabled(qgetenv("QS_WINDOWS_DISABLE_MEDIA_TIMELINE") != "1")
+    , mFrontend(frontend) {}
 
 GsmtcWorker::~GsmtcWorker() = default;
 
@@ -128,7 +131,7 @@ void GsmtcWorker::shutdown() {
 		for (auto& [id, entry]: this->mEntries) {
 			entry->session.MediaPropertiesChanged(entry->mediaToken);
 			entry->session.PlaybackInfoChanged(entry->playbackToken);
-			entry->session.TimelinePropertiesChanged(entry->timelineToken);
+			if (entry->timelineToken) entry->session.TimelinePropertiesChanged(*entry->timelineToken);
 		}
 		this->mEntries.clear();
 		this->mManager = nullptr;
@@ -202,9 +205,11 @@ void GsmtcWorker::addSession(const GlobalSystemMediaTransportControlsSession& se
 		);
 	});
 
-	entry->timelineToken = session.TimelinePropertiesChanged([this, id](auto&&, auto&&) {
-		QMetaObject::invokeMethod(this, [this, id] { this->refreshTimeline(id); }, Qt::QueuedConnection);
-	});
+	if (this->mTimelineEnabled) {
+		entry->timelineToken = session.TimelinePropertiesChanged([this, id](auto&&, auto&&) {
+			QMetaObject::invokeMethod(this, [this, id] { this->refreshTimeline(id); }, Qt::QueuedConnection);
+		});
+	}
 
 	auto aumid = toQString(session.SourceAppUserModelId());
 	auto mappedIdentity = identityForAumid(aumid);
@@ -275,7 +280,7 @@ void GsmtcWorker::removeSession(quint64 sessionId) {
 	auto& entry = *it->second;
 	entry.session.MediaPropertiesChanged(entry.mediaToken);
 	entry.session.PlaybackInfoChanged(entry.playbackToken);
-	entry.session.TimelinePropertiesChanged(entry.timelineToken);
+	if (entry.timelineToken) entry.session.TimelinePropertiesChanged(*entry.timelineToken);
 	this->mEntries.erase(it);
 
 	QMetaObject::invokeMethod(
@@ -316,15 +321,16 @@ std::optional<MprisPlayer::PlaybackSnapshot> GsmtcWorker::buildPlaybackSnapshot(
 	qreal rate = 1.0;
 	if (auto ref = info.PlaybackRate()) rate = ref.Value();
 
+	auto canSeek = this->mTimelineEnabled && controls.IsPlaybackPositionEnabled();
 	auto canControl = controls.IsPlayEnabled() || controls.IsPauseEnabled() || controls.IsNextEnabled()
-	                || controls.IsPreviousEnabled() || controls.IsPlaybackPositionEnabled()
-	                || controls.IsShuffleEnabled() || controls.IsRepeatEnabled();
+	                || controls.IsPreviousEnabled() || canSeek || controls.IsShuffleEnabled()
+	                || controls.IsRepeatEnabled();
 
 	return MprisPlayer::PlaybackSnapshot {
 	    .state = mapPlaybackStatus(info.PlaybackStatus()),
 	    .canPlay = controls.IsPlayEnabled(),
 	    .canPause = controls.IsPauseEnabled(),
-	    .canSeek = controls.IsPlaybackPositionEnabled(),
+	    .canSeek = canSeek,
 	    .canGoNext = controls.IsNextEnabled(),
 	    .canGoPrevious = controls.IsPreviousEnabled(),
 	    .canControl = canControl,
@@ -342,6 +348,8 @@ std::optional<MprisPlayer::PlaybackSnapshot> GsmtcWorker::buildPlaybackSnapshot(
 std::optional<MprisPlayer::TimelineSnapshot> GsmtcWorker::buildTimelineSnapshot(
     const GlobalSystemMediaTransportControlsSession& session
 ) const try {
+	// Opt out before acquiring the WinRT object: the native fault occurs on its release.
+	if (!this->mTimelineEnabled) return std::nullopt;
 	auto timeline = session.GetTimelineProperties();
 	if (!timeline) return std::nullopt;
 
@@ -538,6 +546,7 @@ void GsmtcWorker::cmdPrevious(quint64 sessionId) {
 }
 
 void GsmtcWorker::cmdSetPosition(quint64 sessionId, qint64 ticks) {
+	if (!this->mTimelineEnabled) return;
 	auto it = this->mEntries.find(sessionId);
 	if (it == this->mEntries.end()) return;
 	try {
