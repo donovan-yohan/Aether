@@ -48,11 +48,61 @@ Singleton {
         dispatch(usingLua ? `hl.dsp.focus({ workspace = "${ws}" })` : `workspace ${ws}`);
     }
 
-    function focusPanelWorkspace(ws: int): void {
-        if (Qt.platform.os === "windows")
-            root.dispatch(`workspace id:${ws}`);
-        else
-            root.focusWorkspace(ws);
+    function panelWorkspace(screen: ShellScreen): var {
+        if (Qt.platform.os !== "windows" || !screen || typeof Hyprland["appearanceSource"] !== "function")
+            return null;
+        const rows = Hyprland["appearanceMonitors"] ?? [];
+        const source = Hyprland.appearanceSource(screen).toLowerCase();
+        if (!source)
+            return null;
+        // The native GDI source joins the panel to the verified WM monitor row.
+        // Neither Qt monitor order nor compatibility workspace IDs identify it.
+        const owners = rows.filter(row => `\\\\.\\${row.name.toLowerCase()}` === source);
+        const panel = owners.length === 1 ? owners[0].aetherWorkspacePanel : null;
+        if (typeof panel?.deviceId !== "string" || !/^[a-z0-9_&.-]+$/i.test(panel.deviceId) || /^unknown$/i.test(panel.deviceId)
+            || !Number.isInteger(panel.base) || panel.base < 0
+            || !Number.isInteger(panel.slot) || panel.slot < 1
+            || !Number.isInteger(panel.capacity) || panel.slot > panel.capacity
+            || panel.base + panel.slot !== owners[0].activeWorkspaceId)
+            return null;
+        const identity = panel.deviceId.toLowerCase();
+        return rows.filter(row => typeof row.aetherWorkspacePanel?.deviceId === "string"
+            && row.aetherWorkspacePanel.deviceId.toLowerCase() === identity).length === 1 ? panel : null;
+    }
+
+    function panelWorkspaceGroup(panel: var, shown: int): var {
+        if (!panel)
+            return null;
+        const offset = Math.floor((panel.slot - 1) / shown) * shown;
+        return {base: panel.base + offset, count: Math.min(shown, panel.capacity - offset)};
+    }
+
+    function focusPanelWorkspace(ws: int, screen: ShellScreen, panel: var, toggleActive: bool): void {
+        if (ws < 1)
+            return;
+        if (Qt.platform.os !== "windows") {
+            if (toggleActive)
+                root.toggleSpecial("special");
+            else
+                root.focusWorkspace(ws);
+            return;
+        }
+
+        if (!screen || typeof Hyprland["wmConnected"] !== "function")
+            return;
+        if (panel || Hyprland.wmConnected()) {
+            const current = root.panelWorkspace(screen);
+            if (!panel || !current || panel.deviceId !== current.deviceId || panel.base !== current.base)
+                return;
+            const slot = ws - current.base;
+            if (slot >= 1 && slot <= current.capacity)
+                root.dispatch(`workspace panel:${current.deviceId}:${slot}`);
+        } else if (root.monitorFor(screen)) {
+            if (toggleActive)
+                root.toggleSpecial("special");
+            else
+                root.dispatch(`workspace desktop:${ws}`);
+        }
     }
 
     function toggleSpecial(name: string): void {

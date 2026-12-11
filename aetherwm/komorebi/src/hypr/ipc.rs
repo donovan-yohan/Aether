@@ -53,6 +53,15 @@ pub fn workspace_of(id: i64) -> Option<(usize, usize)> {
     Some((id / IDS_PER_MONITOR, id % IDS_PER_MONITOR))
 }
 
+fn valid_panel_device(id: &str) -> bool {
+    !id.is_empty() && !id.eq_ignore_ascii_case("UNKNOWN")
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_&.-".contains(&c))
+}
+
+fn panel_workspace_capacity(numbered: bool, existing: usize) -> usize {
+    if numbered { IDS_PER_MONITOR } else { IDS_PER_MONITOR.max(existing) }
+}
+
 // ------------------------------------------------------------------------------------------------ model
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +101,7 @@ pub struct Monitor {
     pub focused_workspace: usize,
     pub workspace_names: Vec<Option<String>>,
     numbered_slots: Option<Vec<usize>>,
+    device_id: String,
     appearance: Option<AppearanceSlot>,
 }
 
@@ -161,6 +171,7 @@ impl Model {
                 focused_workspace: focused_ws,
                 workspace_names: workspaces.iter().map(|ws| ws["name"].as_str().map(str::to_string)).collect(),
                 numbered_slots: None,
+                device_id: monitor["device_id"].as_str().unwrap_or_default().to_owned(),
                 appearance: AppearanceSlot::from_monitor(monitor),
             });
             for (w_idx, ws) in workspaces.iter().enumerate() {
@@ -351,6 +362,14 @@ impl Model {
                 .iter()
                 .enumerate()
                 .map(|(m, mon)| {
+                    let capacity = panel_workspace_capacity(mon.numbered_slots.is_some(), mon.workspace_names.len());
+                    let panel = (valid_panel_device(&mon.device_id) && mon.focused_workspace < capacity)
+                        .then(|| json!({
+                            "deviceId": mon.device_id,
+                            "base": workspace_id(m, 0) - 1,
+                            "slot": mon.focused_workspace + 1,
+                            "capacity": capacity,
+                        }));
                     json!({
                         "id": m,
                         "name": mon.name,
@@ -366,6 +385,7 @@ impl Model {
                         "x": mon.x,
                         "y": mon.y,
                         "activeWorkspace": self.ws_ref(m, mon.focused_workspace),
+                        "aetherWorkspacePanel": panel,
                         "aetherAppearance": mon.appearance.as_ref().map(|a| json!({
                             "version": 1, "deviceId": a.device_id, "slot": a.slot
                         })),
@@ -444,6 +464,7 @@ pub fn events_between(old: &Model, new: &Model) -> Vec<String> {
     if old.monitors.len() != new.monitors.len()
         || old.monitors.iter().zip(&new.monitors).any(|(a, b)| {
             a.name != b.name
+                || !a.device_id.eq_ignore_ascii_case(&b.device_id)
                 || a.appearance.as_ref().map(|item| &item.device_id)
                     != b.appearance.as_ref().map(|item| &item.device_id)
         })
@@ -814,8 +835,10 @@ pub fn handle_request(request: &str) -> String {
             let (dispatcher, arg) = args.split_once(' ').map_or((args, ""), |(d, a)| (d, a.trim()));
             match WM.lock().clone() {
                 Some(wm) => {
-                    run_dispatch(&wm, dispatcher, arg);
-                    "ok".into()
+                    match run_dispatch(&wm, dispatcher, arg) {
+                        Ok(()) => "ok".into(),
+                        Err(error) => format!("error: {error}"),
+                    }
                 }
                 None => "no window manager".into(),
             }
@@ -893,14 +916,36 @@ pub fn handle_request(request: &str) -> String {
     }
 }
 
-/// `workspace id:N` addresses a published workspace ID, including IDs on monitor 0.
+fn panel_workspace_monitor(wm: &WindowManager, device: &str, slot: usize) -> Option<usize> {
+    let mut matches = wm.monitors().iter().enumerate()
+        .filter(|(_, monitor)| monitor.device_id.eq_ignore_ascii_case(device));
+    let (index, monitor) = matches.next()?;
+    (matches.next().is_none() && slot < panel_workspace_capacity(super::numbered_workspaces(), monitor.workspaces().len()))
+        .then_some(index)
+}
+
+// A panel addresses a physical monitor and a 1-based local slot. The compatibility
+// workspace IDs are not unique when a legacy ring has more than ten workspaces.
+fn run_panel_workspace(wm: &Arc<Mutex<WindowManager>>, arg: &str) -> color_eyre::Result<()> {
+    let invalid = || color_eyre::eyre::eyre!("invalid panel workspace selector");
+    let (device, slot) = arg.split_once(':').ok_or_else(invalid)?;
+    if !valid_panel_device(device) || !slot.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let slot = slot.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).ok_or_else(invalid)?;
+    let monitor = super::special::canvas_leave_for_workspace(wm, |manager| {
+        if manager.is_paused { return None; }
+        panel_workspace_monitor(manager, device, slot)
+    }).ok_or_else(|| color_eyre::eyre::eyre!("panel workspace target unavailable"))?;
+
+    crate::process_command::run_command_if(
+        wm, crate::core::SocketMessage::FocusMonitorWorkspaceNumber(monitor, slot),
+        |manager| panel_workspace_monitor(manager, device, slot) == Some(monitor),
+    )
+}
+
 /// Bare workspace numbers 1-10 stay relative to the focused monitor.
 pub(super) fn cross_monitor_workspace_message(dispatcher: &str, arg: &str) -> Option<crate::core::SocketMessage> {
-    if dispatcher == "workspace" && let Some(id) = arg.strip_prefix("id:") {
-        let (monitor, slot) = workspace_of(i64::from(id.parse::<i32>().ok()?))?;
-        return Some(crate::core::SocketMessage::FocusMonitorWorkspaceNumber(monitor, slot));
-    }
-
     if matches!(dispatcher, "workspace" | "movetoworkspace" | "movetoworkspacesilent")
         && let Ok(id) = arg.split(',').next().unwrap_or("").trim().parse::<i64>()
         && id > IDS_PER_MONITOR as i64
@@ -916,12 +961,16 @@ pub(super) fn cross_monitor_workspace_message(dispatcher: &str, arg: &str) -> Op
     None
 }
 
-pub fn run_dispatch(wm: &Arc<Mutex<WindowManager>>, dispatcher: &str, arg: &str) {
+pub fn run_dispatch(wm: &Arc<Mutex<WindowManager>>, dispatcher: &str, arg: &str) -> color_eyre::Result<()> {
+    if dispatcher == "workspace" && let Some(panel) = arg.strip_prefix("panel:") {
+        return run_panel_workspace(wm, panel);
+    }
     if let Some(message) = cross_monitor_workspace_message(dispatcher, arg) {
         let _ = crate::process_command::run_command(wm, message);
-        return;
+    } else {
+        super::binds::run(wm, dispatcher, arg);
     }
-    super::binds::run(wm, dispatcher, arg);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -950,6 +999,24 @@ mod tests {
         assert_eq!(workspace_of(15), Some((1, 4)));
         assert_eq!(workspace_of(3), Some((0, 2)));
         assert_eq!(workspace_of(0), None);
+    }
+
+    #[test]
+    fn panel_rows_preserve_both_sides_of_collided_workspace_id() {
+        let mut state = state();
+        let monitors = state["monitors"]["elements"].as_array_mut().unwrap();
+        monitors[0]["device_id"] = json!("LG-fixture");
+        monitors[0]["workspaces"]["focused"] = json!(10);
+        monitors[0]["workspaces"]["elements"].as_array_mut().unwrap().resize(11, json!({}));
+        monitors[1]["device_id"] = json!("XP-fixture");
+        monitors[1]["workspaces"]["focused"] = json!(0);
+        let rows = Model::from_state(&state).monitors_json();
+        assert_eq!(rows[0]["activeWorkspace"]["id"], 11);
+        assert_eq!(rows[1]["activeWorkspace"]["id"], 11);
+        assert_eq!(rows[0]["aetherWorkspacePanel"], json!({"deviceId": "LG-fixture", "base": 0, "slot": 11, "capacity": 11}));
+        assert_eq!(rows[1]["aetherWorkspacePanel"], json!({"deviceId": "XP-fixture", "base": 10, "slot": 1, "capacity": 10}));
+        state["monitors"]["elements"][1]["device_id"] = json!("UNKNOWN");
+        assert!(Model::from_state(&state).monitors_json()[1]["aetherWorkspacePanel"].is_null());
     }
 
     #[test]

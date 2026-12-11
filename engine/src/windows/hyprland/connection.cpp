@@ -662,6 +662,23 @@ bool wmForwarded(const QByteArray& name) {
 
 } // namespace
 
+bool HyprlandIpc::wmConnected() const {
+	return this->mWmMode || (this->wmSocket && this->wmSocket->state() == QLocalSocket::ConnectedState);
+}
+
+void HyprlandIpc::dispatchPanelWorkspace(const QString& request) {
+	if (!this->wmSocket || this->wmSocket->state() != QLocalSocket::ConnectedState) return;
+	ULONG eventPid = 0;
+	const auto eventHandle = reinterpret_cast<HANDLE>(this->wmSocket->socketDescriptor());
+	if (!GetNamedPipeServerProcessId(eventHandle, &eventPid) || !eventPid) return;
+	std::thread([pipe = this->wmRequestPipe, payload = "dispatch " + request.toUtf8(), eventPid]() {
+		// Wait off the UI thread. A busy pipe or uncertain reply never switches a
+		// Windows desktop and never replays a possibly accepted click.
+		if (wmRequest(pipe, payload, eventPid) != "ok")
+			qCWarning(logWmLink) << "Panel workspace selection not acknowledged by the window manager";
+	}).detach();
+}
+
 std::optional<HyprlandWorkspace*> HyprlandIpc::wmWorkspaceForAddress(quint64 address) const {
 	auto it = this->wmClientWorkspace.constFind(address);
 	if (it == this->wmClientWorkspace.constEnd()) return std::nullopt;
@@ -761,6 +778,7 @@ void HyprlandIpc::wmRefresh() {
 			rows.append(QVariantMap {
 			    {QStringLiteral("name"), name.toVariant()},
 			    {QStringLiteral("aetherAppearance"), token.toVariant()},
+			    {QStringLiteral("aetherWorkspacePanel"), row["aetherWorkspacePanel"].toVariant()},
 			    {QStringLiteral("activeWorkspaceId"), row["activeWorkspace"].toObject()["id"].toVariant()},
 			});
 		}

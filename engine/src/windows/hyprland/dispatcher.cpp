@@ -237,6 +237,19 @@ void Dispatcher::dispatch(const QString& request) {
 	auto space = trimmed.indexOf(' ');
 	auto name = space == -1 ? trimmed : trimmed.left(space);
 	auto args = space == -1 ? QString() : trimmed.mid(space + 1).trimmed();
+	if (name == "workspace" && args.startsWith("panel:")) {
+		this->ipc->dispatchPanelWorkspace(trimmed);
+		return;
+	}
+	if (name == "workspace" && args.startsWith("desktop:")) {
+		// Standalone Windows desktops are shared. Never interpret a WM target here.
+		if (!this->ipc->wmConnected()) {
+			bool ok = false;
+			const auto id = args.mid(8).toInt(&ok);
+			if (ok && id > 0) this->focusWorkspace(QString::number(id));
+		}
+		return;
+	}
 	// a dispatch aimed at another window (address:/pid:/class:/title:) stays here: the window manager's
 	// dispatchers act on the active window for now and would hit the wrong one
 	static const QRegularExpression targeted(R"((address|pid|class|title|initialclass|initialtitle|tag):)");
@@ -471,16 +484,7 @@ void Dispatcher::dispatchClassic(const QString& name, const QString& args) {
 	auto* tracker = this->ipc->tracker();
 
 	if (name == "workspace") {
-		if (args.startsWith("id:")) {
-			// Without AetherWM, Windows virtual desktops are shared by all displays.
-			if (!this->ipc->wmMode()) {
-				bool ok = false;
-				const auto id = args.mid(3).toInt(&ok);
-				if (ok && id > 0) this->focusWorkspace(QString::number(id));
-			}
-		} else {
-			this->focusWorkspace(args);
-		}
+		this->focusWorkspace(args);
 	} else if (name == "movetoworkspace" || name == "movetoworkspacesilent") {
 		auto comma = args.indexOf(',');
 		auto workspace = comma == -1 ? args : args.left(comma);

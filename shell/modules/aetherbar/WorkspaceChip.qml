@@ -18,11 +18,13 @@ Chip {
                 o[l[i].id] = true;
         return o;
     }
-    // each monitor has its own group of workspaces (1-N, N+1-2N... as Caelestia's bar): show this screen's group
     readonly property var mon: wsChip.screen ? Hypr.monitorFor(wsChip.screen) : null
-    readonly property int activeId: mon && mon.activeWorkspace ? mon.activeWorkspace.id : Hypr.activeWsId
     readonly property int count: Math.max(1, AetherBarConfig.workspaces)
-    readonly property int base: Math.floor(Math.max(0, activeId - 1) / count) * count
+    readonly property var panelRoute: Hypr.panelWorkspace(wsChip.screen)
+    readonly property var panelGroup: Hypr.panelWorkspaceGroup(panelRoute, count)
+    readonly property int activeId: panelRoute ? panelRoute.base + panelRoute.slot : mon?.activeWorkspace?.id ?? Hypr.activeWsId
+    readonly property int base: panelGroup?.base ?? Math.floor(Math.max(0, activeId - 1) / count) * count
+    readonly property int visibleCount: panelGroup?.count ?? count
     readonly property real dot: wsChip.barH - 18
     readonly property var appearance: {
         const owner = ShellState.componentsFor(wsChip.screen)?.appearance;
@@ -37,8 +39,8 @@ Chip {
         ? appearance.inkFor(activeFill) : AetherStyle.palette.m3onPrimary
     onWheel: e => {
         const next = wsChip.activeId + (e.angleDelta.y < 0 ? 1 : -1);
-        if (wsChip.mon && next > wsChip.base && next <= wsChip.base + wsChip.count)
-            Hypr.focusPanelWorkspace(next);
+        if (next > wsChip.base && next <= wsChip.base + wsChip.visibleCount)
+            Hypr.focusPanelWorkspace(next, wsChip.screen, wsChip.panelRoute, false);
     }
     Item {
         width: wsRow.width
@@ -57,7 +59,7 @@ Chip {
             id: wsRow
             spacing: 4
             Repeater {
-                model: wsChip.count
+                model: wsChip.visibleCount
                 Item {
                     id: cell
                     required property int index
@@ -89,7 +91,7 @@ Chip {
                         anchors.fill: parent
                         anchors.margins: -2
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: if (wsChip.mon && !cell.on) Hypr.focusPanelWorkspace(cell.ws)
+                        onClicked: if (!cell.on || wsChip.panelRoute) Hypr.focusPanelWorkspace(cell.ws, wsChip.screen, wsChip.panelRoute, false)
                     }
                 }
             }

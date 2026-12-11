@@ -18,27 +18,34 @@ ClipRect {
 
     readonly property HyprlandMonitor monitor: Hypr.monitorFor(screen)
     readonly property bool onSpecial: monitor?.lastIpcObject.specialWorkspace?.name !== ""
-    readonly property int activeWsId: monitor.activeWorkspace?.id ?? 1
+    readonly property int activeWsId: panelRoute ? panelRoute.base + panelRoute.slot : monitor?.activeWorkspace?.id ?? 1
     readonly property int activeWsIdx: workspaceIndex(activeWsId)
     readonly property int shown: Math.max(1, Config.bar.workspaces.shown)
+    readonly property var panelRoute: Hypr.panelWorkspace(screen)
+    readonly property var panelGroup: Hypr.panelWorkspaceGroup(panelRoute, shown)
 
     readonly property var wsIds: {
         if (Config.bar.workspaces.showUnoccupied)
             return Array.from({
-                length: shown
-            }, (_, i) => i + 1);
+                length: panelGroup?.count ?? shown
+            }, (_, i) => (panelGroup?.base ?? 0) + i + 1);
 
-        const allMonitors = !Config.bar.workspaces.perMonitor;
+        const allMonitors = !panelRoute && !Config.bar.workspaces.perMonitor;
         const ignoredTags = GlobalConfig.bar.workspaces.ignoredTags;
-        const workspaces = Hypr.workspaces.values.filter(w => w.id > 0 && (allMonitors || w.monitor === root.monitor) && (w.id === activeWsId || w.toplevels.values.some(t => !Hypr.isToplevelIgnored(t, ignoredTags))));
-        const currentIdx = workspaces.findIndex(w => w.id === activeWsId);
+        let ids = Hypr.workspaces.values.filter(w => w.id > 0 && (allMonitors || w.monitor === root.monitor)
+            && (!panelRoute || w.id > panelRoute.base && w.id <= panelRoute.base + panelRoute.capacity)
+            && (w.id === activeWsId || w.toplevels.values.some(t => !Hypr.isToplevelIgnored(t, ignoredTags)))).map(w => w.id);
+        // A collided compatibility ID may not resolve to this monitor's Workspace object.
+        if (panelRoute)
+            ids = [...new Set([...ids, activeWsId])].sort((a, b) => a - b);
+        const currentIdx = ids.indexOf(activeWsId);
         if (currentIdx < 0)
             return [];
 
-        const end = CUtils.clamp(currentIdx + 1, Math.min(shown, workspaces.length), workspaces.length);
+        const end = CUtils.clamp(currentIdx + 1, Math.min(shown, ids.length), ids.length);
         const start = Math.max(0, end - shown);
 
-        return workspaces.slice(start, end).map(w => w.id);
+        return ids.slice(start, end);
     }
 
     readonly property var workspaces: {
@@ -50,6 +57,8 @@ ClipRect {
     readonly property int groupOffset: {
         if (!Config.bar.workspaces.showUnoccupied)
             return 0;
+        if (panelGroup)
+            return panelGroup.base;
         return Math.floor((activeWsId - 1) / shown) * shown;
     }
 
@@ -58,6 +67,8 @@ ClipRect {
     function workspaceIndex(id: int): int {
         if (!Config.bar.workspaces.showUnoccupied)
             return wsIds.indexOf(id);
+        if (panelGroup)
+            return id - panelGroup.base - 1;
 
         let index = id - 1;
         while (index < 0)
@@ -173,12 +184,9 @@ ClipRect {
             anchors.fill: workspaces
             onClicked: event => {
                 const ws = (workspaces.itemAt(event.x, event.y) as Workspace)?.ws;
-                if (!root.monitor || !ws)
+                if (!ws)
                     return;
-                if (Hypr.focusedMonitor === root.monitor && Hypr.activeWsId === ws)
-                    Hypr.toggleSpecial("special");
-                else
-                    Hypr.focusPanelWorkspace(ws);
+                Hypr.focusPanelWorkspace(ws, root.screen, root.panelRoute, Hypr.activeWsId === ws);
             }
         }
 
