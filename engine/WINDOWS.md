@@ -171,6 +171,12 @@ For the active window, prefer `ToplevelManager.activeToplevel` from `Quickshell.
 | `Services.Pam`, `Services.Polkit`, `WlSessionLock` | inert stand-ins: Windows has its own lock screen and UAC |
 | `DesktopEntries`, `Quickshell.iconPath` | the Start menu's apps folder and Shell icons |
 
+If the shell restarts while using Windows media controls, you can opt out of timeline reads.
+Set `QS_WINDOWS_DISABLE_MEDIA_TIMELINE=1` for the shell process, or add
+`//@ pragma Env QS_WINDOWS_DISABLE_MEDIA_TIMELINE = 1` before the first `import` in your shell config.
+Restart the shell to apply the change. Track info, cover art, and playback controls still work, but
+progress, duration, and scrubbing are unavailable. Remove the setting and restart to restore them.
+
 `Quickshell.Windows` adds Windows-only singletons: `Network` (Wi-Fi included), `Brightness` (DDC/CI and WMI),
 `Clipboard` (history), `Screenshot` and `Ocr`, `ScreenRecorder`, `Wallpaper`, `Displays`, `Session`
 (lock, sign out, restart...), `Taskbar`, `Autostart`, `Credentials`, `Keyboard`, `Input`, `IdlePower`,
