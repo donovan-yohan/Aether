@@ -248,6 +248,11 @@ PARK_TYPES
     type Origins = HashMap<isize, ParkState>;
     static PARKED: LazyLock<Lock<Origins>> = LazyLock::new(|| Lock(Mutex::default()));
     pub fn reserve_park_owned(_: isize, _: Option<(u32, u32)>, _: bool) -> impl FnOnce() { || panic!("unexpected park") }
+    pub fn retire_replaced_park(_: isize) {}
+    pub fn has_park_for_owner(_: isize, _: (u32, u32)) -> bool { panic!("unexpected tile park lookup") }
+    pub fn reserve_park_for_current(_: isize, _: Option<(u32, u32)>, _: bool, _: bool) -> Option<impl FnOnce()> {
+        Some(|| panic!("unexpected tile park"))
+    }
     pub fn seed(hwnd: isize, x: i32, y: i32) {
         let origin = Arc::new(Lock(Mutex::new(Some((x, y)))));
         PARKED.lock().insert(hwnd, ParkState { owner: Some(WindowsApi::window_thread_process_id(hwnd)), active: Some(Arc::clone(&origin)), recovery: Some(origin), restoring: None });

@@ -99,12 +99,37 @@ pub fn is_parked(hwnd: isize) -> bool {
         .is_some_and(|state| state.active.is_some())
 }
 
+/// A pending restore or failed native move still owns the visibility backend,
+/// even though it is no longer an active park for layout and drag purposes.
+pub(crate) fn has_park_for_owner(hwnd: isize, owner: (u32, u32)) -> bool {
+    PARKED
+        .lock()
+        .get(&hwnd)
+        .is_some_and(|state| state.owner == Some(owner) && !state.empty())
+}
+
+/// An ordinary hide on a verified replacement starts its own visibility
+/// history. Its later uncloak must not be refused by the old park ticket.
+pub(crate) fn retire_replaced_park(hwnd: isize) {
+    let mut parked = PARKED.lock();
+    let Some(previous) = parked.get(&hwnd).and_then(|state| state.owner) else {
+        return;
+    };
+    let owner = WindowsApi::window_thread_process_id(hwnd);
+    if owner.0 == 0 || owner.1 == 0 || owner == previous {
+        return;
+    }
+    if parked.remove(&hwnd).is_some_and(|state| state.recovery.is_some()) {
+        save(&parked);
+    }
+}
+
 pub fn park(hwnd: isize) {
     reserve_park_owned(hwnd, None, true)();
 }
 
 pub(crate) fn reserve_park_owned(hwnd: isize, expected: Option<(u32, u32)>, inline: bool) -> impl FnOnce() {
-    let run = reserve_park_for_current(hwnd, expected, inline);
+    let run = reserve_park_for_current(hwnd, expected, inline, expected.is_some());
     move || {
         if let Some(run) = run {
             run();
@@ -112,10 +137,11 @@ pub(crate) fn reserve_park_owned(hwnd: isize, expected: Option<(u32, u32)>, inli
     }
 }
 
-fn reserve_park_for_current(
+pub(crate) fn reserve_park_for_current(
     hwnd: isize,
     expected: Option<(u32, u32)>,
     inline: bool,
+    stale_repair: bool,
 ) -> Option<impl FnOnce()> {
     let mut parked = PARKED.lock();
     let owner = WindowsApi::window_thread_process_id(hwnd);
@@ -142,7 +168,7 @@ fn reserve_park_for_current(
     let run = WindowsApi::reserve_park_placement(
         hwnd,
         owner,
-        expected.is_some(),
+        stale_repair,
         inline,
         move |place| {
             {
@@ -217,19 +243,34 @@ pub(crate) fn repark_if_parked(
     completion: &mut Option<ModifierDragCompletion>,
 ) -> eyre::Result<bool> {
     let parked = PARKED.lock();
-    let Some(origin) = parked.get(&hwnd).and_then(|state| state.active.as_ref()) else {
+    let Some(drag) = completion.as_ref() else {
         return Ok(false);
     };
-    WindowsApi::defer_modifier_repair(
-        hwnd,
-        ModifierRecovery::Park {
-            x: PARK_X,
-            y: PARK_Y,
-            origin: Arc::clone(origin),
-        },
-        completion.take().unwrap(),
-    )?;
+    let Some(recovery) = modifier_park(&parked, hwnd, drag) else {
+        return Ok(false);
+    };
+    WindowsApi::defer_modifier_repair(hwnd, recovery, completion.take().unwrap())?;
     Ok(true)
+}
+
+// The writer validates the drag owner, but a reused HWND can still have the
+// previous owner's park. Check both identities before admitting either repair.
+fn modifier_park(
+    parked: &HashMap<isize, ParkState>,
+    hwnd: isize,
+    drag: &ModifierDragCompletion,
+) -> Option<ModifierRecovery> {
+    use crate::window_manager_event::ModifierDragKind;
+    let (ModifierDragKind::Move { owner } | ModifierDragKind::Resize { owner, .. }) = drag.1;
+    let state = parked.get(&hwnd)?;
+    if drag.0 != hwnd || state.owner != Some(owner) {
+        return None;
+    }
+    Some(ModifierRecovery::Park {
+        x: PARK_X,
+        y: PARK_Y,
+        origin: Arc::clone(state.active.as_ref()?),
+    })
 }
 
 pub fn unpark(hwnd: isize) {
@@ -254,6 +295,9 @@ pub(crate) fn reserve_unpark_for_owner(
     let Some(state) = parked.get_mut(&hwnd) else {
         return Ok(None);
     };
+    // Ordinary restores must also carry the park's native identity, not
+    // resample a recycled HWND and replay the previous owner's coordinates.
+    let expected_owner = expected_owner.or(state.owner);
     if expected_owner.is_some_and(|owner| {
         state.owner != Some(owner) || WindowsApi::window_thread_process_id(hwnd) != owner
     }) {
@@ -363,15 +407,7 @@ pub(crate) fn recover_visible_preview(
     completion: ModifierDragCompletion,
 ) -> eyre::Result<()> {
     let parked = PARKED.lock();
-    let recovery = if let Some(origin) = parked.get(&hwnd).and_then(|state| state.active.as_ref()) {
-        ModifierRecovery::Park {
-            x: PARK_X,
-            y: PARK_Y,
-            origin: Arc::clone(origin),
-        }
-    } else {
-        ModifierRecovery::Layout(layout)
-    };
+    let recovery = modifier_park(&parked, hwnd, &completion).unwrap_or(ModifierRecovery::Layout(layout));
     WindowsApi::defer_modifier_repair(hwnd, recovery, completion)
 }
 

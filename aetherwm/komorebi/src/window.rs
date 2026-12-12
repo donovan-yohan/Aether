@@ -76,6 +76,16 @@ static DESKTOP_HIDDEN: std::sync::LazyLock<parking_lot::Mutex<HashMap<isize, Des
 static STALE_HIDE_WRITES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<isize>>> =
     std::sync::LazyLock::new(Default::default);
 
+// The shell can cloak an entire owner group. Select the existing per-HWND
+// park backend for independently managed app tiles on different displays.
+#[derive(Clone, Copy)]
+struct TilePark {
+    native: (u32, u32),
+    eligible: bool,
+}
+
+static TILE_PARKS: std::sync::LazyLock<parking_lot::Mutex<HashMap<isize, TilePark>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 pub static MINIMUM_WIDTH: AtomicI32 = AtomicI32::new(0);
 pub static MINIMUM_HEIGHT: AtomicI32 = AtomicI32::new(0);
@@ -554,6 +564,91 @@ impl Window {
         }
     }
 
+    pub(crate) fn index_owned_tiles(monitors: &std::collections::VecDeque<crate::monitor::Monitor>) {
+        Self::refresh_owned_tiles(monitors, true);
+    }
+
+    pub(crate) fn refresh_owned_tiles(
+        monitors: &std::collections::VecDeque<crate::monitor::Monitor>,
+        routes_changed: bool,
+    ) {
+        use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
+
+        // known_hwnds conflates tiles with floats/maximized windows, and
+        // monitor removal can edit it directly. Compare actual tiled routes
+        // before doing any native lookups. Stack and focus order don't matter.
+        static DISPLAYS: std::sync::LazyLock<std::sync::Mutex<HashMap<isize, usize>>> =
+            std::sync::LazyLock::new(Default::default);
+        let tiled = || {
+            monitors.iter().enumerate().flat_map(|(display, monitor)| {
+                monitor.workspaces().iter().flat_map(move |workspace| {
+                    workspace
+                        .containers()
+                        .iter()
+                        .chain(&workspace.monocle_container)
+                        .flat_map(|container| container.windows())
+                        .map(move |window| (window.hwnd, display))
+                })
+            })
+        };
+        if !routes_changed {
+            let previous = DISPLAYS.lock().unwrap();
+            let mut count = 0;
+            if tiled().all(|(hwnd, display)| {
+                count += 1;
+                previous.get(&hwnd) == Some(&display)
+            }) && count == previous.len() {
+                return;
+            }
+        }
+        let tiles: HashMap<_, _> = tiled().collect();
+        let mut next = HashMap::new();
+        for (&child, &display) in &tiles {
+            let window = Self::from(child);
+            let Ok(owner) = (unsafe { GetWindow(window.hwnd(), GW_OWNER) }) else {
+                continue;
+            };
+            let owner = owner.0 as isize;
+            if tiles.get(&owner).is_none_or(|&other| other == display)
+                || !window.ex_style().is_ok_and(|s| s.contains(ExtendedWindowStyle::APPWINDOW))
+            {
+                continue;
+            }
+            let native = WindowsApi::window_thread_process_id(child);
+            if native.0 != 0 && native.1 != 0 && WindowsApi::window_thread_process_id(owner) == native {
+                for hwnd in [owner, child] {
+                    next.insert(hwnd, TilePark { native, eligible: true });
+                }
+            }
+        }
+
+        // Publish between visibility admissions. Otherwise a peer can disappear
+        // between tile selection and the reservation that owns its inverse.
+        let _hidden = HIDDEN_HWNDS.lock();
+        let mut current = TILE_PARKS.lock();
+        for (&hwnd, previous) in current.iter() {
+            if !next.contains_key(&hwnd)
+                && park::has_park_for_owner(hwnd, previous.native)
+                && monitors.iter().flat_map(|m| m.workspaces()).any(|w| w.contains_window(hwnd))
+            {
+                next.insert(hwnd, TilePark {
+                    native: previous.native,
+                    eligible: false,
+                });
+            }
+        }
+        *current = next;
+        *DISPLAYS.lock().unwrap() = tiles;
+    }
+
+    pub(crate) fn has_tile_park(self) -> bool {
+        let owner = TILE_PARKS.lock().get(&self.hwnd).map(|tile| tile.native);
+        owner.is_some_and(|owner| {
+            WindowsApi::window_thread_process_id(self.hwnd) == owner
+                && park::has_park_for_owner(self.hwnd, owner)
+        })
+    }
+
     pub fn is_maximized(self) -> bool {
         WindowsApi::is_zoomed(self.hwnd)
     }
@@ -810,9 +905,10 @@ impl Window {
         }
         // An already-admitted show is ahead of the ordinary hide below. This
         // new backend owns the subsequent restore, not the retiring reveal.
+        let already_hidden = programmatically_hidden_hwnds.contains(&self.hwnd);
         if expected.is_none() {
             DESKTOP_HIDDEN.lock().remove(&self.hwnd);
-            if !programmatically_hidden_hwnds.contains(&self.hwnd) {
+            if !already_hidden {
                 programmatically_hidden_hwnds.push(self.hwnd);
             }
         }
@@ -829,9 +925,30 @@ impl Window {
                 SW_MINIMIZE,
                 inline,
             )),
-            HidingBehaviour::Cloak if crate::com::cloak_available() => Box::new(
-                WindowsApi::reserve_cloak_window_owned(self.hwnd, expected, 2, inline),
-            ),
+            HidingBehaviour::Cloak if crate::com::cloak_available() => {
+                if let Some(owner) = self.tile_park_owner(already_hidden) {
+                    if expected.is_some_and(|expected| expected != owner) {
+                        return;
+                    }
+                    let Some(run) = park::reserve_park_for_current(
+                        self.hwnd,
+                        Some(owner),
+                        inline,
+                        expected.is_some(),
+                    ) else {
+                        if !already_hidden && expected.is_none() {
+                            programmatically_hidden_hwnds.retain(|&hwnd| hwnd != self.hwnd);
+                        }
+                        return;
+                    };
+                    Box::new(run)
+                } else {
+                    if expected.is_none() {
+                        park::retire_replaced_park(self.hwnd);
+                    }
+                    Box::new(WindowsApi::reserve_cloak_window_owned(self.hwnd, expected, 2, inline))
+                }
+            }
             HidingBehaviour::Cloak => {
                 Box::new(park::reserve_park_owned(self.hwnd, expected, inline))
             }
@@ -841,6 +958,24 @@ impl Window {
         if hide_border {
             border_manager::hide_border(self.hwnd);
         }
+    }
+
+    fn tile_park_owner(self, already_hidden: bool) -> Option<(u32, u32)> {
+        let tile = TILE_PARKS.lock().get(&self.hwnd).copied()?;
+        if WindowsApi::window_thread_process_id(self.hwnd) != tile.native {
+            return None;
+        }
+        // Park admission, native completion and recovery belong to one ledger.
+        // A re-hide can arrive after logical unpark but before native return.
+        if park::has_park_for_owner(self.hwnd, tile.native) {
+            return Some(tile.native);
+        }
+        (tile.eligible
+            && !already_hidden
+            && self.is_visible()
+            && !self.is_miminized()
+            && !self.is_cloaked().unwrap_or(true))
+            .then_some(tile.native)
     }
 
     pub fn hide(self) {

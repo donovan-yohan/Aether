@@ -127,6 +127,8 @@ fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result<()>
             )?;
         }
 
+        // Reaping edits known_hwnds directly, bypassing the ordinary reindex.
+        Window::index_owned_tiles(wm.monitors());
         if update_borders {
             border_manager::send_notification(None);
         }
