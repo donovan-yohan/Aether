@@ -18,7 +18,8 @@ Item {
     property bool _notifiedLimit: false
 
     function start() {
-        xkbXmlBase.running = true;
+        if (Qt.platform.os !== "windows")
+            xkbXmlBase.running = true;
         getKbLayoutOpt.running = true;
     }
 

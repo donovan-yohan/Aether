@@ -64,7 +64,7 @@ Singleton {
         interval: 1000
         onTriggered: storage.setText(JSON.stringify(root.notClosed.map(n => ({
                     time: n.time,
-                    id: n.id,
+                    notificationId: n.notificationId,
                     summary: n.summary,
                     body: n.body,
                     appIcon: n.appIcon,
@@ -73,8 +73,7 @@ Singleton {
                     expireTimeout: n.expireTimeout,
                     urgency: n.urgency,
                     resident: n.resident,
-                    hasActionIcons: n.hasActionIcons,
-                    actions: n.actions
+                    hasActionIcons: n.hasActionIcons
                 }))))
     }
 
@@ -122,6 +121,8 @@ Singleton {
                     properties.notificationId = properties.id;
 
                 delete properties.id;
+                // Old history contains button labels but JSON could not retain their invoke callbacks.
+                delete properties.actions;
                 root.list.push(notifComp.createObject(root, properties));
             }
             root.list.sort((a, b) => b.time - a.time);
