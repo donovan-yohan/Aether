@@ -36,6 +36,9 @@ impl Container {
 #[derive(Clone, Copy, Default)]
 struct Window { hwnd: isize }
 impl Window {
+    // Synthetic handles have no Win32 owner relationship. The owned-tile host tests that boundary.
+    fn index_owned_tiles(_: &VecDeque<Monitor>) {}
+    fn refresh_owned_tiles(_: &VecDeque<Monitor>, _: bool) {}
     fn restore(&mut self) { unreachable!("not a native restoration fixture") }
     fn exe(&self) -> Result<()> {
         if self.hwnd < 0 { Err("unreadable synthetic HWND".into()) } else { Ok(()) }

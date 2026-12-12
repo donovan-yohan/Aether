@@ -35,6 +35,9 @@ def run():
     harness = HARNESS.replace("LANE_PATH", json.dumps(str(src / "placement_lane.rs"), ensure_ascii=False))
     harness = harness.replace("PARK_PATH", json.dumps(str(src / "park.rs"), ensure_ascii=False))
     harness = harness.replace("RESERVE_PARK", item(api, "    pub(crate) fn reserve_park_placement("))
+    harness = harness.replace("DEFER_REPAIR", item(api, "    pub(crate) fn defer_modifier_repair("))
+    harness = harness.replace("ENQUEUE", item(api, "fn enqueue_placement("))
+    harness = harness.replace("DRAG_KIND", item((src / "window_manager_event.rs").read_text(), "pub enum ModifierDragKind"))
     window = (src / "window.rs").read_text()
     marker_impl = ''
     if "pub(crate) fn begin_stale_hide_marker(" in window:
@@ -87,6 +90,7 @@ const PARK: Point = (-24000, -24000);
 const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(4);
 static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| std::env::var_os("AETHER_TEST_DATA").unwrap().into());
 static NATIVE: LazyLock<Mutex<HashMap<isize, Point>>> = LazyLock::new(Mutex::default);
+static OWNERS: LazyLock<Mutex<HashMap<isize, (u32, u32)>>> = LazyLock::new(Mutex::default);
 static WRITES: Mutex<Vec<(isize, Point)>> = Mutex::new(Vec::new());
 static FAIL: Mutex<Option<(isize, Point)>> = Mutex::new(None);
 type Hold = (isize, Point, Sender<()>, Receiver<()>);
@@ -116,7 +120,15 @@ mod core {
     pub struct Rect(pub i32, pub i32);
     pub type Result<T> = color_eyre::eyre::Result<T>;
 }
-mod hypr { pub mod binds { pub struct ModifierDragCompletion; } }
+mod window_manager_event {
+    #[derive(Copy, Clone)]
+    DRAG_KIND
+}
+mod hypr { pub mod binds {
+    pub struct ModifierDragCompletion(pub isize, pub crate::window_manager_event::ModifierDragKind);
+} }
+mod process_event { pub fn before_modifier_recovery(_: isize) {} }
+macro_rules! as_ptr { ($hwnd:expr) => { $hwnd }; }
 mod windows_api {
     pub enum ModifierRecovery {
         Park { x: i32, y: i32, origin: crate::park::ParkOrigin },
@@ -169,6 +181,10 @@ struct Window;
 impl Window {
 STALE_MARKER_IMPL
 }
+use windows_api::ModifierRecovery;
+use Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::GetWindowRect};
+struct WindowPlacementAnimation { ticket: Ticket }
+ENQUEUE
 struct WindowsApi;
 fn native_placement(hwnd: isize, owner: (u32, u32), write: impl FnOnce() -> eyre::Result<()> + Send + 'static)
     -> impl FnOnce() -> eyre::Result<()> + Send + 'static {
@@ -185,14 +201,16 @@ impl WindowsApi {
         REPAIR_CAN_RUN.load(Ordering::Acquire)
     }
     fn window_thread_process_id(hwnd: isize) -> (u32, u32) {
-        if NATIVE.lock().contains_key(&hwnd) { (1, 1) } else { (0, 0) }
+        if !NATIVE.lock().contains_key(&hwnd) { return (0, 0); }
+        OWNERS.lock().get(&hwnd).copied().unwrap_or((1, 1))
     }
     fn move_outer_origin_now(hwnd: isize, x: i32, y: i32, _: bool) -> eyre::Result<()> {
         effect(hwnd, (x, y))
     }
-    fn defer_modifier_repair(_: isize, _: windows_api::ModifierRecovery, _: hypr::binds::ModifierDragCompletion) -> eyre::Result<()> {
-        panic!("unexpected modifier placement")
+    fn position_window_now(hwnd: isize, rect: &core::Rect, _: bool) -> eyre::Result<()> {
+        effect(hwnd, (rect.0, rect.1))
     }
+DEFER_REPAIR
     fn place_animation(hwnd: isize, layout: &core::Rect, _: bool, ticket: &Ticket, _: bool) -> eyre::Result<()> {
         let layout = *layout;
         placement_lane::dispatch(hwnd, true, Some(ticket), move || effect(hwnd, (layout.0, layout.1)), |_| {})
@@ -236,6 +254,60 @@ mod tests {
         (observe, release)
     }
     fn settled(hwnd: isize) { placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap(); }
+
+    use hypr::binds::ModifierDragCompletion;
+    use window_manager_event::ModifierDragKind::{Move as DragMove, Resize};
+
+    fn preview_after_park(hwnd: isize, owner: (u32, u32)) {
+        NATIVE.lock().insert(hwnd, (210, 310));
+        park::park(hwnd);
+        assert_eq!(NATIVE.lock()[&hwnd], PARK);
+        OWNERS.lock().insert(hwnd, owner);
+        NATIVE.lock().insert(hwnd, (420, 520));
+    }
+
+    #[test]
+    fn replacement_move_keeps_its_completion_and_visible_position() {
+        let hwnd = 251;
+        let owner = (2, 1);
+        preview_after_park(hwnd, owner);
+        let mut completion = Some(ModifierDragCompletion(hwnd, DragMove { owner }));
+        let repaired = park::repark_if_parked(hwnd, &mut completion).unwrap();
+        settled(hwnd);
+        assert_eq!(NATIVE.lock()[&hwnd], (420, 520));
+        assert!(!repaired && completion.is_some());
+    }
+
+    #[test]
+    fn replacement_resize_rolls_back_to_layout_instead_of_old_park() {
+        let hwnd = 252;
+        let owner = (1, 2);
+        preview_after_park(hwnd, owner);
+        let completion = ModifierDragCompletion(hwnd, Resize { owner, delta: (8, 0) });
+        park::recover_visible_preview(hwnd, core::Rect(620, 720), completion).unwrap();
+        settled(hwnd);
+        assert_eq!(NATIVE.lock()[&hwnd], (620, 720));
+    }
+
+    #[test]
+    fn matching_drag_reasserts_the_park_and_preserves_its_origin() {
+        let owner = (1, 1);
+        for hwnd in [253, 254] {
+            preview_after_park(hwnd, owner);
+            if hwnd == 253 {
+                let mut completion = Some(ModifierDragCompletion(hwnd, DragMove { owner }));
+                assert!(park::repark_if_parked(hwnd, &mut completion).unwrap());
+                assert!(completion.is_none());
+            } else {
+                let completion = ModifierDragCompletion(hwnd, Resize { owner, delta: (8, 0) });
+                park::recover_visible_preview(hwnd, core::Rect(620, 720), completion).unwrap();
+            }
+            settled(hwnd);
+            assert_eq!(NATIVE.lock()[&hwnd], PARK);
+            park::unpark(hwnd);
+            assert_eq!(NATIVE.lock()[&hwnd], (210, 310));
+        }
+    }
 
     #[test]
     fn same_target_command_discards_only_the_departing_windows_tile_authority() {

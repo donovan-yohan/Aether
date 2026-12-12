@@ -145,6 +145,11 @@ mod park {
     #[allow(dead_code)]
     pub fn reserve_unpark_for_owner(_: isize, _: bool, _: Option<(u32, u32)>) -> std::result::Result<Option<impl FnOnce()>, ()> { Ok(None::<fn()>) }
     pub fn reserve_park_owned(_: isize, _: Option<(u32, u32)>, _: bool) -> impl FnOnce() { || panic!("unexpected park") }
+    pub fn retire_replaced_park(_: isize) {}
+    pub fn has_park_for_owner(_: isize, _: (u32, u32)) -> bool { panic!("unexpected tile park lookup") }
+    pub fn reserve_park_for_current(_: isize, _: Option<(u32, u32)>, _: bool, _: bool) -> Option<impl FnOnce()> {
+        Some(|| panic!("unexpected tile park"))
+    }
 }
 mod border_manager {
     pub fn hide_border(_: isize) {}

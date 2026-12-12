@@ -258,6 +258,8 @@ impl WindowManager {
 
             let offset = self.work_area_offset;
             let mouse_follows_focus = self.mouse_follows_focus;
+            // Restoration hides inactive workspaces before the first live reindex.
+            Window::index_owned_tiles(state.monitors.elements());
             for (monitor_idx, monitor) in self.monitors_mut().iter_mut().enumerate() {
                 let mut focused_workspace = 0;
                 if let Some(state_monitor) = state.monitors.elements().get(monitor_idx) {
@@ -1522,7 +1524,10 @@ impl WindowManager {
         for monitor in self.monitors() {
             for workspace in monitor.workspaces() {
                 if let Some(monocle) = &workspace.monocle_container {
-                    windows.extend(monocle.windows().iter().map(|&window| (window, true)));
+                    // A parked tile still needs ordinary restoration if its layer changed.
+                    windows.extend(monocle.windows().iter().map(|&window| {
+                        (window, !window.has_tile_park())
+                    }));
                 }
                 for container in workspace.containers() {
                     windows.extend(container.windows().iter().map(|&window| (window, false)));
@@ -1531,7 +1536,7 @@ impl WindowManager {
                 // desktop reveal can have visibility-only custody of them too.
                 windows.extend(workspace.floating_windows().iter().copied()
                     .chain(workspace.maximized_window)
-                    .filter(|window| window.has_desktop_visibility())
+                    .filter(|window| window.has_desktop_visibility() || window.has_tile_park())
                     .map(|window| (window, false)));
             }
         }
@@ -4484,6 +4489,7 @@ impl WindowManager {
         }
 
         if self.known_hwnds != known_hwnds {
+            Window::index_owned_tiles(self.monitors());
             // Update reaper cache
             {
                 let mut reaper_cache = crate::reaper::HWNDS_CACHE.lock();
@@ -4512,6 +4518,8 @@ impl WindowManager {
 
             // Store new hwnds
             self.known_hwnds = known_hwnds;
+        } else {
+            Window::refresh_owned_tiles(self.monitors(), false);
         }
     }
 
