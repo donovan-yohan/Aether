@@ -8,8 +8,30 @@
 #include <string>
 
 inline std::wstring aeEnv(const wchar_t* name) {
-    wchar_t buf[MAX_PATH]; DWORD n = GetEnvironmentVariableW(name, buf, MAX_PATH);
-    return n && n < MAX_PATH ? std::wstring(buf, n) : std::wstring();
+    DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+    while (size) {
+        std::wstring value(size, L'\0');
+        const DWORD n = GetEnvironmentVariableW(name, value.data(), size);
+        if (n < size) {
+            value.resize(n);
+            return value;
+        }
+        size = n; // The variable grew between calls. Retry with the required size including NUL.
+    }
+    return {};
+}
+
+inline std::wstring aeRuntimeDir() {
+    std::wstring runtime = aeEnv(L"XDG_RUNTIME_DIR");
+    if (runtime.empty()) {
+        wchar_t tmp[MAX_PATH + 1];
+        const DWORD n = GetTempPathW(MAX_PATH + 1, tmp);
+        if (!n || n > MAX_PATH) return {};
+        runtime.assign(tmp, n);
+        while (!runtime.empty() && (runtime.back() == L'\\' || runtime.back() == L'/')) runtime.pop_back();
+    }
+    for (auto& c : runtime) if (c == L'\\') c = L'/';
+    return runtime;
 }
 
 // "C:\x\..." -> "\\?\C:\x\..." so paths over 260 characters work (shell repos nest deep)
@@ -21,7 +43,7 @@ inline std::wstring aeLong(std::wstring p) {
 inline bool aeExists(const std::wstring& p) { return GetFileAttributesW(aeLong(p).c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 inline std::string aeReadSmall(const std::wstring& path) {
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE f = CreateFileW(aeLong(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return {};
     std::string s(65536, '\0'); DWORD got = 0;
     ReadFile(f, s.data(), (DWORD)s.size(), &got, nullptr); CloseHandle(f);

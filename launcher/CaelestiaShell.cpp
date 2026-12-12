@@ -83,7 +83,7 @@ static std::wstring aeWide(const std::string& s) {
     return w;
 }
 static std::string aeReadAll(const std::wstring& path) {
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE f = CreateFileW(aeLong(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return {};
     LARGE_INTEGER sz{}; GetFileSizeEx(f, &sz);
     std::string s((size_t)sz.QuadPart, '\0'); DWORD got = 0;
@@ -92,12 +92,12 @@ static std::string aeReadAll(const std::wstring& path) {
     return s;
 }
 static bool aeWriteAll(const std::wstring& path, const std::string& s) {
-    std::wstring tmp = path + L".tmp";
+    std::wstring tmp = aeLong(path + L".tmp");
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     DWORD put = 0; bool ok = WriteFile(f, s.data(), (DWORD)s.size(), &put, nullptr) && put == s.size();
     CloseHandle(f);
-    return ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    return ok && MoveFileExW(tmp.c_str(), aeLong(path).c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 // make a folder and its parents (works past 260 characters, unlike SHCreateDirectoryExW)
 static void aeMkdirs(const std::wstring& dir) {
@@ -119,7 +119,7 @@ static void syncOne(const std::wstring& src, const std::wstring& name, bool forc
     const std::wstring dst = aeUserConfigDir(name), meta = dst + L"\\.aether";
     if (!aeExists(src + L"\\shell.qml")) return;
     if (aeExists(dst) && !aeExists(meta)) return;    // a folder you made yourself: not ours to change
-    SHCreateDirectoryExW(nullptr, meta.c_str(), nullptr);
+    aeMkdirs(meta);
 
     std::vector<std::wstring> files; unsigned long long stamp = 1469598103934665603ULL;
     aeWalk(src, L"", files, stamp);
@@ -227,7 +227,7 @@ static bool setConfigName(const std::wstring& name) {
             s.insert(b + 1, "\n    \"shellConfig\": " + v + (nx != std::string::npos && s[nx] == '}' ? "" : ","));
         }
     }
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    aeMkdirs(dir);
     return aeWriteAll(file, s);
 }
 
@@ -245,8 +245,7 @@ static bool resetConfig(const std::wstring& name) {
 
 static void setupEnv() {
     const std::wstring q = qsDir();
-    wchar_t old[32767]; DWORD n = GetEnvironmentVariableW(L"PATH", old, 32767);
-    std::wstring path = q + L";" + g_pkg + L"\\caelestia\\lib;" + (n ? std::wstring(old, n) : L"");
+    std::wstring path = q + L";" + g_pkg + L"\\caelestia\\lib;" + aeEnv(L"PATH");
     SetEnvironmentVariableW(L"PATH", path.c_str());
     SetEnvironmentVariableW(L"QML_IMPORT_PATH", (q + L"\\qml_modules;" + q + L"\\shims;" + g_pkg + L"\\caelestia\\qml;" + q + L"\\qml").c_str());
     SetEnvironmentVariableW(L"QT_PLUGIN_PATH", (q + L"\\plugins").c_str());
@@ -254,24 +253,18 @@ static void setupEnv() {
     // Hyprland IPC: where the Hyprland window manager (komorebi --hyprland, started by the shell, so it inherits
     // these) serves Hyprland's sockets, and where the shells' Hyprland code (Caelestia, Quickshell) looks for them:
     // $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE. Forward slashes: they become a named pipe's name.
-    if (!GetEnvironmentVariableW(L"HYPRLAND_INSTANCE_SIGNATURE", nullptr, 0))
-        SetEnvironmentVariableW(L"HYPRLAND_INSTANCE_SIGNATURE", L"aether");
-    if (!GetEnvironmentVariableW(L"XDG_RUNTIME_DIR", nullptr, 0)) {
-        wchar_t tmp[MAX_PATH]; DWORD n = GetTempPathW(MAX_PATH, tmp);
-        std::wstring runtime(tmp, n);
-        while (!runtime.empty() && (runtime.back() == L'\\' || runtime.back() == L'/')) runtime.pop_back();
-        for (auto& c : runtime) if (c == L'\\') c = L'/';
-        SetEnvironmentVariableW(L"XDG_RUNTIME_DIR", runtime.c_str());
+    std::wstring sig = aeEnv(L"HYPRLAND_INSTANCE_SIGNATURE");
+    if (sig.empty()) {
+        sig = L"aether";
+        SetEnvironmentVariableW(L"HYPRLAND_INSTANCE_SIGNATURE", sig.c_str());
     }
+    const std::wstring runtime = aeRuntimeDir();
+    if (runtime.empty()) return;
+    SetEnvironmentVariableW(L"XDG_RUNTIME_DIR", runtime.c_str());
     // the folder must exist: clients check it before connecting to the pipes
-    {
-        wchar_t rt[MAX_PATH], sig[256];
-        GetEnvironmentVariableW(L"XDG_RUNTIME_DIR", rt, MAX_PATH);
-        GetEnvironmentVariableW(L"HYPRLAND_INSTANCE_SIGNATURE", sig, 256);
-        std::wstring dir = std::wstring(rt) + L"/hypr";
-        CreateDirectoryW(dir.c_str(), nullptr);
-        CreateDirectoryW((dir + L"/" + sig).c_str(), nullptr);
-    }
+    const std::wstring dir = runtime + L"/hypr";
+    CreateDirectoryW(aeLong(dir).c_str(), nullptr);
+    CreateDirectoryW(aeLong(dir + L"/" + sig).c_str(), nullptr);
 }
 
 // is a qs.exe / qsw.exe from THIS package running?
@@ -333,8 +326,9 @@ static bool selfElevated() {
 }
 
 static bool wantAdmin() {
-    wchar_t home[MAX_PATH]; if (!GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH)) return false;
-    HANDLE f = CreateFileW((std::wstring(home) + L"\\.config\\caelestia\\windows.json").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    const std::wstring home = aeEnv(L"USERPROFILE");
+    if (home.empty()) return false;
+    HANDLE f = CreateFileW(aeLong(home + L"\\.config\\caelestia\\windows.json").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     char buf[65536]; DWORD got = 0; ReadFile(f, buf, sizeof buf - 1, &got, nullptr); CloseHandle(f);
@@ -480,7 +474,8 @@ static bool start() {
 static void stop() {
     markStopping();   // the watcher leaves it stopped
     runQs(L"kill -p \"" + cfgPath() + L"\"", 5000);
-    for (int i = 0; i < 30 && running(); i++) Sleep(100);
+    // Allow the shell to finish saving windows.json before resorting to forced termination.
+    for (int i = 0; i < 120 && running(); i++) Sleep(100);
     if (!running()) return;
     aeLog(L"stop: the shell did not quit when asked (qs kill) - ending it");
     // last resort: end this package's qs processes only

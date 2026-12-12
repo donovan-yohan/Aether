@@ -77,17 +77,11 @@ static int request(std::vector<std::wstring> w) {
 // The Hyprland window manager (komorebi --hyprland, the Rust one) serves Hyprland's own request socket as a named
 // pipe called "$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock" (defaults: %TEMP%, "aether").
 // When it runs, hyprctl talks to it directly - exactly like Hyprland's hyprctl. Returns false when it is not there.
-static std::wstring envOr(const wchar_t* name, const std::wstring& fallback) {
-    wchar_t buf[4096]; DWORD n = GetEnvironmentVariableW(name, buf, 4096);
-    return (n > 0 && n < 4096) ? std::wstring(buf, n) : fallback;
-}
-
 static bool realRequest(const std::string& request) {
-    wchar_t tmp[MAX_PATH]; DWORD n = GetTempPathW(MAX_PATH, tmp);
-    std::wstring temp(tmp, n);
-    while (!temp.empty() && (temp.back() == L'\\' || temp.back() == L'/')) temp.pop_back();
-    std::wstring runtime = envOr(L"XDG_RUNTIME_DIR", temp), sig = envOr(L"HYPRLAND_INSTANCE_SIGNATURE", L"aether");
-    for (auto& c : runtime) if (c == L'\\') c = L'/';
+    const std::wstring runtime = aeRuntimeDir();
+    if (runtime.empty()) return false;
+    std::wstring sig = aeEnv(L"HYPRLAND_INSTANCE_SIGNATURE");
+    if (sig.empty()) sig = L"aether";
     std::wstring pipe = L"\\\\.\\pipe\\" + runtime + L"/hypr/" + sig + L"/.socket.sock";
     if (!WaitNamedPipeW(pipe.c_str(), 300)) return false;
     HANDLE h = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
