@@ -29,7 +29,10 @@ pub fn listen_for_movements(wm: Arc<Mutex<WindowManager>>) {
                         Action::Release => ignore_movement = false,
                     },
                     Event::MouseMoveRelative { .. } if !ignore_movement => {
-                        match wm.lock().raise_window_at_cursor_pos() {
+                        let mut manager = wm.lock();
+                        match crate::process_event::wait_for_command_space(&mut manager)
+                            .and_then(|()| manager.raise_window_at_cursor_pos())
+                        {
                             Ok(()) => {}
                             Err(error) => tracing::error!("{}", error),
                         }

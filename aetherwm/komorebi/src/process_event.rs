@@ -43,6 +43,302 @@ use crate::windows_api::WindowsApi;
 use crate::winevent::WinEvent;
 use crate::workspace::WorkspaceLayer;
 
+// The WM guard serializes receive accounting and tail reservations. Native
+// producers racing the length snapshot are wholly before or after it.
+#[derive(Debug, Default)]
+pub(crate) struct FollowUps {
+    received: usize,
+    pending: std::collections::VecDeque<(usize, WindowManagerEvent, bool)>,
+    commands: usize,
+    space: Arc<parking_lot::Condvar>,
+    configuration: Option<crossbeam_channel::Sender<eyre::Result<()>>>,
+}
+
+impl FollowUps {
+    const COMMAND_LIMIT: usize = 20;
+    // Before CompleteConfiguration there is no reader. Bound the script's
+    // backlog separately and fail startup rather than block its own handshake.
+    const SCRIPT_LIMIT: usize = 1024;
+
+    pub(crate) fn begin_configuration(&mut self) -> crossbeam_channel::Receiver<eyre::Result<()>> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.configuration = Some(tx);
+        rx
+    }
+
+    pub(crate) fn configuring(&self) -> bool {
+        self.configuration.is_some()
+    }
+
+    pub(crate) fn finish_configuration(&mut self, result: eyre::Result<()>) {
+        if let Some(tx) = self.configuration.take() {
+            let _ = tx.send(result);
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, rx: &crossbeam_channel::Receiver<WindowManagerEvent>, event: WindowManagerEvent) {
+        self.pending.push_back((self.received.wrapping_add(rx.len()), event, false));
+    }
+
+    pub(crate) fn check_capacity(&self) -> eyre::Result<()> {
+        let limit = if self.configuring() { Self::SCRIPT_LIMIT } else { Self::COMMAND_LIMIT };
+        if self.commands >= limit {
+            return Err(std::io::Error::other("lifecycle command queue is full").into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        tx: &crossbeam_channel::Sender<WindowManagerEvent>,
+        event: WindowManagerEvent,
+    ) -> eyre::Result<()> {
+        self.check_capacity()?;
+        match tx.try_send(event) {
+            Ok(()) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Full(event)) => {
+                // Full until the guard is released: the reader already has a wakeup.
+                self.pending.push_back((self.received.wrapping_add(tx.len()), event, true));
+                self.commands += 1;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn ready(&mut self) -> Option<WindowManagerEvent> {
+        if self.pending.front()?.0 != self.received {
+            return None;
+        }
+        let (_, event, command) = self.pending.pop_front()?;
+        if command {
+            self.commands -= 1;
+            self.space.notify_all();
+        }
+        Some(event)
+    }
+
+    fn received(&mut self) {
+        self.received = self.received.wrapping_add(1);
+    }
+
+    fn next(&mut self, rx: &crossbeam_channel::Receiver<WindowManagerEvent>) -> Result<WindowManagerEvent, crossbeam_channel::TryRecvError> {
+        if let Some(event) = self.ready() {
+            return Ok(event);
+        }
+        let event = rx.try_recv()?;
+        self.received();
+        Ok(event)
+    }
+}
+
+// A socket write has already returned to the caller. Saturation is backpressure,
+// not a reason to discard its command. Release the manager so the reader can drain.
+pub(crate) fn wait_for_command_space(wm: &mut parking_lot::MutexGuard<'_, WindowManager>) -> eyre::Result<()> {
+    while wm.follow_ups.check_capacity().is_err() {
+        if wm.follow_ups.configuring() {
+            let limit = FollowUps::SCRIPT_LIMIT;
+            wm.follow_ups.finish_configuration(Err(eyre::eyre!("configuration exceeds {limit} queued lifecycle events")));
+            eyre::bail!("configuration queue exhausted");
+        }
+        if crate::quit::requested() {
+            eyre::bail!("window manager is shutting down");
+        }
+        let space = wm.follow_ups.space.clone();
+        space.wait_for(wm, std::time::Duration::from_secs(1));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod event_saturation {
+    use super::*;
+    use crossbeam_channel::bounded;
+
+    #[test]
+    fn configuration_batch_can_signal_before_a_reader_exists() -> eyre::Result<()> {
+        let (tx, rx) = bounded(20);
+        let mut work = FollowUps::default();
+        let completion = work.begin_configuration();
+        let count = 2 * FollowUps::COMMAND_LIMIT + 1;
+        for hwnd in 1..=count {
+            work.submit(&tx, WindowManagerEvent::Manage(Window::from(hwnd as isize)))?;
+        }
+        assert!(work.check_capacity().is_ok());
+        work.finish_configuration(Ok(()));
+        completion.try_recv()??;
+        assert!(work.check_capacity().is_err());
+        for hwnd in 1..=count {
+            assert_eq!(work.next(&rx)?.hwnd(), hwnd as isize);
+        }
+        assert!(work.check_capacity().is_ok() && work.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_configuration_signals_failure_instead_of_waiting() -> eyre::Result<()> {
+        let (tx, rx) = bounded(1);
+        let socket = std::env::temp_dir().join(format!("aether-{}.sock", uuid::Uuid::new_v4()));
+        let wm = Mutex::new(WindowManager::new(rx, Some(socket.clone()))?);
+        let mut manager = wm.lock();
+        let completion = manager.follow_ups.begin_configuration();
+        let event = WindowManagerEvent::Manage(Window::from(1isize));
+        for _ in 0..=FollowUps::SCRIPT_LIMIT {
+            manager.follow_ups.submit(&tx, event)?;
+        }
+        assert!(wait_for_command_space(&mut manager).is_err());
+        assert!(completion.try_recv()?.is_err());
+        drop(manager);
+        drop(wm);
+        let _ = std::fs::remove_file(socket);
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_commands_keep_their_place_across_native_refill() {
+        let (tx, rx) = bounded(2);
+        let mut work = FollowUps::default();
+        let window = |hwnd: isize| Window::from(hwnd);
+        work.submit(&tx, WindowManagerEvent::Manage(window(1))).unwrap();
+        tx.try_send(WindowManagerEvent::Unmanage(window(2))).unwrap();
+        work.submit(&tx, WindowManagerEvent::UnmanageExplicit(window(3), (42, 73))).unwrap();
+        work.enqueue(&rx, WindowManagerEvent::Manage(window(4)));
+        work.submit(&tx, WindowManagerEvent::Raise(window(5))).unwrap();
+        assert_eq!(work.next(&rx).unwrap().hwnd(), 1);
+        tx.try_send(WindowManagerEvent::Manage(window(6))).unwrap();
+        work.submit(&tx, WindowManagerEvent::Unmanage(window(7))).unwrap();
+        assert_eq!(work.next(&rx).unwrap().hwnd(), 2);
+        assert!(matches!(work.next(&rx), Ok(WindowManagerEvent::UnmanageExplicit(w, (42, 73))) if w.hwnd == 3));
+        for expected in 4..=7 {
+            assert_eq!(work.next(&rx).unwrap().hwnd(), expected);
+        }
+        assert!(work.pending.is_empty() && rx.is_empty());
+        assert_eq!(work.commands, 0);
+    }
+
+    #[test]
+    fn full_command_reservations_release_the_manager_while_waiting() -> eyre::Result<()> {
+        let (tx, rx) = bounded(1);
+        let socket = std::env::temp_dir().join(format!("aether-{}.sock", uuid::Uuid::new_v4()));
+        let wm = Mutex::new(WindowManager::new(rx.clone(), Some(socket.clone()))?);
+        let event = WindowManagerEvent::Manage(Window::from(1isize));
+        tx.try_send(event)?;
+        for _ in 0..FollowUps::COMMAND_LIMIT {
+            wm.lock().follow_ups.submit(&tx, event)?;
+        }
+        assert!(wm.lock().follow_ups.submit(&tx, event).is_err());
+        let (entered, waiting) = bounded(0);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let mut manager = wm.lock();
+                entered.send(()).unwrap();
+                wait_for_command_space(&mut manager).unwrap();
+                manager.follow_ups.submit(&tx, event).unwrap();
+            });
+            waiting.recv().unwrap();
+            // Keep the queue full past the old one-second command timeout.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let mut manager = wm.lock();
+            manager.follow_ups.next(&rx).unwrap();
+            manager.follow_ups.next(&rx).unwrap();
+            drop(manager);
+            waiter.join().unwrap();
+        });
+        for _ in 0..FollowUps::COMMAND_LIMIT {
+            wm.lock().follow_ups.next(&rx)?;
+        }
+        assert!(wm.lock().follow_ups.pending.is_empty() && rx.is_empty());
+        drop(wm);
+        let _ = std::fs::remove_file(socket);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_admission_preserves_native_and_canvas_order() {
+        let (tx, rx) = bounded(2);
+        let mut work = FollowUps::default();
+        tx.try_send(WindowManagerEvent::Manage(Window::from(1isize))).unwrap();
+        work.enqueue(&rx, WindowManagerEvent::Unmanage(Window::from(2isize)));
+        tx.try_send(WindowManagerEvent::Destroy(WinEvent::ObjectDestroy, Window::from(3isize))).unwrap();
+        for hwnd in 4isize..50 {
+            work.enqueue(&rx, WindowManagerEvent::Manage(Window::from(hwnd)));
+        }
+        for hwnd in 1..50 {
+            let event = work.ready().unwrap_or_else(|| {
+                let event = rx.try_recv().unwrap();
+                work.received();
+                event
+            });
+            assert_eq!(event.hwnd(), hwnd);
+            match hwnd {
+                2 => assert!(matches!(event, WindowManagerEvent::Unmanage(_))),
+                3 => assert!(matches!(event, WindowManagerEvent::Destroy(..))),
+                _ => assert!(matches!(event, WindowManagerEvent::Manage(_))),
+            }
+        }
+        assert!(rx.is_empty() && work.pending.is_empty());
+    }
+
+    #[test]
+    fn held_producer_cannot_overtake_a_saturated_follow_up() {
+        let (tx, rx) = bounded(1);
+        let mut work = FollowUps::default();
+        tx.try_send(WindowManagerEvent::Unmanage(Window::from(1isize))).unwrap();
+        let (held, ready) = bounded(0);
+        let producer = std::thread::spawn(move || {
+            let later = WindowManagerEvent::Destroy(WinEvent::ObjectDestroy, Window::from(2isize));
+            let refused = tx.try_send(later).unwrap_err();
+            assert!(refused.is_full());
+            held.send(()).unwrap();
+            tx.send(refused.into_inner()).unwrap();
+        });
+        ready.recv().unwrap();
+        work.enqueue(&rx, WindowManagerEvent::Manage(Window::from(1isize)));
+        assert!(work.ready().is_none());
+        assert!(matches!(rx.try_recv().unwrap(), WindowManagerEvent::Unmanage(_)));
+        work.received();
+        producer.join().unwrap();
+        assert!(matches!(work.ready().unwrap(), WindowManagerEvent::Manage(_)));
+        assert!(matches!(rx.try_recv().unwrap(), WindowManagerEvent::Destroy(..)));
+        assert!(rx.is_empty() && work.pending.is_empty());
+    }
+
+    #[test]
+    fn focus_follow_ups_are_bounded_with_continuous_refill() {
+        let (tx, rx) = bounded(20);
+        let mut work = FollowUps::default();
+        let focus = |hwnd: isize| WindowManagerEvent::FocusChange(WinEvent::SystemForeground, Window::from(hwnd));
+        for hwnd in 1..=20 {
+            tx.try_send(focus(hwnd)).unwrap();
+        }
+        let mut managed = Vec::new();
+        for hwnd in 1..=200 {
+            while let Some(event) = work.ready() {
+                managed.push(event.hwnd());
+            }
+            let event = rx.try_recv().unwrap();
+            work.received();
+            assert_eq!(event.hwnd(), hwnd);
+            // Force the competing producer to win the just-vacated slot.
+            tx.try_send(focus(hwnd + 20)).unwrap();
+            assert!(rx.is_full());
+            work.enqueue(&rx, WindowManagerEvent::Manage(event.window()));
+            assert!(work.pending.len() <= 21);
+            assert_eq!(managed.len(), (hwnd - 21).max(0) as usize);
+        }
+        while !work.pending.is_empty() {
+            if let Some(event) = work.ready() {
+                managed.push(event.hwnd());
+            } else {
+                rx.try_recv().unwrap();
+                work.received();
+            }
+        }
+        assert_eq!(managed, (1..=200).collect::<Vec<_>>());
+        assert!(rx.is_empty());
+    }
+}
+
 #[tracing::instrument]
 pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
     let receiver = wm.lock().incoming_events.clone();
@@ -89,47 +385,47 @@ fn run_event_loop(
     let suspended = crossbeam_channel::never();
     let mut deferred = None;
     loop {
-        if !crate::quit::requested() && let Some(retirement) = deferred.take() {
-            // A dequeue can race the quit request. Keep that exact message at
-            // the head; native input gets the same priority on replay.
-            deferred = match receiver.try_recv() {
+        {
+            let mut guard = wm.lock();
+            match guard.follow_ups.next(&receiver) {
                 Ok(event) => {
-                    dispatch_event(wm, event);
-                    Some(retirement)
+                    dispatch_event(&mut guard, event);
+                    continue;
                 }
-                Err(TryRecvError::Empty) => {
-                    crate::hypr::launch_workspace::apply_retirement(&mut wm.lock(), retirement)
-                }
+                Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => break,
-            };
-            continue;
+            }
+            if !crate::quit::requested() && let Some(retirement) = deferred.take() {
+                deferred = crate::hypr::launch_workspace::apply_retirement(&mut guard, retirement);
+                continue;
+            }
         }
         let retirement_rx = if crate::quit::requested() || deferred.is_some() {
             &suspended
         } else {
             &retirements
         };
-        // Keep native events flowing, including the visibility settlement on
-        // which quit can depend; only the retirement receiver is suspended.
-        crossbeam_channel::select_biased! {
-            recv(receiver) -> result => {
-                let Ok(event) = result else { break; };
-                dispatch_event(wm, event);
-            }
-            recv(reopened) -> result => {
-                if result.is_err() { break; }
-            }
-            recv(retirement_rx) -> result => {
-                let Ok(retirement) = result else { break; };
-                deferred = crate::hypr::launch_workspace::apply_retirement(&mut wm.lock(), retirement);
+        // Wait without the WM guard. Only dequeue native input under that
+        // guard, including after a spurious readiness notification.
+        let mut select = crossbeam_channel::Select::new_biased();
+        select.recv(&receiver);
+        let wake = select.recv(&reopened);
+        let retire = select.recv(retirement_rx);
+        let ready = select.ready();
+        if ready == wake {
+            if matches!(reopened.try_recv(), Err(TryRecvError::Disconnected)) { break; }
+        } else if ready == retire {
+            match retirement_rx.try_recv() {
+                Ok(retirement) => deferred = Some(retirement),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => break,
             }
         }
     }
 }
 
-fn dispatch_event(wm: &Mutex<WindowManager>, event: WindowManagerEvent) {
-    let mut guard = wm.lock();
-    match guard.process_event(event) {
+fn dispatch_event(wm: &mut WindowManager, event: WindowManagerEvent) {
+    match wm.process_event(event) {
         Ok(()) => {}
         Err(error) => {
             if cfg!(debug_assertions) {
@@ -185,6 +481,8 @@ impl WindowManager {
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     #[tracing::instrument(skip(self, event), fields(event = event.title(), winevent = event.winevent(), hwnd = event.hwnd()))]
     pub fn process_event(&mut self, event: WindowManagerEvent) -> eyre::Result<()> {
+        let completed_raise = matches!(event, WindowManagerEvent::Raise(_))
+            && std::mem::take(&mut self.has_pending_raise_op);
         let _activation = match event {
             WindowManagerEvent::TopLevelObservation(WinEvent::SystemForeground, _, _, id) =>
                 Some(crate::desktop_reveal::NativeForegroundScope(id)),
@@ -446,7 +744,6 @@ impl WindowManager {
         match event {
             WindowManagerEvent::Raise(window) => {
                 window.focus(false)?;
-                self.has_pending_raise_op = false;
             }
             WindowManagerEvent::Destroy(_, window)
             | WindowManagerEvent::Unmanage(window)
@@ -1273,7 +1570,7 @@ impl WindowManager {
                 event: NotificationEvent::WindowManager(event.subscriber_event()),
                 state: self.as_ref().into(),
             },
-            initial_state.has_been_modified(self.as_ref()),
+            completed_raise || initial_state.has_been_modified(self.as_ref()),
         )?;
 
         border_manager::send_notification(Some(event.hwnd()));
@@ -2831,7 +3128,7 @@ mod tests {
             thread::scope(move |scope| {
                 let dispatch = scope.spawn(move || -> eyre::Result<()> {
                     let _dpi = DpiScope::per_monitor_v2()?;
-                    dispatch_event(wm, event);
+                    dispatch_event(&mut wm.lock(), event);
                     Ok(())
                 });
                 let arrived = entry.recv_timeout(WAIT).is_ok();
@@ -2912,7 +3209,7 @@ mod tests {
             let progress = thread::scope(|scope| -> eyre::Result<_> {
                 let dispatch = scope.spawn(move || -> eyre::Result<()> {
                     let _dpi = DpiScope::per_monitor_v2()?;
-                    dispatch_event(wm, event);
+                    dispatch_event(&mut wm.lock(), event);
                     Ok(())
                 });
                 // If this times out on a regression, fall through the same cleanup.

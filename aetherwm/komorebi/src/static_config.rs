@@ -1331,6 +1331,7 @@ impl StaticConfig {
             display_layout_inventory: Vec::new(),
             monitor_usr_idx_map: HashMap::new(),
             incoming_events: incoming,
+            follow_ups: Default::default(),
             command_listener: listener,
             is_paused: false,
             virtual_desktop_id: current_virtual_desktop(),

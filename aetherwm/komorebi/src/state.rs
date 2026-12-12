@@ -71,8 +71,10 @@ pub struct State {
 
 impl State {
     pub fn has_been_modified(&self, wm: &WindowManager) -> bool {
-        let new = Self::from(wm);
+        self.differs_for_subscribers(&Self::from(wm))
+    }
 
+    pub(crate) fn differs_for_subscribers(&self, new: &Self) -> bool {
         if self.monitors != new.monitors {
             return true;
         }
@@ -115,6 +117,33 @@ impl State {
 
         false
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_notification_snapshot_filter_ignores_non_trigger_fields() {
+    let before = State {
+        monitors: Ring::default(),
+        monitor_usr_idx_map: HashMap::new(),
+        is_paused: false,
+        resize_delta: 50,
+        new_window_behaviour: Default::default(),
+        float_override: false,
+        cross_monitor_move_behaviour: Default::default(),
+        unmanaged_window_operation_behaviour: Default::default(),
+        work_area_offset: None,
+        focus_follows_mouse: None,
+        mouse_follows_focus: false,
+        has_pending_raise_op: false,
+        virtual_desktop_id: None,
+    };
+    let mut after = before.clone();
+    after.monitor_usr_idx_map.insert(0, 1);
+    after.resize_delta = 100;
+    after.virtual_desktop_id = Some(vec![1]);
+    assert!(!before.differs_for_subscribers(&after));
+    after.is_paused = true;
+    assert!(before.differs_for_subscribers(&after));
 }
 
 #[allow(clippy::struct_excessive_bools)]

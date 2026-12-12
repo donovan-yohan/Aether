@@ -768,6 +768,10 @@ pub(super) fn announce_canvas(wm: &Mutex<WindowManager>) {
 }
 
 pub fn start(wm: Arc<Mutex<WindowManager>>) {
+    start_with_reader(wm, |_| {});
+}
+
+pub(super) fn start_with_reader(wm: Arc<Mutex<WindowManager>>, start_reader: impl FnOnce(Arc<Mutex<WindowManager>>)) {
     if STARTED.load(Ordering::SeqCst) {
         return;
     }
@@ -782,6 +786,8 @@ pub fn start(wm: Arc<Mutex<WindowManager>>) {
         *LAST.lock() = Some(Model::from_wm_state(&State::from(&*manager)));
         *WM.lock() = Some(Arc::clone(&wm));
     }
+    // Observe staged window opens before serving commands that can enqueue more.
+    start_reader(wm);
     let dir = socket_dir();
     tracing::info!("hypr ipc: listening on {dir}/.socket.sock and .socket2.sock (named pipes)");
     serve(pipe_name(&format!("{dir}/.socket.sock")), on_request_client);

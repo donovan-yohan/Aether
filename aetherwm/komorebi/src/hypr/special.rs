@@ -632,7 +632,7 @@ fn canvas_release(hwnd: isize) {
 
 /// at start: windows still marked as canvas windows from before a restart (the canvas list lives in memory) come
 /// back onto the canvas - hidden, not tiled - instead of being lost off-screen or tiled by surprise
-pub fn canvas_adopt_marked() {
+pub(super) fn canvas_adopt_marked(mut enqueue: impl FnMut(WindowManagerEvent)) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
@@ -659,7 +659,7 @@ pub fn canvas_adopt_marked() {
         if !canvas.hwnds.contains(hwnd) {
             canvas.hwnds.push(*hwnd);
         }
-        let _ = winevent_listener::event_tx().send(WindowManagerEvent::Unmanage(Window::from(*hwnd)));
+        enqueue(WindowManagerEvent::Unmanage(Window::from(*hwnd)));
         Window::from(*hwnd).hide();
     }
     tracing::info!("hypr: {} window(s) back on the canvas after a restart", marked.len());
