@@ -1,77 +1,68 @@
-<p align="center">
-  <img src="docs/header.jpg" alt="Aether" width="100%">
-</p>
+# Aether for Windows · Donovan Yohan’s fork
 
-<p align="center">
-  <img src="docs/logo.png" alt="Aether logo" width="96"><br>
-  <b>Linux rices on Windows, yeah</b><br>
-  Real Quickshell desktop shells plus a Hyprland-style tiling window manager, running natively on Windows.
-</p>
+[crszy’s Aether](https://github.com/crszy/Aether) brings Quickshell desktop shells and a Hyprland-style tiling window manager to Windows 10 and 11.
 
-<p align="center">
-  <a href="https://github.com/crszy/aether/releases/latest"><img src="https://img.shields.io/github/v/release/crszy/aether?label=download&color=8b7cf6" alt="Download"></a>
-  <a href="https://discord.gg/hGdR8GHPEM"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?logo=windows&logoColor=white" alt="Windows 10/11">
-</p>
+I changed how Aether handles multiple monitors. If the Greenshot editor is open on another screen, for example, I can use the launcher to go to that window or bring it to my current workspace.
 
----
+**For my changes, [build from `main`](#build-this-fork).** `windows-desktop` is a separate branch. The [upstream installer](#install-upstream-aether) installs crszy’s version, not this fork.
 
-## Windows desktop fork
+![Opening apps settings: Open here for closed and multi-window apps, Go to existing for single-instance apps](docs/launcher-opening.png)
 
-The `windows-desktop` branch builds on Aether v2.2.0. Build the branch from source for these changes. The installation links below point to upstream releases.
+*Aether Settings → Panels → Launcher. This is the fork’s [Opening apps panel](shell/modules/aethersettings/LauncherOpenSection.qml), rendered in Qt with the default choices.*
 
-- Right-click a Caelestia launcher result or press **Shift+Enter** to open its action menu. Use the arrow keys to move through the menu and **Escape** to return to search.
-- Use **Ctrl+Shift+Enter** to run a supported app as administrator, **Ctrl+Shift+C** to copy the result, **Ctrl+Shift+E** to open its location, or **Ctrl+Shift+R** to open its folder in Terminal. **Ctrl+Shift+Delete** opens Windows installation settings for supported apps.
-- In **Panels → Launcher → Opening apps**, set separate Enter/click defaults for closed, multi-window and single-instance apps. The action menu is explicit: **Open** lets the app decide; **Open here** requests the current workspace, bringing a verified single window to you; **Go to existing** visits it in place. [Supported apps, refusal cases and checks](tests/launcher-workspace/OPEN.md).
-- Caelestia requests exclusive keyboard focus while its launcher is open.
-- To keep the native Windows taskbar hidden, open `>aether`. Enable **Hide the Windows taskbar** and turn off **Reveal the Windows taskbar at the screen edge**. The native taskbar returns when Aether quits.
-- [Match Windows backgrounds to Aether](docs/windows-background-sync.md) to save stills for the desktop and Windows lock screen before the live shell starts.
+## What I changed
 
-## Install
+- **Launcher placement.** Press and release the Windows key (**Super**) to open the Caelestia launcher on the display under the pointer, even if another display has keyboard focus. The window switcher stays on the display where it opened.
+- **App actions.** Right-click a launcher result or press **Shift+Enter**. For supported apps, **Open here** requests a new window on the current workspace or brings a verified single-instance window to you. **Go to existing** focuses the window where it is without launching another process. **Open** leaves placement to Windows or the app.
+- **Workspace layouts.** Use [rows on a portrait display and scrolling columns on a wide display](#workspace-layout-defaults-by-physical-display). You can also [create numbered workspaces on demand](#on-demand-numbered-workspaces) without renumbering the others when one empties.
+- **Backgrounds.** [Set wallpaper and accents by workspace group](docs/windows-workspace-appearance.md) without changing Windows. Separately, you can [sync stills to the Windows desktop or set the lock screen picture](docs/windows-background-sync.md).
 
-1. Download **AetherSetup.exe** from the [latest release](https://github.com/crszy/aether/releases/latest)
-   (or `Aether-portable.zip` if you don't want an installer).
-2. Run it. Everything Aether replaces is backed up, and uninstalling puts it back.
-3. Open the launcher (`Super`, then type) and type `>aether` for Settings.
+## Build this fork
 
-Questions, rices to share, bugs: **[join the Discord](https://discord.gg/hGdR8GHPEM)**.
+Use `shell/`, `engine/`, and `aetherwm/` from the same `main` revision. Copying the QML alone into an upstream installation won’t add the Windows engine or window manager changes.
 
-## Showcase
+The build scripts assume a local development setup. **Check the paths before running them.** [Staging](installer/stage-aether.ps1) clears its output directory and copies an existing shell installation. [Installer packaging](installer/make-installer.ps1) expects that directory and other local files. Neither script builds the whole fork from a fresh clone.
 
-<!-- Clips go in docs/media/ (GIF or MP4, recorded on a neutral wallpaper). -->
+- **Windows Quickshell engine:** [Set up the cross-compiler](engine/windows/toolchain.sh), then [build the engine](engine/windows/build.sh). The scripts use a Linux host, Qt 6, Clang, CMake, Ninja, and xwin.
+- **Launcher and shell ports:** The [launcher](launcher/build.bat) and [Caelestia plugin](ports/build-caelestia-win.bat) scripts expect Visual Studio 2022 with C++ and Qt 6.11.2. The [Ryoku tools](ports/ryoku-go-build.sh) use Go.
+- **AetherWM:** The [Windows build script](installer/build-aether-tiling.ps1) uses Rust’s GNU toolchain. It expects `gnu-as` beside the script, along with either the unpacked [AetherWM source](aetherwm/) or `source.zip`. See the [Komorebi licence](aetherwm/LICENSE.md) before building or distributing it.
 
-| Shells | AetherWM tiling |
+## Install upstream Aether
+
+1. Download `AetherSetup.exe` from [crszy’s latest release](https://github.com/crszy/Aether/releases/latest), or choose `Aether-portable.zip` for a portable copy.
+2. Run the installer or extract the portable archive and start Aether.
+3. Press **Super** and type `>aether` to open Aether Settings.
+
+See the [upstream project](https://github.com/crszy/Aether) for its Discord and release support.
+
+## Configure this fork
+
+### Caelestia launcher and Windows taskbar
+
+Type `>aether` in the launcher to open Aether Settings. Choose **Mix & match → Launcher → Caelestia**. The launcher requests exclusive keyboard focus when open outside fullscreen mode.
+
+Under **Panels → Launcher → Opening apps**, set separate defaults for closed, multi-window, and single-instance apps. **Enter** or a click uses the default unless you’ve set the app to use a temporary workspace. See [supported apps and placement limits](tests/launcher-workspace/OPEN.md).
+
+Use the arrow keys to navigate the action menu and **Escape** to return to search. These shortcuts depend on the selected result.
+
+| Shortcut | Action |
 | --- | --- |
-| *Caelestia, end-4, DMS, Noctalia, Ryoku and Zenith, mixed and matched* | *Open at the mouse, Hyprland-style open/close/move animations* |
+| **Ctrl+Shift+Enter** | Run as administrator |
+| **Ctrl+Shift+C** | Copy the result |
+| **Ctrl+Shift+E** | Open the file location |
+| **Ctrl+Shift+R** | Open the folder in Windows Terminal |
+| **Ctrl+Shift+Delete** | Manage the app’s installation in Windows Settings |
 
-## What you get
+To keep the native taskbar hidden, enable **Hide the Windows taskbar** and turn off **Reveal the Windows taskbar at the screen edge** where available. The taskbar returns when Aether quits.
 
-- **Real Linux shells.** Caelestia (Aether's own shell), end-4's illogical-impulse, DankMaterialShell, Noctalia, Ryoku
-  and Zenith: their bars, docks, launchers, lock screens, OSDs, notifications and desktop widgets, ported to Windows.
-- **Mix & match.** Take each part from a different shell: a DMS bar, a Noctalia dock, a Caelestia launcher, a Ryoku
-  lock screen...
-- **AetherWM.** Tiling that reads Hyprland's own config (`~/.config/hypr/hyprland.conf`): keybinds, gaps, borders,
-  workspaces, window rules and animations (`windowsIn`, `windowsOut`, `windowsMove`, popin/slide/fade/genie). New
-  windows open where your mouse is. There is also a niri-style scrolling mode (`aetherwm mode niri`).
-- **AetherStore.** Paste any Linux dotfiles repo and Aether picks out what works on Windows: Hyprland configs,
-  kitty/foot/Alacritty themes as Windows Terminal profiles, fastfetch, Starship, Zen/Firefox themes, Hyprlock lock
-  screens, wallpapers and whole Quickshell shells.
-- **One settings center.** `>aether` opens Aether Settings from any shell.
-- **Your own pieces.** Drop a QML file into `~/.config/caelestia/user` and it becomes a widget, panel, lock screen,
-  dashboard tab or mod, reloaded live. Any `~/.config/quickshell/<name>` config runs like `qs -c <name>` on Linux.
+### AetherWM from a terminal
 
-## AetherWM from a terminal
-
-```
+```powershell
 aetherwm status
 aetherwm start --hyprland      # or --niri, --infinitedesk
 aetherwm reload                # after editing hyprland.conf
 aetherwm stop
 ```
-
-### Workspace appearance on Windows
-
-[Assign stills and accents to groups of AetherWM workspaces](docs/windows-workspace-appearance.md), optionally per display. This is opt-in and does not change Windows wallpaper or export application themes.
 
 ### On-demand numbered workspaces
 
@@ -108,12 +99,14 @@ Use the exact identifier in `hyprland.conf` (or a `.conf` sourced from it), then
 aether {
     display_layout {
         serial:EXAMPLE:PORTRAIT:01 = rows
-        device:EXAMPLE-LANDSCAPE-DEVICE-INSTANCE = scrolling
+        device:EXAMPLE-LANDSCAPE-DEVICE-INSTANCE = scrolling, 3
     }
 }
 ```
 
-`rows` tiles windows above and below each other; `scrolling` uses horizontally scrolling columns.
+`rows` tiles windows above and below each other. `scrolling, 3` requests three visible columns.
+Use `scrolling` without a count to keep the default column count. To change the count for the focused
+workspace, run [`aetherwmc scrolling-layout-columns 2`](aetherwm/docs/cli/scrolling-layout-columns.md).
 This does not change where apps open, workspace navigation, or the on-demand numbering setting.
 Leave a display out to keep its usual layout behavior.
 
@@ -133,6 +126,14 @@ reconnect. A numbered workspace that retires and is recreated inherits again. Ma
 are not guaranteed to survive a WM restart. Removing a display's rule restores inherited
 workspaces to their ordinary layout; an explicit choice is not reset by removing the rule.
 
+## What comes from upstream
+
+Aether lets you combine parts of Caelestia, end-4’s illogical-impulse, DankMaterialShell, Noctalia, Ryoku, and Zenith. For example, you can use a DMS bar, a Noctalia dock, and the Caelestia launcher together.
+
+- **AetherWM** reads keybindings, gaps, borders, workspace rules, and animations from `~/.config/hypr/hyprland.conf`. Use `aetherwm mode niri` for a scrolling layout.
+- **AetherStore** imports compatible parts of Linux dotfiles, including terminal themes, Hyprland configs, wallpapers, and Quickshell shells.
+- **Custom QML** goes in `~/.config/caelestia/user` for live reloading of widgets, panels, lock screens, dashboard tabs, and mods. Run a config from `~/.config/quickshell/<name>` with `qs -c <name>`.
+
 ## In this repo
 
 | Folder | What it is |
@@ -148,12 +149,10 @@ workspaces to their ordinary layout; an explicit choice is not reset by removing
 | `installer/` | The installer |
 | `tools/` | Small helpers |
 
-Building needs Visual Studio 2022 (C++), Qt 6, Rust (GNU toolchain) and Go; the scripts in `ports/`, `installer/`
-and `engine/` show the steps.
-
 ## Credits
 
-Aether stands on these projects, go support them:
+The original [Aether project by crszy](https://github.com/crszy/Aether) builds on these projects.
+
 [Quickshell](https://github.com/outfoxxed/quickshell) ·
 [quickshell-windows](https://github.com/nunreasonable/quickshell-windows) ·
 [Caelestia](https://github.com/caelestia-dots/shell) ·
@@ -163,15 +162,14 @@ Aether stands on these projects, go support them:
 [Ryoku](https://github.com/Ryoku-dev/ryoku) ·
 [Zenith](https://github.com/zaeemali272/zenith-shell) ·
 [Hyprland](https://github.com/hyprwm/Hyprland) ·
-[komorebi](https://github.com/LGUG2Z/komorebi) by LGUG2Z, which AetherWM began as a fork of
-(via [cipheroute's fork](https://github.com/cipheroute/komorebi)).
+[komorebi](https://github.com/LGUG2Z/komorebi) by LGUG2Z. AetherWM began as a fork of [cipheroute’s komorebi fork](https://github.com/cipheroute/komorebi).
 
 Licences: see [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## Licence
 
 AGPL-3.0-or-later (`LICENSE`; the GPL-3.0 text it builds on is kept as `LICENSE-GPL-3.0`), except `aetherwm/` (Komorebi License 2.0.0, personal non-commercial use, see
-`aetherwm/LICENSE.md`), `engine/` (LGPL-3.0, like Quickshell), and ported code, which keeps its own licence (DMS and
+[aetherwm/LICENSE.md](aetherwm/LICENSE.md)), `engine/` (LGPL-3.0, like Quickshell), and ported code, which keeps its own licence (DMS and
 Noctalia MIT, DarkShadowShell MIT, serpantinum AGPL-3.0, Zenith public domain, `tools/m3shapes` Apache-2.0).
 
-The old native ImGui Aether (v1.x) is on the [`native-v1`](https://github.com/crszy/aether/tree/native-v1) branch.
+The old native ImGui Aether (v1.x) is on the [`native-v1`](https://github.com/crszy/Aether/tree/native-v1) branch.
