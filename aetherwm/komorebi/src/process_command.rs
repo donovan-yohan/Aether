@@ -110,6 +110,7 @@ pub fn listen_for_configuration(
 
 #[tracing::instrument]
 pub fn listen_for_commands(wm: Arc<Mutex<WindowManager>>) {
+    crate::window_manager::register_scroll_manager(&wm);
     crate::overview::start(Arc::clone(&wm));
     std::thread::spawn(move || {
         loop {
@@ -2708,6 +2709,19 @@ pub fn read_commands_tcp(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn receive_without_selection() {
+    for message in [
+        SocketMessage::State,
+        SocketMessage::VisibleWindows,
+        SocketMessage::MonitorInformation,
+        // Right at the strip edge arrives but produces no new selection.
+        SocketMessage::FocusWindow(OperationDirection::Right),
+    ] {
+        superseded_workspace_focus(&message);
+    }
 }
 
 #[cfg(test)]

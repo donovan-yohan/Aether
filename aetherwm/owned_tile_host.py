@@ -416,6 +416,46 @@ fn owned_tile_requires_two_managed_displays_and_matching_thread() {
 }
 '''
 
+# Once the visibility ticket retires, the strip and regular overlay must agree
+# even though the shell never cloaked the independently parked window.
+animation = (fixture.SRC / 'animation/workspace.rs').read_text()
+source += r'''
+mod window { pub(super) use super::Window; }
+impl WindowsApi {
+    fn is_window_cloaked(hwnd: isize) -> Result<bool> { Window::from(hwnd).is_cloaked() }
+}
+fn scroll_pending(_: isize, _: bool) -> bool { false }
+''' + between(animation, 'fn overlay_hidden(', '/// Called by a workspace instead') + r'''
+fn strip_accepts(hwnd: isize, hidden: bool) -> bool {
+''' + between(animation, '        // An inactive workspace can also be laid out.', '        managed.push(hwnd);') + r'''
+    true
+}
+fn ordinary_overlay_shows(hwnd: isize) -> bool {
+''' + between(animation, '    let shown = |hwnd: isize|', '    let wa = workspace.globals.work_area;') + r'''
+    shown(hwnd)
+}
+#[test]
+fn owned_tile_settled_park_allows_reversal_but_is_not_a_visible_overlay_member() {
+    index(&[(LG, 0), (PEN, 1)]);
+    let target = Window::from(PEN);
+    while_busy(PEN, || {
+        target.hide();
+        assert!(target.has_tile_park() && !target.is_cloaked().unwrap());
+        assert_eq!(position(PEN), HOME);
+        assert!(!strip_accepts(PEN, true), "a park intent is not offscreen evidence");
+    });
+    assert!(park::is_physically_parked(PEN));
+    assert!(strip_accepts(PEN, true) && !strip_accepts(PEN, false));
+    assert!(!ordinary_overlay_shows(PEN) && ordinary_overlay_shows(LG));
+    THREAD.store(2, Ordering::SeqCst);
+    assert!(!strip_accepts(PEN, true), "a reused handle must not inherit the park");
+    THREAD.store(1, Ordering::SeqCst);
+    target.restore();
+    assert_eq!(position(PEN), HOME);
+    assert!(strip_accepts(PEN, false) && ordinary_overlay_shows(PEN));
+    index(&[]);
+}
+'''
 vars(fixture)['HARNESS'] = source
 if __name__ == "__main__":
     raise SystemExit(fixture.main())

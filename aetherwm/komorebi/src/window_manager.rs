@@ -73,6 +73,217 @@ use crate::workspace::WorkspaceLayer;
 /// When a workspace was last focused (eg. by a hotkey)
 static LAST_WORKSPACE_FOCUS: Mutex<Option<Instant>> = parking_lot::const_mutex(None);
 
+// The command owns logical focus. It may finish before this HWND's restore and
+// placement, including an animation whose last frame hasn't been admitted yet.
+static SCROLL_MANAGER: std::sync::OnceLock<std::sync::Weak<Mutex<WindowManager>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn register_scroll_manager(wm: &Arc<Mutex<WindowManager>>) {
+    let _ = SCROLL_MANAGER.set(Arc::downgrade(wm));
+}
+
+// Stamp only an actual scrolling selection under the WM lock. Command ingress
+// also sees state queries and arrows with no destination at the strip edge.
+static SCROLL_SELECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type NativeWindow = (isize, (u32, u32));
+
+fn scroll_foreground() -> Option<NativeWindow> {
+    let hwnd = WindowsApi::foreground_window().ok()?;
+    let owner = WindowsApi::window_thread_process_id(hwnd);
+    (owner.0 != 0 && owner.1 != 0).then_some((hwnd, owner))
+}
+
+struct ScrollFocus {
+    selection: u64,
+    workspace_focus: Option<Instant>,
+    container: String,
+    foreground: NativeWindow,
+    target: NativeWindow,
+    monitor: isize,
+    workspace: std::num::NonZeroU64,
+    layout: Rect,
+    desktop: Option<Vec<u8>>,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollReadiness {
+    Ready,
+    Retry,
+    Cancel,
+}
+
+// Minimum tracking sizes can enlarge the frame. Require the requested origin
+// and coverage of the whole tile, not just an intersection with the display.
+fn scroll_placement(layout: Rect, actual: Rect, monitor: isize, display: isize) -> bool {
+    monitor != 0
+        && display == monitor
+        && layout.right > 0
+        && layout.bottom > 0
+        && actual.has_same_position_as(&layout)
+        && actual.right >= layout.right
+        && actual.bottom >= layout.bottom
+}
+
+// Claim only an idle lane. A regular reservation would revoke a live animation.
+fn finish_scroll_focus(
+    hwnd: isize,
+    ready: impl Fn() -> ScrollReadiness,
+    activate: impl FnOnce(&dyn Fn() -> bool),
+) -> bool {
+    crate::placement_lane::try_inline_group(&[hwnd], || {
+        // activate_launcher_window checks twice. A guard veto prevents the
+        // native call; a false SetForegroundWindow result must never retry.
+        let retry = std::cell::Cell::new(false);
+        activate(&|| match ready() {
+            ScrollReadiness::Ready => true,
+            ScrollReadiness::Retry => {
+                retry.set(true);
+                false
+            }
+            ScrollReadiness::Cancel => false,
+        });
+        !retry.get()
+    })
+    .unwrap_or(false)
+}
+
+impl ScrollFocus {
+    fn still_selected(&self, wm: &WindowManager) -> bool {
+        !wm.is_paused
+            // A switch away and back can restore exactly the same route.
+            && *LAST_WORKSPACE_FOCUS.lock() == self.workspace_focus
+            && wm.virtual_desktop_id == self.desktop
+            && wm.focused_monitor().is_some_and(|m| {
+                m.id == self.monitor
+                    && m.size.contains_point((
+                        self.layout.left + self.layout.right / 2,
+                        self.layout.top + self.layout.bottom / 2,
+                    ))
+            })
+            && wm.focused_workspace().is_ok_and(|ws| {
+                ws.drag_route_identity.get() == Some(self.workspace)
+                    && ws.layer == WorkspaceLayer::Tiling
+                    && matches!(ws.layout, Layout::Default(DefaultLayout::Scrolling))
+                    && ws.monocle_container.is_none()
+                    && ws.maximized_window.is_none()
+                    && ws.latest_layout.get(ws.focused_container_idx()) == Some(&self.layout)
+            })
+            && wm.focused_container().is_ok_and(|c| c.id == self.container)
+            && wm.focused_window().is_ok_and(|w| w.hwnd == self.target.0)
+            && wm
+                .desktop_presentation_owners
+                .as_ref()
+                .is_none_or(|owners| owners.get(&self.target.0) == Some(&self.target.1))
+    }
+
+    fn owns_attempt(
+        &self,
+        foreground: Option<NativeWindow>,
+        expected: NativeWindow,
+        now: Instant,
+    ) -> bool {
+        SCROLL_SELECTION.load(Ordering::Acquire) == self.selection
+            && foreground == Some(expected)
+            && now < self.deadline
+    }
+
+    fn current(&self, expected: NativeWindow) -> bool {
+        !quit::requested()
+            && current_virtual_desktop() == self.desktop
+            && WindowsApi::window_thread_process_id(self.target.0) == self.target.1
+            && self.owns_attempt(scroll_foreground(), expected, Instant::now())
+    }
+
+    // Retry only readiness, never an activation attempt or a stale request.
+    fn finish(&self, manager: &Mutex<WindowManager>) -> bool {
+        let (hwnd, owner) = self.target;
+        if !self.current(self.foreground) {
+            return true;
+        }
+        let Some(wm) = manager.try_lock() else {
+            return false;
+        };
+        if !self.still_selected(&wm) {
+            return true;
+        }
+        let follow = wm.mouse_follows_focus;
+        let monitor_idx = wm.focused_monitor_idx();
+        drop(wm);
+
+        let readiness = |expected| {
+            let shown = Window::from(hwnd).visible_workspace_owner() == Some(owner)
+                && WindowsApi::window_rect(hwnd).is_ok_and(|actual| {
+                    scroll_placement(
+                        self.layout,
+                        actual,
+                        self.monitor,
+                        crate::hypr::launch_workspace::exact_window_monitor(hwnd),
+                    )
+                });
+            if crate::hypr::special::overlays_monitor(monitor_idx, self.monitor)
+                || !self.current(expected)
+            {
+                return ScrollReadiness::Cancel;
+            }
+            let Some(wm) = manager.try_lock() else {
+                return ScrollReadiness::Retry;
+            };
+            if !self.still_selected(&wm) {
+                ScrollReadiness::Cancel
+            } else if !shown {
+                ScrollReadiness::Retry
+            } else {
+                ScrollReadiness::Ready
+            }
+        };
+        finish_scroll_focus(
+            hwnd,
+            || readiness(self.foreground),
+            |eligible| {
+                if WindowsApi::activate_launcher_window(hwnd, eligible)
+                    && follow
+                    && readiness(self.target) == ScrollReadiness::Ready
+                {
+                    let _ = WindowsApi::center_cursor_in_rect(&self.layout);
+                }
+            },
+        )
+    }
+
+    fn defer(self) {
+        // Serialized producers replace the one waiting slot. A held HWND never
+        // blocks the WM or creates a worker per keypress.
+        static QUEUE: std::sync::OnceLock<(
+            crossbeam_channel::Sender<ScrollFocus>,
+            Receiver<ScrollFocus>,
+        )> = std::sync::OnceLock::new();
+        let (send, pending) = QUEUE.get_or_init(|| {
+            let (send, pending) = crossbeam_channel::bounded::<ScrollFocus>(1);
+            let receiver = pending.clone();
+            std::thread::spawn(move || {
+                while let Ok(mut focus) = receiver.recv() {
+                    let Some(manager) = SCROLL_MANAGER.get().and_then(std::sync::Weak::upgrade)
+                    else {
+                        continue;
+                    };
+                    while !focus.finish(&manager) {
+                        if let Ok(newer) =
+                            receiver.recv_timeout(std::time::Duration::from_millis(8))
+                        {
+                            focus = newer;
+                        }
+                    }
+                }
+            });
+            (send, pending)
+        });
+        let _ = pending.try_recv();
+        let _ = send.try_send(self);
+    }
+}
+
 /// Applications which were focused on a workspace which is switched away from right after
 /// (eg. by rapid hotkey presses) can grab the focus back, and uncloak themselves, a few hundred
 /// milliseconds later; this is not the user switching to them with alt-tab
@@ -2327,6 +2538,47 @@ impl WindowManager {
         Ok(())
     }
 
+    fn focus_scrolling_column(&mut self) -> eyre::Result<()> {
+        let selection = SCROLL_SELECTION
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let foreground = scroll_foreground();
+        let window = *self.focused_window()?;
+        let owner = WindowsApi::window_thread_process_id(window.hwnd);
+        let delayed = crate::placement_lane::is_pending(window.hwnd);
+        self.update_focused_workspace(false, false)?;
+        if !delayed
+            && !crate::placement_lane::is_pending(window.hwnd)
+            && window.visible_workspace_owner() == Some(owner)
+        {
+            return window.focus(self.mouse_follows_focus);
+        }
+
+        let monitor = self.focused_monitor().ok_or_eyre("there is no monitor")?.id;
+        let ws = self.focused_workspace_mut()?;
+        if let Some(foreground) = foreground
+            && let Some(workspace) = ws.drag_route_identity.capture()
+            && let Some(&layout) = ws.latest_layout.get(ws.focused_container_idx())
+        {
+            crate::hypr::special::ordinary_focus_requested();
+            let workspace_focus = *LAST_WORKSPACE_FOCUS.lock();
+            ScrollFocus {
+                selection,
+                workspace_focus,
+                container: self.focused_container()?.id.clone(),
+                foreground,
+                desktop: self.virtual_desktop_id.clone(),
+                target: (window.hwnd, owner),
+                monitor,
+                workspace,
+                layout,
+                deadline: Instant::now() + std::time::Duration::from_secs(1),
+            }
+            .defer();
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(skip(self))]
     pub fn focus_container_in_direction(
         &mut self,
@@ -2470,9 +2722,10 @@ impl WindowManager {
             Some(idx) => {
                 let workspace = self.focused_workspace_mut()?;
                 workspace.focus_container(idx);
-                // Aether: scrolled-away columns are hidden, and komorebi ignores focus events of windows it hid,
-                // so the strip has to scroll to the newly focused column here
                 if matches!(workspace.layout, Layout::Default(DefaultLayout::Scrolling)) {
+                    if workspace.layer == WorkspaceLayer::Tiling {
+                        return self.focus_scrolling_column();
+                    }
                     self.update_focused_workspace(self.mouse_follows_focus, true)?;
                 }
             }
@@ -4527,6 +4780,139 @@ impl WindowManager {
     pub fn track_desktop_presentation_owners(&mut self) {
         self.desktop_presentation_owners.get_or_insert_with(HashMap::new);
         self.update_known_hwnds();
+    }
+}
+
+#[cfg(test)]
+mod scroll_focus_tests {
+    use super::*;
+    use ScrollReadiness::{Cancel, Ready, Retry};
+    use std::cell::Cell;
+
+    #[test]
+    fn scroll_focus_waits_for_reveal_and_final_placement() {
+        let hwnd = 80301;
+        let release = crate::placement_lane::reserve(hwnd, true, || {});
+        let readiness = Cell::new(Retry);
+        let attempts = Cell::new(0);
+        let finish = || {
+            finish_scroll_focus(
+                hwnd,
+                || readiness.get(),
+                |eligible| {
+                    if eligible() {
+                        attempts.set(attempts.get() + 1);
+                    }
+                },
+            )
+        };
+        assert!(!finish());
+        readiness.set(Ready);
+        assert!(!finish()); // Shown, but SetWindowPos hasn't returned.
+        release();
+        readiness.set(Retry);
+        assert!(!finish()); // The lane drained, but the native reveal failed.
+        assert_eq!(attempts.get(), 0);
+        readiness.set(Ready);
+        assert!(finish());
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn scroll_focus_retries_either_guard_but_not_a_denied_native_attempt() {
+        let attempts = Cell::new(0);
+        let finish = |first, second| {
+            let next = Cell::new(first);
+            finish_scroll_focus(
+                80303,
+                || next.replace(second),
+                |eligible| {
+                    if eligible() && eligible() {
+                        // SetForegroundWindow ran, but did not grant foreground.
+                        attempts.set(attempts.get() + 1);
+                    }
+                },
+            )
+        };
+        assert!(!finish(Retry, Ready));
+        assert!(!finish(Ready, Retry));
+        assert!(finish(Ready, Cancel));
+        assert!(finish(Cancel, Ready));
+        assert_eq!(attempts.get(), 0);
+        assert!(finish(Ready, Ready));
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn scroll_focus_accepts_minimum_size_only_at_the_selected_tile() {
+        let tile = Rect {
+            left: -900,
+            top: 12,
+            right: 520,
+            bottom: 970,
+        };
+        let enlarged = Rect {
+            right: 700,
+            bottom: 982,
+            ..tile
+        };
+        assert!(scroll_placement(tile, tile, 1, 1));
+        assert!(scroll_placement(tile, enlarged, 1, 1));
+        assert!(!scroll_placement(tile, enlarged, 1, 0));
+        assert!(!scroll_placement(tile, enlarged, 1, 2));
+        for stale in [
+            Rect { left: -32000, ..enlarged },
+            Rect { left: -1000, ..enlarged },
+            Rect { right: 100, ..tile },
+            Rect { top: 100, ..tile },
+        ] {
+            assert!(!scroll_placement(tile, stale, 1, 1));
+        }
+    }
+
+    #[test]
+    fn scroll_focus_survives_ingress_but_not_reselection_reuse_or_expiry() {
+        let now = Instant::now();
+        let mut focus = ScrollFocus {
+            selection: SCROLL_SELECTION.load(Ordering::Acquire),
+            workspace_focus: None,
+            container: String::from("a"),
+            foreground: (100, (7, 8)),
+            target: (101, (9, 10)),
+            monitor: 1,
+            workspace: std::num::NonZeroU64::new(2).unwrap(),
+            desktop: None,
+            layout: Rect::default(),
+            deadline: now + std::time::Duration::from_secs(1),
+        };
+        let prior = Some(focus.foreground);
+        crate::process_command::receive_without_selection();
+        assert!(focus.owns_attempt(prior, focus.foreground, now));
+        assert!(!focus.owns_attempt(Some((100, (7, 11))), focus.foreground, now));
+        assert!(!focus.owns_attempt(Some((102, (7, 8))), focus.foreground, now));
+        assert!(!focus.owns_attempt(prior, focus.foreground, focus.deadline));
+        assert!(!focus.owns_attempt(prior, focus.target, now));
+        assert!(focus.owns_attempt(Some(focus.target), focus.target, now));
+        // Even returning to this HWND after a reversal needs a fresh selection.
+        focus.selection = focus.selection.wrapping_sub(1);
+        assert!(!focus.owns_attempt(prior, focus.foreground, now));
+    }
+
+    #[test]
+    fn scroll_focus_does_not_revoke_pending_animation() {
+        let hwnd = 80302;
+        let animation = crate::placement_lane::animate(hwnd);
+        assert!(!finish_scroll_focus(
+            hwnd,
+            || Ready,
+            |_| panic!("early focus")
+        ));
+        assert_eq!(
+            crate::placement_lane::wait_for(hwnd, Some(&animation), || 7),
+            Some(7)
+        );
+        drop(animation);
+        assert!(finish_scroll_focus(hwnd, || Ready, |eligible| assert!(eligible())));
     }
 }
 

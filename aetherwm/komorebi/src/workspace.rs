@@ -933,6 +933,46 @@ impl Workspace {
             || (rect.left >= area.left - 4 && rect.left + rect.right <= area.left + area.right + 4)
     }
 
+    // Only a camera move has the same columns at both ends. The cached layout
+    // has borders on visible tiles only; normalize hidden tiles before comparing.
+    fn animate_scroll(&self, area: Rect, layouts: &[Rect], padding: i32) -> bool {
+        if layouts.len() != self.latest_layout.len() || layouts.len() != self.containers().len() {
+            return false;
+        }
+        let mut strip = Vec::new();
+        let mut entered = false;
+        let mut exited = false;
+        {
+            let hidden = SCROLLED_AWAY.lock();
+            for ((container, &old), &new) in self.containers().iter().zip(&self.latest_layout).zip(layouts) {
+                let Some(window) = container.focused_window() else { return false };
+                let was_hidden = hidden.contains(&window.hwnd);
+                let leaving = !Self::tile_is_visible(true, area, new);
+                let decorate = |mut rect| {
+                    Self::decorate_tile(
+                        &mut rect, self.globals.border_offset, self.globals.border_width,
+                        padding, container.windows().len(),
+                    );
+                    rect
+                };
+                let from = if was_hidden { decorate(old) } else { old };
+                let to = decorate(new);
+                // Partial columns are parked, not painted. Don't expose a sliver
+                // that would vanish again when handing back to the real windows.
+                if from.top != to.top || from.right != to.right || from.bottom != to.bottom
+                    || (was_hidden && from.left < area.left + area.right && from.left + from.right > area.left)
+                    || (leaving && to.left < area.left + area.right && to.left + to.right > area.left)
+                {
+                    return false;
+                }
+                entered |= was_hidden && !leaving;
+                exited |= !was_hidden && leaving;
+                strip.push((window.hwnd, from, to, was_hidden));
+            }
+        }
+        entered && exited && crate::animation::workspace::scroll_strip(self, &strip)
+    }
+
     fn decorate_tile(
         layout: &mut Rect,
         border_offset: i32,
@@ -1182,6 +1222,7 @@ impl Workspace {
         // windows are placed after the layout has been worked out, so that all of them can be
         // animated together on an overlay
         let mut moves: Vec<(Window, Rect, bool)> = vec![];
+        let mut scrolling_overlay = false;
 
         if self.tile {
             if let Some(container) = &mut self.monocle_container {
@@ -1218,6 +1259,11 @@ impl Workspace {
                 // hidden workspace's windows) and shown again when they scroll back in
                 let scrolling = matches!(self.layout, Layout::Default(DefaultLayout::Scrolling));
 
+                // Capture the strip before either edge changes visibility. The
+                // overlay owns pixels only; native placement stays in this turn.
+                scrolling_overlay = scrolling && animate && launcher.is_none() && projection.is_none()
+                    && self.animate_scroll(adjusted_work_area, &layouts, container_padding);
+
                 let containers = self.containers_mut();
 
                 for (i, container) in containers.iter_mut().enumerate() {
@@ -1236,8 +1282,12 @@ impl Workspace {
                             if launcher.is_some_and(|t| t.hwnd == window.hwnd) {
                                 eyre::bail!("launcher tile outside visible layout");
                             }
-                            SCROLLED_AWAY.lock().insert(window.hwnd);
-                            window.hide();
+                            let leaving = SCROLLED_AWAY.lock().insert(window.hwnd);
+                            if scrolling_overlay && leaving {
+                                crate::animation::workspace::scroll_visibility(window.hwnd, true, || window.hide());
+                            } else {
+                                window.hide();
+                            }
                         }
                         continue;
                     }
@@ -1249,6 +1299,8 @@ impl Workspace {
                         } else if SCROLLED_AWAY.lock().remove(&window.hwnd) {
                             if let Some(target) = launcher.filter(|t| t.hwnd == window.hwnd) {
                                 window.restore_for_workspace_owner(target.owner);
+                            } else if scrolling_overlay {
+                                crate::animation::workspace::scroll_visibility(window.hwnd, false, || window.restore());
                             } else {
                                 window.restore();
                             }
@@ -1308,6 +1360,10 @@ impl Workspace {
 
         if let Some(plan) = first_plan {
             plan.moves.set(moves);
+        } else if scrolling_overlay {
+            for (window, rect, top) in moves {
+                WindowsApi::position_window_without_waiting(window.hwnd, &rect, top)?;
+            }
         } else if !moves.is_empty() {
             let targets = moves
                 .iter()
