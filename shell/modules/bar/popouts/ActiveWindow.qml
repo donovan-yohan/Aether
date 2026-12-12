@@ -1,11 +1,11 @@
 import QtQuick
 import QtQuick.Layouts
+import Quickshell
 import Quickshell.Wayland
 import Quickshell.Widgets
 import Caelestia.Config
 import qs.components
 import qs.services
-import qs.utils
 
 Item {
     id: root
@@ -34,7 +34,20 @@ Item {
                 asynchronous: true
                 Layout.alignment: Qt.AlignVCenter
                 implicitSize: details.implicitHeight
-                source: Icons.getAppIcon(Hypr.activeToplevel?.lastIpcObject.class ?? "", "image-missing")
+                readonly property string candidate: {
+                    const cls = Hypr.activeToplevel?.lastIpcObject?.class ?? "";
+                    const name = DesktopEntries.heuristicLookup(cls)?.icon || "";
+                    if (Qt.platform.os === "windows")
+                        return name || cls ? Quickshell.iconPath(name || cls, true) : "";
+                    if (name.startsWith("/") || name.startsWith("file:"))
+                        return name;
+                    // Unchecked theme requests return a checkerboard rather than Image.Error.
+                    return (name && Quickshell.iconPath(name, true)) || Quickshell.iconPath("image-missing", true);
+                }
+                // Keep the source binding intact when focus moves away from a broken icon.
+                property string failedPath
+                source: candidate && candidate !== failedPath ? candidate : Quickshell.shellPath("assets/app-generic.svg")
+                onStatusChanged: if (status === Image.Error) failedPath = candidate
             }
 
             ColumnLayout {

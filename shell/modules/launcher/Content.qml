@@ -235,7 +235,10 @@ Item {
 
         Connections {
             function onLauncherChanged(): void {
-                if (!root.screenState.launcher) {
+                if (root.screenState.launcher) {
+                    // Reopening during the unload hold reuses this search field.
+                    search.forceActiveFocus();
+                } else {
                     root.cancelOpen();
                     resultMenu.close();
                     search.text = "";
@@ -243,7 +246,7 @@ Item {
             }
 
             function onSessionChanged(): void {
-                if (!root.screenState.session)
+                if (!root.screenState.session && root.screenState.launcher)
                     search.forceActiveFocus();
             }
 

@@ -50,8 +50,17 @@ Item {
     onShouldBeActiveChanged: {
         if (shouldBeActive)
             fullH = Qt.binding(() => content.implicitHeight);
-        else
+        else {
             fullH = fullH; // Break binding during close anim
+            // A same-frame close has no visible exit animation to keep incubating delegates alive.
+            if (!visible)
+                unloadHold.restart();
+        }
+    }
+
+    Timer {
+        id: unloadHold
+        interval: 1000
     }
 
     visible: offsetScale < 1
@@ -92,7 +101,7 @@ Item {
         anchors.centerIn: root.centred ? parent : undefined
         scale: root.centred ? 0.82 + 0.18 * root.morph : 1
 
-        active: root.shouldBeActive || root.visible
+        active: root.shouldBeActive || root.visible || unloadHold.running
 
         sourceComponent: Content {
             screen: root.screen

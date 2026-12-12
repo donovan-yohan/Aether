@@ -11,6 +11,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import Quickshell.Widgets
+import Quickshell.Windows as QW
 import Caelestia.Config
 import qs.components
 import qs.components.misc
@@ -24,6 +25,7 @@ Scope {
     property bool open: false
     property bool taskView: false
     property int index: 0
+    property var openScreen: null
     property var mru: []          // window objects, most recently focused first
 
     readonly property var windows: {
@@ -44,9 +46,11 @@ Scope {
     function show(view: bool, step: int): void {
         if (!windows.length) return;
         if (!open) {
+            // Sample once. Pointer motion and focus changes must not move an open switcher.
+            openScreen = QW.Input.cursorScreen() ?? Quickshell.screens.find(s => Hypr.monitorFor(s) === Hypr.focusedMonitor) ?? Quickshell.screens[0];
+            if (!openScreen) return;
             taskView = view;
-            // Alt+Tab starts on the window you were in before (index 1); task view on the current one
-            index = view ? 0 : Math.min(1, windows.length - 1);
+            index = view ? 0 : (step < 0 ? windows.length - 1 : Math.min(1, windows.length - 1));
             open = true;
         } else if (!taskView) {
             move(step);
@@ -58,6 +62,7 @@ Scope {
     }
 
     function commit(): void {
+        if (!open) return;
         const w = windows[index];
         open = false;
         if (w) {
@@ -112,7 +117,7 @@ Scope {
         PanelWindow {
             id: win
 
-            screen: Quickshell.screens.find(s => s.name === Hypr.focusedMonitor?.name) ?? Quickshell.screens[0]
+            screen: root.openScreen
             color: "transparent"
             anchors {
                 top: true
@@ -126,7 +131,7 @@ Scope {
             WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
 
             readonly property int cols: root.taskView ? Math.min(4, root.windows.length) : Math.min(7, root.windows.length)
-            readonly property real cardW: Math.max(140, Math.min(root.taskView ? 420 : 280, (width - 200) / Math.max(1, cols) - Tokens.spacing.large))
+            readonly property real cardW: Math.max(140, Math.min(root.taskView ? 420 : 280, (width - 200) / Math.max(1, cols) - grid.columnSpacing))
             readonly property real cardH: cardW * 0.68
 
             Rectangle {

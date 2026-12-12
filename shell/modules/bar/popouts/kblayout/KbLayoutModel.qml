@@ -18,7 +18,8 @@ Item {
     property bool _notifiedLimit: false
 
     function start() {
-        xkbXmlBase.running = true;
+        if (Qt.platform.os !== "windows")
+            xkbXmlBase.running = true;
         getKbLayoutOpt.running = true;
     }
 
@@ -121,6 +122,11 @@ Item {
         if (_xkbMap[code])
             // TRANSLATORS: %1 = layout code, %2 = layout name
             return Tr.trCtx("%1 - %2", "keyboard layout code and name").arg(code.toUpperCase()).arg(_xkbMap[code]);
+        if (Qt.platform.os === "windows") {
+            // The WM supplies a layout token, not a Windows locale ID. Keep its variant.
+            const variant = token.slice(code.length).trim();
+            return variant ? `${code.toUpperCase()} ${variant}` : code.toUpperCase();
+        }
         // TRANSLATORS: %1 = layout code, %2 = layout name
         return Tr.trCtx("%1 - %2", "keyboard layout code and name").arg(code.toUpperCase()).arg(code);
     }

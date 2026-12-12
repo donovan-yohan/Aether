@@ -18,6 +18,7 @@ Item {
     required property int index
     required property int activeWsId
     required property int ws
+    property var panelRoute: null
     required property HyprlandMonitor monitor
 
     required property int displayType
@@ -128,8 +129,10 @@ Item {
                 if (label)
                     return label;
 
-                const ws = Hypr.workspaces.values.find(w => w.id === root.ws);
-                const wsName = !ws || ws.name == root.ws ? root.ws : Hypr.trimWsName(ws.name)[0];
+                // The same public ID can mean slot 11 here and slot 1 on the next monitor.
+                const ws = Hypr.workspaces.values.find(w => w.id === root.ws && (!root.panelRoute || w.monitor === root.monitor));
+                const number = root.panelRoute ? root.ws - root.panelRoute.base : root.ws;
+                const wsName = !ws || ws.name == root.ws ? number : Hypr.trimWsName(ws.name)[0];
 
                 const capitalisation = Config.bar.workspaces.capitalisation;
                 if (capitalisation === BarWorkspaceCapitalisation.Upper)

@@ -134,6 +134,7 @@ ClipRect {
             delegate: Workspace {
                 activeWsId: root.activeWsId
                 ws: Config.bar.workspaces.showUnoccupied ? root.groupOffset + index + 1 : modelData
+                panelRoute: root.panelRoute
                 monitor: root.monitor
 
                 displayType: Config.bar.workspaces.displayType
