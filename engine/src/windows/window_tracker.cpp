@@ -813,7 +813,8 @@ bool WindowTracker::isEligible(HWND hwnd) const {
 	auto exe = QFileInfo(processImagePath(process)).fileName();
 	CloseHandle(process);
 	if (exe.compare(window->exe, Qt::CaseInsensitive) != 0) return false;
-	return cloaked == DWM_CLOAKED_SHELL || !this->mDesktops->isWindowOnCurrent(hwnd);
+	// Keep the taskbar's existing non-shell cloak filter independent of per-monitor focus navigation.
+	return cloaked == DWM_CLOAKED_SHELL || this->mDesktops->windowDesktopIndex(hwnd) != this->mDesktops->currentIndex();
 }
 
 void WindowTracker::addWindow(HWND hwnd) {

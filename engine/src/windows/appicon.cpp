@@ -136,6 +136,7 @@ QString parsingNameForKey(const QString& key) {
 		auto id = key.sliced(appIconPrefix.length());
 		auto token = WindowsDesktopEntryBackend::parsingNameForId(id);
 		if (token.isEmpty()) return QString();
+		if (token.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive) && QDir::isAbsolutePath(token)) return token;
 		return QStringLiteral("shell:AppsFolder\\") + token;
 	}
 

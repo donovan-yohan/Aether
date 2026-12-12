@@ -192,6 +192,8 @@ private:
 	void scheduleFocusGrab();
 	void stickToAllDesktops();
 	[[nodiscard]] bool reservesSpace() const;
+	[[nodiscard]] bool wantsReserveOnly() const;
+	void checkReserveOnly();
 	[[nodiscard]] bool wantsEmbedding() const;
 	[[nodiscard]] bool wantsAboveIcons() const;
 	void updateEmbedding();
@@ -289,6 +291,7 @@ private:
 	quint32 mFrameWaitRequest = 0;
 	int mFramesLeft = 0;
 	bool mClosing = false;
+	bool mReserveOnly = false;
 	bool mInstantVisibility = false;
 
 	// clang-format off

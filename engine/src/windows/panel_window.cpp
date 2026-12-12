@@ -38,6 +38,7 @@
 
 #include "../core/generation.hpp"
 #include "../core/qmlscreen.hpp"
+#include "../core/region.hpp"
 #include "../core/types.hpp"
 #include "../window/panelinterface.hpp"
 #include "../window/proxywindow.hpp"
@@ -496,6 +497,16 @@ WinPanelWindow::WinPanelWindow(QObject* parent)
 
 	this->bcExclusionEdge.setBinding([this] { return this->bAnchors.value().exclusionEdge(); });
 
+	QObject::connect(this, &ProxyWindowBase::implicitWidthChanged, this, &WinPanelWindow::checkReserveOnly);
+	QObject::connect(this, &ProxyWindowBase::implicitHeightChanged, this, &WinPanelWindow::checkReserveOnly);
+	QObject::connect(this, &ProxyWindowBase::colorChanged, this, &WinPanelWindow::checkReserveOnly);
+	QObject::connect(this, &ProxyWindowBase::maskChanged, this, &WinPanelWindow::checkReserveOnly);
+	QObject::connect(this, &WinPanelWindow::anchorsChanged, this, &WinPanelWindow::checkReserveOnly);
+	QObject::connect(this, &WinPanelWindow::layerChanged, this, &WinPanelWindow::checkReserveOnly);
+	QObject::connect(this, &WinPanelWindow::keyboardFocusChanged, this, &WinPanelWindow::checkReserveOnly);
+	QObject::connect(this, &WinPanelWindow::exclusionModeChanged, this, &WinPanelWindow::checkReserveOnly);
+	QObject::connect(this, &WinPanelWindow::exclusiveZoneChanged, this, &WinPanelWindow::checkReserveOnly);
+
 	auto* host = DesktopHost::instance();
 	auto queued = Qt::QueuedConnection;
 	QObject::connect(
@@ -528,6 +539,7 @@ ProxiedWindow* WinPanelWindow::retrieveWindow(QObject* oldInstance) {
 	if (old == nullptr) return nullptr;
 
 	this->appBar.adopt(old->appBar);
+	this->mReserveOnly = std::exchange(old->mReserveOnly, false);
 	this->blur->adopt(old->blur);
 	this->mEmbedParent = old->mEmbedParent;
 	this->mEmbedInsertAfter = old->mEmbedInsertAfter;
@@ -611,6 +623,7 @@ ProxiedWindow* WinPanelWindow::disownWindow(bool keepItemOwnership) {
 }
 
 void WinPanelWindow::releaseNativeState() {
+	this->mReserveOnly = false;
 	if (this->mClosing && this->window != nullptr && this->window->isVisible()) {
 		this->quietVisibilityChange = true;
 		this->window->setVisible(false);
@@ -678,10 +691,51 @@ void WinPanelWindow::setScreen(QuickshellScreenInfo* screen) {
 bool WinPanelWindow::aboveWindows() const { return this->bLayer.value() > PanelLayer::Bottom; }
 
 bool WinPanelWindow::isVisibleDirect() const {
-	return !this->mClosing && this->ProxyWindowBase::isVisibleDirect();
+	return this->mReserveOnly || (!this->mClosing && this->ProxyWindowBase::isVisibleDirect());
+}
+
+bool WinPanelWindow::wantsReserveOnly() const {
+	// Only explicit, passive edge reservations. A launcher can start at 0x0 or fill its screen by anchors.
+	return this->mScreen != nullptr && this->implicitWidth() == 1 && this->implicitHeight() == 1
+	    && this->bLayer == PanelLayer::Top && this->bKeyboardFocus == PanelKeyboardFocus::None
+	    && this->bExclusionMode == ExclusionMode::Normal && this->bcExclusionEdge != 0
+	    && this->bExclusiveZone >= 0 && this->mColor.alpha() == 0 && this->mMask != nullptr
+	    && this->mMask->mIntersection == Intersection::Combine && this->mMask->empty()
+	    && this->mMask->build().isEmpty();
+}
+
+void WinPanelWindow::checkReserveOnly() {
+	if (this->reloadComplete && this->mReserveOnly && this->mVisible) this->setVisibleDirect(true);
 }
 
 void WinPanelWindow::setVisibleDirect(bool visible) {
+	if (visible && !this->mClosing && !this->ProxyWindowBase::isVisibleDirect() && this->wantsReserveOnly()) {
+		if (this->window == nullptr) this->createWindow();
+		// Create the native handle without exposing a Qt Quick surface. Keep the usual nativeEvent route
+		// for ABN_POSCHANGED after another bar moves, including after a reload (#25).
+		if (this->hwnd() == nullptr) this->window->create();
+		if (this->hwnd() != nullptr && this->wantsReserveOnly()) {
+			QObject::connect(
+			    this->mMask, &PendingRegion::changed, this, &WinPanelWindow::checkReserveOnly, Qt::UniqueConnection
+			);
+			const auto wasReserved = std::exchange(this->mReserveOnly, true);
+			this->bBackerVisibility = true;
+			this->scheduleUpdateDimensions();
+			if (!wasReserved) emit this->visibleChanged();
+			return;
+		}
+	}
+	if (this->mReserveOnly) {
+		this->mReserveOnly = false;
+		if (!visible) {
+			this->appBar.remove();
+			this->bBackerVisibility = false;
+			emit this->visibleChanged();
+			return;
+		}
+		// The same HWND now backs a real panel. Leave its AppBar attached through the handoff.
+	}
+
 	if (!visible) {
 		if (this->mClosing) return;
 

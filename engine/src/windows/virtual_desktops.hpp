@@ -105,7 +105,13 @@ public:
 		qsizetype desktop;
 		DWORD pid, thread;
 		QString exe, cls;
-		bool operator==(const KomorebiWindow&) const = default;
+		qsizetype activeDesktop = -1; // on the monitor owning this assignment, not the focused monitor
+		// Equality drives assignment notifications. Swapping a snapshot updates activeDesktop for
+		// navigation, but changing monitor focus alone must not re-admit every taskbar row.
+		bool operator==(const KomorebiWindow& other) const {
+			return desktop == other.desktop && pid == other.pid && thread == other.thread
+			    && exe == other.exe && cls == other.cls;
+		}
 	};
 	[[nodiscard]] const KomorebiWindow* komorebiWindow(HWND hwnd) const;
 	// Record a destroy against any in-flight snapshot and capture the published revision.

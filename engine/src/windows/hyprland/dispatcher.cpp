@@ -790,7 +790,7 @@ void Dispatcher::cycleNext(bool next, bool onlyTiled, bool onlyFloating) {
 	QList<TrackedWindow*> list;
 	for (auto* window: tracker->windows()) {
 		if (window->minimized()) continue;
-		if (window->desktop() != -1 && window->desktop() != current
+		if ((desktops->komorebiMode() || (window->desktop() != -1 && window->desktop() != current))
 		    && !desktops->isWindowOnCurrent(window->hwnd()))
 		{
 			continue;
@@ -923,7 +923,9 @@ void Dispatcher::moveFocus(const QString& direction) {
 	QList<TrackedWindow*> candidates;
 	for (auto* window: tracker->windows()) {
 		if (window == active || window->minimized()) continue;
-		if (window->desktop() != -1 && window->desktop() != current) continue;
+		if (desktops->komorebiMode()) {
+			if (!desktops->isWindowOnCurrent(window->hwnd())) continue;
+		} else if (window->desktop() != -1 && window->desktop() != current) continue;
 		candidates.append(window);
 	}
 

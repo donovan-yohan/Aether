@@ -680,7 +680,11 @@ qsizetype VirtualDesktops::windowDesktopIndex(HWND hwnd) const {
 }
 
 bool VirtualDesktops::isWindowOnCurrent(HWND hwnd) const {
-	if (this->ext) return this->windowDesktopIndex(hwnd) == this->mCurrent;
+	if (this->ext) {
+		const auto* window = this->komorebiWindow(hwnd);
+		if (!window) return true;
+		return window->desktop == (window->activeDesktop < 0 ? this->mCurrent : window->activeDesktop);
+	}
 	if (this->own) {
 		auto index = this->windowDesktopIndex(hwnd);
 		if (index <= -2) return !this->mShownSpecial.isEmpty() && this->specialName(index) == this->mShownSpecial;
@@ -1498,10 +1502,13 @@ void VirtualDesktops::komorebiState(const QByteArray& json) {
 	}
 	QHash<HWND, KomorebiWindow> map;
 	for (const auto& monitorValue: monitors) {
-		auto workspaces = elementsOf(monitorValue.toObject().value("workspaces"));
+		const auto ring = monitorValue.toObject().value("workspaces");
+		const auto workspaces = elementsOf(ring);
+		const auto focused = ring.toObject().value("focused").toInt(-1);
+		const auto active = focused >= 0 && focused < workspaces.size() ? focused : -1;
 		for (qsizetype i = 0; i < workspaces.size(); i++) {
 			auto ws = workspaces.at(i).toObject();
-			auto add = [&map, i](const QJsonArray& windows) {
+			auto add = [&map, i, active](const QJsonArray& windows) {
 				for (const auto& w: windows) {
 					auto window = w.toObject();
 					auto hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(window.value("hwnd").toInteger())); // NOLINT
@@ -1510,7 +1517,7 @@ void VirtualDesktops::komorebiState(const QByteArray& json) {
 					DWORD pid = 0;
 					auto thread = GetWindowThreadProcessId(hwnd, &pid);
 					if (!thread || !pid) continue;
-					map.insert(hwnd, {i, pid, thread, window.value("exe").toString(), window.value("class").toString()});
+					map.insert(hwnd, {i, pid, thread, window.value("exe").toString(), window.value("class").toString(), active});
 				}
 			};
 			for (const auto& container: elementsOf(ws.value("containers"))) {

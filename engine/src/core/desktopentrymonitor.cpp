@@ -13,6 +13,8 @@
 #include <qthreadpool.h>
 #include <qtmetamacros.h>
 
+#include <iterator>
+
 #include "backgroundpool.hpp"
 #include "desktopentry.hpp"
 
@@ -31,6 +33,9 @@ void addPathAndParents(QStringList& paths, const QString& path) {
 
 constexpr int DEBOUNCE_MS = 100;
 constexpr int BACKEND_DEBOUNCE_MS = 1000;
+constexpr int FOLLOWUP_MS[] = {5000, 20000};
+// Start Menu/Programs/<Vendor>/<App>/x.lnk is common; deeper is rare
+constexpr int WATCH_DEPTH = 3;
 } // namespace
 
 DesktopEntryMonitor::DesktopEntryMonitor(QObject* parent): QObject(parent) {
@@ -52,6 +57,16 @@ DesktopEntryMonitor::DesktopEntryMonitor(QObject* parent): QObject(parent) {
 	    &DesktopEntryMonitor::processChanges
 	);
 
+	if (DesktopEntryManager::backend() != nullptr) {
+		this->followupTimer.setSingleShot(true);
+		QObject::connect(
+		    &this->followupTimer,
+		    &QTimer::timeout,
+		    this,
+		    &DesktopEntryMonitor::processFollowup
+		);
+	}
+
 	this->startMonitoring();
 }
 
@@ -65,32 +80,61 @@ void DesktopEntryMonitor::startMonitoring() {
 		for (const auto& path: DesktopEntryManager::desktopPaths()) {
 			if (!QDir(path).exists()) continue;
 			if (watchParents) addPathAndParents(paths, path);
-			DesktopEntryMonitor::scanAndWatch(paths, path);
+			DesktopEntryMonitor::scanAndWatch(paths, path, watchParents ? 1 : WATCH_DEPTH);
+		}
+		if (auto* backend = DesktopEntryManager::backend()) {
+			for (const auto& path: backend->shallowWatchPaths()) {
+				if (QDir(path).exists()) paths.append(path);
+			}
 		}
 		paths.removeDuplicates();
 
 		QMetaObject::invokeMethod(
 		    QCoreApplication::instance(),
 		    [guard, paths] {
-			    if (guard != nullptr && !paths.isEmpty()) guard->watcher.addPaths(paths);
+			    if (guard == nullptr) return;
+			    // only folders not watched yet (this runs again after every change, for folders made since)
+			    auto fresh = QStringList();
+			    const auto watched = guard->watcher.directories();
+			    for (const auto& p: paths)
+				    if (!watched.contains(p)) fresh.append(p);
+			    if (!fresh.isEmpty()) guard->watcher.addPaths(fresh);
 		    },
 		    Qt::QueuedConnection
 		);
 	}));
 }
 
-void DesktopEntryMonitor::scanAndWatch(QStringList& paths, const QString& dirPath) {
+void DesktopEntryMonitor::scanAndWatch(QStringList& paths, const QString& dirPath, int remainingDepth) {
 	auto dir = QDir(dirPath);
 	if (!dir.exists()) return;
 
 	paths.append(dirPath);
+	if (remainingDepth == 0) return;
 
 	auto subdirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
-	for (const auto& subdir: subdirs) paths.append(subdir.absoluteFilePath());
+	for (const auto& subdir: subdirs) {
+		DesktopEntryMonitor::scanAndWatch(paths, subdir.absoluteFilePath(), remainingDepth - 1);
+	}
 }
 
 void DesktopEntryMonitor::onDirectoryChanged(const QString& /*path*/) {
+	this->followupTimer.stop();
 	this->debounceTimer.start();
 }
 
-void DesktopEntryMonitor::processChanges() { emit this->desktopEntriesChanged(); }
+void DesktopEntryMonitor::processChanges() {
+	emit this->desktopEntriesChanged();
+	if (DesktopEntryManager::backend() == nullptr) return;
+	// a folder made by an installer is watched from now on, so its shortcuts are seen when they land
+	this->startMonitoring();
+	this->followups = 0;
+	this->followupTimer.start(FOLLOWUP_MS[0]);
+}
+
+void DesktopEntryMonitor::processFollowup() {
+	emit this->desktopEntriesChanged();
+	this->followups++;
+	if (this->followups < static_cast<int>(std::size(FOLLOWUP_MS)))
+		this->followupTimer.start(FOLLOWUP_MS[this->followups] - FOLLOWUP_MS[this->followups - 1]);
+}
