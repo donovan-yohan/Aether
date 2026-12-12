@@ -85,7 +85,7 @@ private slots:
 	void onFileChanged(const QString& name);
 	void onDirectoryChanged();
 	void onTrackedWindowDestroyed(QObject* object);
-	static void onEngineWarnings(const QList<QQmlError>& warnings);
+	void onEngineWarnings(const QList<QQmlError>& warnings);
 
 private:
 	void postReload();

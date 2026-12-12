@@ -117,7 +117,13 @@ include(cmake/install-qml-module.cmake)
 include(cmake/util.cmake)
 
 if (MSVC)
-	add_compile_options(/W4 -Wno-vla-cxx-extension -Wno-clang-cl-pch)
+	add_compile_options(/W4)
+	if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+		add_compile_options(-Wno-vla-cxx-extension -Wno-clang-cl-pch)
+	else()
+		# cl.exe needs the conforming preprocessor for __VA_OPT__.
+		add_compile_options(/Zc:preprocessor)
+	endif()
 	add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 else()
 	add_compile_options(-Wall -Wextra -Wno-vla-cxx-extension)
@@ -125,9 +131,11 @@ endif()
 
 # pipewire defines these, breaking PCH
 add_compile_definitions(_REENTRANT)
-add_compile_options(-fno-strict-overflow)
+if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+	add_compile_options(-fno-strict-overflow)
+endif()
 
-if (FRAME_POINTERS)
+if (FRAME_POINTERS AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
 	add_compile_options(-fno-omit-frame-pointer)
 endif()
 

@@ -279,6 +279,8 @@ void EngineGeneration::onEngineWarnings(const QList<QQmlError>& warnings) {
 
 		QString objectName;
 		auto desc = error.description();
+		// Interrupted bindings report undefined during teardown. Keep warnings from the new engine.
+		if (this->destroying && desc.contains(QLatin1String("Unable to assign [undefined]"))) continue;
 		if (auto i = desc.indexOf(": "); i != -1 && desc.startsWith("QML ")) {
 			objectName = desc.first(i) + " at ";
 			desc = desc.sliced(i + 2);

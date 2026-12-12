@@ -4,6 +4,7 @@
 
 #include <qdebug.h>
 #include <qdir.h>
+#include <qdiriterator.h>
 #include <qfileinfo.h>
 #include <qloggingcategory.h>
 #include <qmutex.h>
@@ -60,6 +61,13 @@ QString exeNameOf(const QString& path) {
 	return QFileInfo(QDir::fromNativeSeparators(path)).completeBaseName().toLower();
 }
 
+QString shellAliasFor(const QString& key) {
+	static const QHash<QString, QString> aliases = {
+	    {QStringLiteral("explorer"), QStringLiteral("microsoft.windows.explorer")},
+	};
+	return aliases.value(key);
+}
+
 QString linkTarget(const ComPtr<IShellItem>& item) {
 	ComPtr<IShellItem2> item2;
 	if (FAILED(item.As(&item2))) return QString();
@@ -69,11 +77,19 @@ QString linkTarget(const ComPtr<IShellItem>& item) {
 	return takeComString(raw);
 }
 
+QString shortcutTarget(const QString& path) {
+	ComPtr<IShellItem> link;
+	auto wpath = path.toStdWString();
+	if (FAILED(SHCreateItemFromParsingName(wpath.c_str(), nullptr, IID_PPV_ARGS(&link)))) return {};
+	return linkTarget(link);
+}
+
 } // namespace
 
 QMutex WindowsDesktopEntryBackend::sRegistryMutex;
 QHash<QString, QString> WindowsDesktopEntryBackend::sRegistry;    // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sTargets;     // NOLINT
+QHash<QString, QString> WindowsDesktopEntryBackend::sFallbackTargets; // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sLinkTargets; // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sFilesystemPaths; // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sExeNames;    // NOLINT
@@ -93,10 +109,6 @@ QString WindowsDesktopEntryBackend::exeForAppId(const QString& appId) {
 }
 
 QString WindowsDesktopEntryBackend::aliasFor(const QString& name) {
-	static const QHash<QString, QString> shellAliases = {
-	    {QStringLiteral("explorer"), QStringLiteral("microsoft.windows.explorer")},
-	};
-
 	auto key = name.toLower();
 	auto exe = WindowsDesktopEntryBackend::exeForAppId(key);
 
@@ -110,8 +122,10 @@ QString WindowsDesktopEntryBackend::aliasFor(const QString& name) {
 	auto id = WindowsDesktopEntryBackend::sExeNames.value(key);
 	if (!id.isEmpty()) return id;
 
-	id = shellAliases.value(key);
-	return WindowsDesktopEntryBackend::sRegistry.contains(id) ? id : QString();
+	id = shellAliasFor(key);
+	if (WindowsDesktopEntryBackend::sRegistry.contains(id)) return id;
+	// A window can report its executable after the scan. Preserve AppsFolder aliases then, too.
+	return WindowsDesktopEntryBackend::sFallbackTargets.value(normalizedExe(exe));
 }
 
 QString WindowsDesktopEntryBackend::parsingNameForId(const QString& id) {
@@ -164,10 +178,18 @@ QStringList WindowsDesktopEntryBackend::watchPaths() {
 	return paths;
 }
 
+// Store installs create package directories, not Start Menu shortcuts. Don't watch app data below them.
+QStringList WindowsDesktopEntryBackend::shallowWatchPaths() {
+	auto localAppData = qEnvironmentVariable("LocalAppData");
+	if (localAppData.isEmpty()) return {};
+	return {QDir::fromNativeSeparators(localAppData) + QStringLiteral("/Packages")};
+}
+
 QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 	auto results = QList<ParsedDesktopEntryData>();
 
-	auto com = ComApartment(COINIT_MULTITHREADED);
+	// Qt resolves .lnk files with an STA COM helper on this scan thread.
+	auto com = ComApartment(COINIT_APARTMENTTHREADED);
 	if (FAILED(com.hr) && com.hr != RPC_E_CHANGED_MODE) {
 		qCWarning(logAppsFolder) << "CoInitializeEx failed:" << Qt::hex << com.hr;
 		return results;
@@ -271,10 +293,51 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 		}
 	}
 
+	// Without Explorer, AppsFolder can remain stale until restart. Supplement it with Start Menu
+	// links to executable targets, never replacing a native entry or an existing alias.
+	auto fallbackTargets = QHash<QString, QString>();
+	for (const auto& root: watchPaths()) {
+		QDirIterator it(root, {QStringLiteral("*.lnk")}, QDir::Files, QDirIterator::Subdirectories);
+		while (it.hasNext()) {
+			auto info = it.nextFileInfo();
+			auto base = info.completeBaseName();
+			auto id = base.toLower();
+			// byId checks direct IDs before asking the backend for an alias.
+			if (id.isEmpty() || registry.contains(id) || id.contains(QStringLiteral("uninstall"))
+			    || exeNames.contains(id) || registry.contains(shellAliasFor(id))
+			    || targets.contains(normalizedExe(WindowsDesktopEntryBackend::exeForAppId(id)))) continue;
+
+			auto path = QDir::toNativeSeparators(info.absoluteFilePath());
+			const auto target = shortcutTarget(path);
+			const auto exe = exeNameOf(target);
+			const auto key = normalizedExe(target);
+			if (exe.isEmpty() || targets.contains(key) || fallbackTargets.contains(key)) continue;
+
+			ParsedDesktopEntryData data;
+			data.id = id;
+			data.name = base;
+			data.comment = path;
+			data.icon = QStringLiteral("appicon:") + id;
+			data.execString = path;
+			data.command = {path};
+			data.workingDirectory = info.absolutePath();
+			data.categories = {QStringLiteral("Application")};
+			data.keywords = {base, info.fileName()};
+
+			registry.insert(id, path);
+			results.append(std::move(data));
+			filesystemPaths.insert(id, path);
+			linkTargets.insert(id, target);
+			fallbackTargets.insert(key, id);
+			if (!exeNames.contains(exe) && !registry.contains(shellAliasFor(exe))) exeNames.insert(exe, id);
+		}
+	}
+
 	{
 		QMutexLocker locker(&WindowsDesktopEntryBackend::sRegistryMutex);
 		WindowsDesktopEntryBackend::sRegistry = registry;
 		WindowsDesktopEntryBackend::sTargets = targets;
+		WindowsDesktopEntryBackend::sFallbackTargets = fallbackTargets;
 		WindowsDesktopEntryBackend::sLinkTargets = linkTargets;
 		WindowsDesktopEntryBackend::sFilesystemPaths = filesystemPaths;
 		WindowsDesktopEntryBackend::sExeNames = exeNames;
@@ -286,8 +349,32 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 
 namespace {
 
+void openShellPath(const QString& shellPath, const QString& workingDirectory) {
+	auto wpath = shellPath.toStdWString();
+	auto wdir = workingDirectory.toStdWString();
+
+	auto info = SHELLEXECUTEINFOW {};
+	info.cbSize = sizeof(info);
+	info.fMask = SEE_MASK_NOASYNC;
+	info.lpVerb = L"open";
+	info.lpFile = wpath.c_str();
+	info.lpDirectory = wdir.empty() ? nullptr : wdir.c_str();
+	info.nShow = SW_SHOWNORMAL;
+
+	if (!ShellExecuteExW(&info)) {
+		qCWarning(logAppsFolder) << "ShellExecuteExW failed for" << shellPath << ":"
+		                         << GetLastError();
+	}
+}
+
 void launchToken(const QString& token, const QString& workingDirectory) {
 	auto com = ComApartment(COINIT_APARTMENTTHREADED);
+
+	// A stale command must not turn into an arbitrary path launch after a rescan.
+	if (token.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive) && QDir::isAbsolutePath(token)) {
+		if (!WindowsDesktopEntryBackend::idForParsingName(token).isEmpty()) openShellPath(token, workingDirectory);
+		return;
+	}
 
 	ComPtr<IApplicationActivationManager> activationManager;
 	auto hr = CoCreateInstance(
@@ -310,22 +397,7 @@ void launchToken(const QString& token, const QString& workingDirectory) {
 		                       << Qt::hex << hr;
 	}
 
-	auto shellPath = APPS_FOLDER_PREFIX + token;
-	auto wpath = shellPath.toStdWString();
-	auto wdir = workingDirectory.toStdWString();
-
-	auto info = SHELLEXECUTEINFOW {};
-	info.cbSize = sizeof(info);
-	info.fMask = SEE_MASK_NOASYNC;
-	info.lpVerb = L"open";
-	info.lpFile = wpath.c_str();
-	info.lpDirectory = wdir.empty() ? nullptr : wdir.c_str();
-	info.nShow = SW_SHOWNORMAL;
-
-	if (!ShellExecuteExW(&info)) {
-		qCWarning(logAppsFolder) << "ShellExecuteExW failed for" << shellPath << ":"
-		                         << GetLastError();
-	}
+	openShellPath(APPS_FOLDER_PREFIX + token, workingDirectory);
 }
 
 class LaunchTask: public QRunnable {

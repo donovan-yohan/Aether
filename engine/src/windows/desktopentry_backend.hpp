@@ -16,6 +16,7 @@ class WindowsDesktopEntryBackend: public DesktopEntryBackend {
 public:
 	QList<ParsedDesktopEntryData> scan() override;
 	QStringList watchPaths() override;
+	QStringList shallowWatchPaths() override;
 	void execute(const QVector<QString>& command, const QString& workingDirectory) override;
 	QString aliasFor(const QString& name) override;
 
@@ -35,6 +36,7 @@ private:
 	static QMutex sRegistryMutex;
 	static QHash<QString, QString> sRegistry;
 	static QHash<QString, QString> sTargets;
+	static QHash<QString, QString> sFallbackTargets;
 	static QHash<QString, QString> sLinkTargets;
 	static QHash<QString, QString> sFilesystemPaths;
 	static QHash<QString, QString> sExeNames;
