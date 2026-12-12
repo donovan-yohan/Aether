@@ -305,18 +305,20 @@ fn refresh_display_layouts_inner(
     let offset = wm.work_area_offset;
     for monitor in wm.monitors.elements_mut() {
         let handle = monitor.id;
-        let layout = if wm.display_layout_inventory.is_empty() {
+        let installed = monitor.display_layout_default.map(|layout| (layout, monitor.display_scrolling_columns));
+        let resolved = if wm.display_layout_inventory.is_empty() {
             // Withheld evidence cannot grant a new owner. Deleting or editing
             // the last selector that supported an incumbent still revokes it.
-            wm.display_layout_rules.retained_default(handle, &monitor.device_id, monitor.serial_number_id.as_deref(), monitor.display_layout_default)
+            wm.display_layout_rules.retained_default(handle, &monitor.device_id, monitor.serial_number_id.as_deref(), installed)
         } else {
-            wm.display_layout_rules.resolve(
+            wm.display_layout_rules.resolve_options(
                 &wm.display_layout_inventory, handle, &monitor.device_id, monitor.serial_number_id.as_deref(),
             )
         };
-        let changed_layout = (!wm.display_layout_inventory.is_empty() || monitor.display_layout_default != layout)
-            && (monitor.display_layout_default.is_some() || layout.is_some())
-            && monitor.install_display_layout_default(layout);
+        monitor.display_scrolling_columns = resolved.and_then(|(_, columns)| columns);
+        let changed_layout = (!wm.display_layout_inventory.is_empty() || installed != resolved)
+            && (installed.is_some() || resolved.is_some())
+            && monitor.install_display_layout_default(resolved.map(|(layout, _)| layout));
         let retry = monitor.focused_workspace_mut().and_then(|w| w.placement_identity.get())
             .is_some_and(|id| pending.contains(&(handle, id)));
         if !changed_layout && !changed_geometry.contains(&handle) && !retry { continue; }

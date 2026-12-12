@@ -41,6 +41,8 @@ pub struct Monitor {
     pub(crate) startup_preference_serial: Option<String>,
     #[serde(skip)]
     pub(crate) display_layout_default: Option<DefaultLayout>,
+    #[serde(skip)]
+    pub(crate) display_scrolling_columns: Option<usize>,
     pub size: Rect,
     pub work_area_size: Rect,
     pub work_area_offset: Option<Rect>,
@@ -103,6 +105,7 @@ pub fn new(
         serial_number_id,
         startup_preference_serial: None,
         display_layout_default: None,
+        display_scrolling_columns: None,
         size,
         work_area_size,
         work_area_offset: None,
@@ -167,6 +170,7 @@ impl Monitor {
             serial_number_id: None,
             startup_preference_serial: None,
             display_layout_default: None,
+            display_scrolling_columns: None,
             size: Default::default(),
             work_area_size: Default::default(),
             work_area_offset: None,
@@ -411,6 +415,7 @@ impl Monitor {
 
     pub(crate) fn fresh_workspace(&self) -> Workspace {
         let mut workspace = Workspace::default();
+        workspace.display_scrolling_columns = self.display_scrolling_columns;
         workspace.apply_display_layout_default(self.display_layout_default);
         workspace
     }
@@ -419,10 +424,16 @@ impl Monitor {
     // this new Monitor has never had a resolved default of its own.
     pub(crate) fn install_display_layout_default(&mut self, layout: Option<DefaultLayout>) -> bool {
         self.display_layout_default = layout;
+        if layout != Some(DefaultLayout::Scrolling) {
+            self.display_scrolling_columns = None;
+        }
         let mut focused_changed = false;
         let focused = self.focused_workspace_idx();
+        let columns = self.display_scrolling_columns;
         for (slot, workspace) in self.workspaces_mut().iter_mut().enumerate() {
-            if workspace.apply_display_layout_default(layout) && slot == focused {
+            let changed = workspace.display_scrolling_columns != columns;
+            workspace.display_scrolling_columns = columns;
+            if (workspace.apply_display_layout_default(layout) || changed) && slot == focused {
                 focused_changed = true;
             }
         }

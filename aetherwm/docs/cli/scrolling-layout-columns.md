@@ -3,7 +3,7 @@
 ```
 Set the number of visible columns for the Scrolling layout on the focused workspace
 
-Usage: komorebic.exe scrolling-layout-columns <COUNT>
+Usage: aetherwmc.exe scrolling-layout-columns <COUNT>
 
 Arguments:
   <COUNT>

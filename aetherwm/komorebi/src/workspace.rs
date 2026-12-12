@@ -124,6 +124,11 @@ pub struct Workspace {
     /// A display-bound workspace keeps reversible overrides across transplants.
     #[serde(skip)]
     pub(crate) preserve_layout_base: bool,
+    #[serde(skip)]
+    pub(crate) display_scrolling_columns: Option<usize>,
+    /// A live column choice must not replace unrelated configured layout options.
+    #[serde(skip)]
+    pub(crate) scrolling_columns_override: Option<NonZeroUsize>,
     pub layout_options: Option<LayoutOptions>,
     pub layout_rules: Vec<(usize, Layout)>,
     /// Threshold-based layout options rules (container_count >= threshold -> use these options).
@@ -198,6 +203,8 @@ impl Default for Workspace {
             layout_source: Default::default(),
             layout_base: None,
             preserve_layout_base: false,
+            display_scrolling_columns: None,
+            scrolling_columns_override: None,
             layout_options: None,
             layout_rules: vec![],
             layout_options_rules: vec![],
@@ -500,6 +507,17 @@ impl Workspace {
     pub(crate) fn effective_layout_options(&self) -> Option<LayoutOptions> {
         let (base, rules) = self.layout_options_source();
         resolve_threshold_match(rules, self.containers().len()).or(base)
+    }
+
+    pub(crate) fn scrolling_columns(&self) -> Option<usize> {
+        if let Some(count) = self.scrolling_columns_override {
+            return Some(count.get());
+        }
+        self.effective_layout_options()
+            .and_then(|options| options.scrolling)
+            .map(|scrolling| scrolling.columns)
+            .filter(|&n| n > 0)
+            .or(self.display_scrolling_columns)
     }
 
     pub(crate) fn has_active_layout_options_rule(&self) -> bool {
@@ -817,6 +835,20 @@ impl Workspace {
         let Some(count) = NonZeroUsize::new(self.containers().len()) else {
             return Vec::new();
         };
+        // Both placement and overview use the same Niri strip. Do not run the
+        // fixed-width arrangement first: it divides by the unbounded count.
+        if matches!(self.layout, Layout::Default(DefaultLayout::Scrolling)) {
+            let widths: Vec<_> = self.containers().iter().map(|c| c.column_width).collect();
+            return crate::niri::calculate_columns(
+                &adjusted_work_area,
+                &widths,
+                self.focused_container_idx(),
+                &self.latest_layout,
+                container_padding,
+                self.scrolling_columns(),
+                !projection_only,
+            );
+        }
         let effective_layout_options = self.effective_layout_options();
 
         let mut layouts = self.layout.as_boxed_arrangement().calculate(
@@ -848,24 +880,6 @@ impl Workspace {
                 }
             }
         }
-        // Aether: niri's columns - each its own width, the view scrolling in pixels (see niri.rs)
-        if matches!(self.layout, Layout::Default(DefaultLayout::Scrolling)) {
-            let widths: Vec<Option<f32>> =
-                self.containers().iter().map(|c| c.column_width).collect();
-            let columns = if projection_only {
-                crate::niri::project_columns
-            } else {
-                crate::niri::columns
-            };
-            layouts = columns(
-                &adjusted_work_area,
-                &widths,
-                self.focused_container_idx(),
-                &self.latest_layout,
-                container_padding,
-            );
-        }
-
         layouts
     }
 
@@ -2617,6 +2631,51 @@ mod tests {
     use crate::Window;
     use crate::container::Container;
     use std::collections::HashMap;
+
+    #[test]
+    fn scrolling_columns_slide_whole_tiles_with_decorated_history() {
+        for width in [1000, 1001, 1002] {
+            let area = Rect { left: -1213, top: 27, right: width, bottom: 700 };
+            let mut ws = Workspace {
+                layout: Layout::Default(DefaultLayout::Scrolling),
+                display_scrolling_columns: Some(3),
+                container_padding: Some(7),
+                workspace_padding: Some(0),
+                ..Default::default()
+            };
+            ws.globals.work_area = area;
+            ws.globals.border_offset = 3;
+            ws.globals.border_width = 6;
+            for _ in 0..5 {
+                ws.add_container_to_back(Container::default());
+            }
+            for (focus, first) in [(0, 0), (2, 0), (3, 1), (3, 1), (4, 2), (2, 2), (1, 1), (0, 0)] {
+                ws.focus_container(focus);
+                let projection = ws.project_tiles();
+                let mut tiles = ws.calculate_tiles(area, 7, false, &[], None);
+                let mut visible = Vec::new();
+                for (i, tile) in tiles.iter_mut().enumerate() {
+                    if Workspace::tile_is_visible(true, area, *tile) {
+                        visible.push(i);
+                        Workspace::decorate_tile(tile, 3, 6, 7, 0);
+                        assert_eq!(projection[i], Some(*tile));
+                        if let Some(last) = ws.latest_layout.get(i)
+                            && Workspace::tile_is_visible(true, area, *last)
+                        {
+                            assert_eq!(tile.right, last.right);
+                        }
+                    } else {
+                        assert_eq!(projection[i], None);
+                    }
+                }
+                assert_eq!(visible, [first, first + 1, first + 2]);
+                assert_eq!(tiles[first].left, area.left + 16);
+                let end = tiles[first + 2];
+                assert_eq!(end.left + end.right, area.left + width - 16);
+                ws.latest_layout = tiles;
+            }
+        }
+    }
 
     #[test]
     fn test_locked_containers_with_new_window() {

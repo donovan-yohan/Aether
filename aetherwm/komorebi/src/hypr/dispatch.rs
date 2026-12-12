@@ -226,6 +226,11 @@ pub fn translate(dispatcher: &str, arg: &str) -> Action {
         }),
         // Aether extras (no Hyprland equivalent; hyprexpo's name works too): the fork's workspace overview, layouts
         "overview" | "hyprexpo:expo" => wm(SocketMessage::ToggleOverview),
+        "scrollingcolumns" if arg == "next" => wm(SocketMessage::CycleScrollingLayoutColumns),
+        "scrollingcolumns" => match arg.parse() {
+            Ok(count) => wm(SocketMessage::ScrollingLayoutColumns(count)),
+            Err(_) => Action::Unsupported(format!("scrollingcolumns {arg}")),
+        },
         "setlayout" => match arg.to_ascii_lowercase().as_str() {
             "bsp" | "dwindle" => wm(SocketMessage::ChangeLayout(crate::core::DefaultLayout::BSP)),
             "master" | "vstack" | "verticalstack" => wm(SocketMessage::ChangeLayout(crate::core::DefaultLayout::VerticalStack)),
@@ -279,6 +284,15 @@ mod tests {
         assert_eq!(translate("movetoworkspace", "5"), wm(vec![SocketMessage::MoveContainerToWorkspaceNumber(4)]));
         assert_eq!(translate("togglespecialworkspace", "magic"), Action::ToggleSpecial("magic".into()));
         assert_eq!(translate("movetoworkspace", "special:magic"), Action::MoveToSpecial { name: "magic".into(), silent: false });
+    }
+
+    #[test]
+    fn scrolling_columns_dispatch() {
+        assert_eq!(translate("scrollingcolumns", " 3 "), wm(vec![SocketMessage::ScrollingLayoutColumns(std::num::NonZeroUsize::new(3).unwrap())]));
+        assert_eq!(translate("scrollingcolumns", "next"), wm(vec![SocketMessage::CycleScrollingLayoutColumns]));
+        for invalid in ["", "0", "-1", "3.5", "3 extra"] {
+            assert!(matches!(translate("scrollingcolumns", invalid), Action::Unsupported(_)));
+        }
     }
 
     #[test]

@@ -97,6 +97,8 @@ struct Workspace {
     layout_source: hypr::display_layout::WorkspaceLayoutSource,
     layout_base: Option<Layout>,
     preserve_layout_base: bool,
+    display_scrolling_columns: Option<usize>,
+    scrolling_columns_override: Option<NonZeroUsize>,
     layout_options_rules: Vec<(usize, LayoutOptions)>, layout_defaults_cache: HashMap<DefaultLayout, CachedLayoutDefault>,
     globals: WorkspaceGlobals, latest_layout: Vec<Rect>, resize_dimensions: Vec<Option<Rect>>, layout_flip: Option<Axis>,
     container_padding: Option<i32>, workspace_padding: Option<i32>, work_area_offset: Option<Rect>,
