@@ -7,6 +7,7 @@
 
 #include <qhash.h>
 #include <qlocalserver.h>
+#include <qlocalsocket.h>
 #include <qlist.h>
 #include <qobject.h>
 #include <qset.h>
@@ -98,12 +99,22 @@ public:
 	void setKomorebiHyprland(bool hyprland, bool hyprlandAlt, const QString& whkd);
 	[[nodiscard]] bool komorebiMode() const { return this->ext; }
 
+	struct KomorebiWindow {
+		qsizetype desktop;
+		DWORD pid, thread;
+		QString exe, cls;
+		bool operator==(const KomorebiWindow&) const = default;
+	};
+	[[nodiscard]] const KomorebiWindow* komorebiWindow(HWND hwnd) const;
+	void noteWindowDestroyed(HWND hwnd, DWORD pid, DWORD thread);
+
 	static QString guidToString(const GUID& guid);
 
 signals:
 	void desktopsChanged();
 	void currentChanged();
 	void accessorReady();
+	void komorebiWindowChanged(HWND hwnd, bool assigned);
 
 private:
 	explicit VirtualDesktops();
@@ -177,7 +188,9 @@ private:
 	QLocalServer* komorebiServer = nullptr;
 	QTimer komorebiRetry;
 	QByteArray komorebiBuffer;
-	QHash<HWND, qsizetype> extOf;                  // window -> its workspace (on its monitor)
+	QLocalSocket* komorebiSocket = nullptr;
+	QHash<HWND, KomorebiWindow> extOf;
+	void setKomorebiWindows(QHash<HWND, KomorebiWindow> windows, bool listChanged = false);
 
 	mutable struct Accessor {
 		HMODULE module = nullptr;

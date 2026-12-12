@@ -106,6 +106,7 @@ private:
 
 	WindowTracker* tracker;
 	HWND mHwnd;
+	DWORD nativePid = 0, nativeThread = 0;
 	bool uwpFrame = false;
 
 	struct {
@@ -166,6 +167,7 @@ private:
 
 	struct Dirty {
 		bool eligibility = false;
+		bool destroyed = false;
 		bool title = false;
 		bool state = false;
 		bool desktop = false;

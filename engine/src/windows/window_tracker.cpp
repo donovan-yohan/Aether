@@ -248,7 +248,8 @@ TrackedWindow* TrackedWindow::owner() const {
 
 void TrackedWindow::refreshIdentity() {
 	DWORD pid = 0;
-	GetWindowThreadProcessId(this->mHwnd, &pid);
+	this->nativeThread = GetWindowThreadProcessId(this->mHwnd, &pid);
+	this->nativePid = pid;
 
 	this->uwpFrame = windowClass(this->mHwnd) == QString::fromWCharArray(UWP_FRAME_CLASS);
 
@@ -518,6 +519,13 @@ WindowTracker::WindowTracker() {
 	    &WindowTracker::onDesktopsChanged
 	);
 
+	QObject::connect(this->mDesktops, &VirtualDesktops::komorebiWindowChanged, this, [this](HWND hwnd, bool assigned) {
+		// A cloak can arrive before the first assignment, or outlive the last one.
+		if (this->byHwnd.contains(hwnd)) this->dirty[hwnd].eligibility = true;
+		else if (assigned) this->candidates.insert(hwnd);
+		this->schedule();
+	});
+
 	QObject::connect(this->mDesktops, &VirtualDesktops::currentChanged, this, [this]() {
 		for (auto* window: this->mWindows) {
 			if (isShown(window->hwnd())) window->refreshDesktop(false);
@@ -603,6 +611,11 @@ void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time) {
 	case EVENT_OBJECT_DESTROY:
 	case EVENT_OBJECT_HIDE:
 		if (!tracked) return;
+		if (event == EVENT_OBJECT_DESTROY && this->mDesktops->komorebiMode()) {
+			auto* window = this->byHwnd.value(hwnd);
+			this->mDesktops->noteWindowDestroyed(hwnd, window->nativePid, window->nativeThread);
+			this->dirty[hwnd].destroyed = true;
+		}
 		this->dirty[hwnd].eligibility = true;
 		this->dirty[hwnd].state = true;
 		break;
@@ -685,6 +698,16 @@ void WindowTracker::flush() {
 
 		const auto& d = iter.value();
 
+		if (d.eligibility && this->mDesktops->komorebiMode()) {
+			DWORD pid = 0;
+			auto thread = GetWindowThreadProcessId(iter.key(), &pid);
+			if (d.destroyed || thread != window->nativeThread || pid != window->nativePid) {
+				this->removeWindow(window);
+				if (this->isEligible(iter.key())) this->addWindow(iter.key());
+				continue;
+			}
+		}
+
 		if (d.eligibility && !this->isEligible(iter.key())) {
 			this->removeWindow(window);
 			continue;
@@ -752,9 +775,22 @@ bool WindowTracker::isEligible(HWND hwnd) const {
 	DWORD cloaked = 0;
 	DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
 
-	if (cloaked != 0 && this->mDesktops->isWindowOnCurrent(hwnd)) return false;
+	if (!cloaked) return true;
+	if (!this->mDesktops->komorebiMode()) return !this->mDesktops->isWindowOnCurrent(hwnd);
 
-	return true;
+	// AetherWM uses the shell cloak. Its monitor-local slot may equal the focused
+	// index even while hidden, and the focus notification can lag the cloak.
+	auto* window = this->mDesktops->komorebiWindow(hwnd);
+	if (!window || window->exe.isEmpty()) return false;
+	wchar_t cls[512] {};
+	auto length = RealGetWindowClassW(hwnd, cls, 512);
+	if (!length || window->cls != QString::fromWCharArray(cls, length)) return false;
+	auto* process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, window->pid);
+	if (!process) return false;
+	auto exe = QFileInfo(processImagePath(process)).fileName();
+	CloseHandle(process);
+	if (exe.compare(window->exe, Qt::CaseInsensitive) != 0) return false;
+	return cloaked == DWM_CLOAKED_SHELL || !this->mDesktops->isWindowOnCurrent(hwnd);
 }
 
 void WindowTracker::addWindow(HWND hwnd) {
