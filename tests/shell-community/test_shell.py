@@ -9,6 +9,8 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import QEventLoop, QTimer, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlComponent, QQmlEngine, QQmlExpression
+from PySide6.QtQuick import QQuickWindow
+from PySide6.QtTest import QTest
 
 repo = Path(__file__).resolve().parents[2]
 app = QGuiApplication([])
@@ -139,17 +141,23 @@ class Shell(unittest.TestCase):
     def test_layout_lookup_still_starts_without_windows_xkb(self):
         qml = source('modules/bar/popouts/kblayout/KbLayoutModel.qml')
         start = one(qml, r'^    function start\(\).*?^    }')
+        pretty = one(qml, r'^    function _pretty\(token\).*?^    }')
         self.mount('''
             property string os: "windows"
             property var xkbXmlBase: ({ running: false })
             property var getKbLayoutOpt: ({ running: false })
-        ''' + start.replace('Qt.platform.os', 'root.os'))
+            property var _xkbMap: ({})
+            function trCtx(text, context) { return text }
+        ''' + (start + '\n' + pretty).replace('Qt.platform.os', 'root.os').replace('Tr.', 'root.'))
         self.root.start()
         self.assertTrue(self.js('getKbLayoutOpt.running'))
         self.assertFalse(self.js('xkbXmlBase.running'))
+        self.assertEqual(self.js('_pretty("us")'), 'US')
+        self.assertEqual(self.js('_pretty("us(dvorak)")'), 'US (dvorak)')
         self.js('os = "linux"; getKbLayoutOpt.running = false')
         self.root.start()
         self.assertTrue(self.js('xkbXmlBase.running && getKbLayoutOpt.running'))
+        self.assertEqual(self.js('_xkbMap = {us:"English"}; _pretty("us")'), 'US - English')
 
     def test_notification_history_drops_only_live_actions(self):
         qml = source('services/Notifs.qml')
@@ -185,10 +193,11 @@ class Shell(unittest.TestCase):
             function heuristicLookup(cls) { return cls === 'editor' ? {icon:'edit'} : null }
             function shellPath(path) { return path }
             function getAppIcon(cls, fallback) { return heuristicLookup(cls)?.icon || fallback }
-            function iconPath(name, check) { return name === 'unknown' ? '' : name }
+            property string os: 'windows'
+            function iconPath(name, check) { return ['unknown', 'image-missing'].includes(name) && check ? '' : name }
             Item { id: icon; property string source; property int status: Image.Ready
         ''' + re.sub(r'\b(Hypr|Quickshell|DesktopEntries|Icons)\.', 'root.', icon)
-            .replace('Qt.platform.os', '"windows"') + '}')
+            .replace('Qt.platform.os', 'root.os') + '}')
         self.assertEqual(self.js('icon.source'), 'assets/app-generic.svg')
         self.js('activeToplevel = {lastIpcObject:{class:"broken"}}')
         self.assertEqual(self.js('icon.source'), 'broken')
@@ -196,6 +205,43 @@ class Shell(unittest.TestCase):
         self.assertEqual(self.js('icon.source'), 'assets/app-generic.svg')
         self.js('icon.status = Image.Ready; activeToplevel = {lastIpcObject:{class:"editor"}}')
         self.assertEqual(self.js('icon.source'), 'edit')
+        self.js('os = "linux"; activeToplevel = {lastIpcObject:{class:"unknown"}}')
+        self.assertEqual(self.js('icon.source'), 'assets/app-generic.svg')
+        self.js('activeToplevel = {lastIpcObject:{class:"editor"}}')
+        self.assertEqual(self.js('icon.source'), 'edit')
+
+    def test_reused_search_reclaims_focus_from_session(self):
+        def handlers(panel):
+            return one(source(f'modules/{panel}/Content.qml'),
+                       r'Component.onCompleted: forceActiveFocus\(\)\s+Connections \{.*?^        }')
+
+        self.mount('''
+            property QtObject screenState: QtObject {
+                property bool launcher: true
+                property bool session: true
+            }
+            function cancelOpen() {}
+            QtObject { id: resultMenu; function close() {} }
+            Item { id: logout
+        ''' + handlers('session') + '''
+            }
+            TextInput { id: search
+        ''' + handlers('launcher') + '\n}')
+        window = QQuickWindow()
+        self.addCleanup(window.close)
+        self.root.setParentItem(window.contentItem())
+        window.show()
+        window.requestActivate()
+        self.assertTrue(QTest.qWaitForWindowActive(window))
+        self.js('screenState.launcher = false')
+        self.assertTrue(self.js('logout.activeFocus'))
+        self.js('screenState.launcher = true')
+        self.assertTrue(self.js('search.activeFocus'))
+        QTest.keyClick(window, 'x')
+        self.assertEqual(self.js('search.text'), 'x')
+        self.js('screenState.launcher = false; screenState.session = false')
+        self.assertFalse(self.js('search.activeFocus'))
+        self.assertEqual(self.js('search.text'), '')
 
     def test_launcher_does_not_unload_during_same_frame_close(self):
         qml = source('modules/launcher/Wrapper.qml')

@@ -6,7 +6,6 @@ import Quickshell.Widgets
 import Caelestia.Config
 import qs.components
 import qs.services
-import qs.utils
 
 Item {
     id: root
@@ -37,10 +36,13 @@ Item {
                 implicitSize: details.implicitHeight
                 readonly property string candidate: {
                     const cls = Hypr.activeToplevel?.lastIpcObject?.class ?? "";
-                    if (Qt.platform.os !== "windows")
-                        return Icons.getAppIcon(cls, "image-missing");
-                    const name = DesktopEntries.heuristicLookup(cls)?.icon || cls;
-                    return name ? Quickshell.iconPath(name, true) : "";
+                    const name = DesktopEntries.heuristicLookup(cls)?.icon || "";
+                    if (Qt.platform.os === "windows")
+                        return name || cls ? Quickshell.iconPath(name || cls, true) : "";
+                    if (name.startsWith("/") || name.startsWith("file:"))
+                        return name;
+                    // Unchecked theme requests return a checkerboard rather than Image.Error.
+                    return (name && Quickshell.iconPath(name, true)) || Quickshell.iconPath("image-missing", true);
                 }
                 // Keep the source binding intact when focus moves away from a broken icon.
                 property string failedPath
