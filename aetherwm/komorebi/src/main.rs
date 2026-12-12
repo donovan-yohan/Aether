@@ -18,7 +18,6 @@ use clap::Parser;
 use clap::ValueEnum;
 use color_eyre::eyre;
 use color_eyre::eyre::bail;
-use crossbeam_utils::Backoff;
 use komorebi::replace_env_in_path;
 use parking_lot::Mutex;
 #[cfg(feature = "deadlock_detection")]
@@ -41,6 +40,7 @@ use komorebi::load_configuration;
 use komorebi::monitor_reconciliator;
 use komorebi::process_command::listen_for_commands;
 use komorebi::process_command::listen_for_commands_tcp;
+use komorebi::process_command::listen_for_configuration;
 use komorebi::process_event::listen_for_events;
 use komorebi::process_movement::listen_for_movements;
 use komorebi::quit;
@@ -319,14 +319,13 @@ fn main() -> eyre::Result<()> {
         INITIAL_CONFIGURATION_LOADED.store(true, Ordering::SeqCst);
     };
 
+    let await_script = opts.await_configuration && static_config.is_none() && early.is_none();
     if static_config.is_none() && early.is_none() {
+        let completion = await_script.then(|| listen_for_configuration(wm.clone()));
         std::thread::spawn(|| load_configuration().expect("could not load configuration"));
 
-        if opts.await_configuration {
-            let backoff = Backoff::new();
-            while !INITIAL_CONFIGURATION_LOADED.load(Ordering::SeqCst) {
-                backoff.snooze();
-            }
+        if let Some(completion) = completion {
+            completion.recv()??;
         }
     }
 
@@ -357,7 +356,6 @@ fn main() -> eyre::Result<()> {
     theme_manager::listen_for_notifications();
 
     ctrlc::set_handler(|| quit::request(quit::Request::CtrlC))?;
-    listen_for_commands(wm.clone());
 
     if opts.niri {
         komorebi::niri::set_mode(true);
@@ -365,14 +363,16 @@ fn main() -> eyre::Result<()> {
     let startup_commands = if opts.hyprland || opts.niri {
         komorebi::hypr::start_with_startup_commands(wm.clone(), opts.hyprland_alt, early.is_some())
     } else {
+        listen_for_events(wm.clone());
         Vec::new()
     };
 
+    if !await_script {
+        listen_for_commands(wm.clone());
+    }
     if let Some(port) = opts.tcp_port {
         listen_for_commands_tcp(wm.clone(), port);
     }
-
-    listen_for_events(wm.clone());
 
     if CUSTOM_FFM.load(Ordering::SeqCst) {
         listen_for_movements(wm.clone());

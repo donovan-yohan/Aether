@@ -582,7 +582,13 @@ pub fn start_with_startup_commands(wm: Arc<Mutex<WindowManager>>, alt_too: bool,
     tracing::info!("hypr: {} binds, {} options from {}", conf.binds.len(), conf.options.len(), path.display());
 
     ALT_TOO.store(alt_too, std::sync::atomic::Ordering::SeqCst);
-    special::canvas_adopt_marked(); // canvas windows from before a restart
+    // There is no event consumer until configuration and rules are ready.
+    // Stage one entry per startup HWND at its position among native events.
+    {
+        let mut manager = wm.lock();
+        let receiver = manager.incoming_events.clone();
+        special::canvas_adopt_marked(|event| manager.follow_ups.enqueue(&receiver, event));
+    }
     if alt_too {
         let extra = binds::with_alt_variants(&conf.binds).len() - conf.binds.len();
         tracing::info!("hypr: ALT works like SUPER ({extra} binds with both)");
@@ -611,7 +617,7 @@ pub fn start_with_startup_commands(wm: Arc<Mutex<WindowManager>>, alt_too: bool,
     ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
     rules::start(wm.clone());
     adopt_open_windows(&wm);
-    ipc::start(wm.clone());
+    ipc::start_with_reader(wm.clone(), crate::process_event::listen_for_events);
     binds::start(wm);
     commands
 }
@@ -650,7 +656,7 @@ fn managed_anywhere(wm: &WindowManager, hwnd: isize) -> bool {
 /// A window komorebi does not hold anywhere (it was already open when komorebi started, or came back from somewhere
 /// komorebi lost track of it) is handed to komorebi, like Hyprland manages every window. Returns true when it
 /// queued that (the Manage event does the rest).
-pub fn adopt_unmanaged(wm: &WindowManager, window: crate::Window) -> bool {
+pub(crate) fn adopt_unmanaged(wm: &mut WindowManager, window: crate::Window) -> bool {
     if !ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
         return false;
     }
@@ -662,15 +668,15 @@ pub fn adopt_unmanaged(wm: &WindowManager, window: crate::Window) -> bool {
         return false;
     }
     tracing::info!("hypr: managing {} ({}) - it was not tiled", window.hwnd, window.exe().unwrap_or_default());
-    let _ = crate::winevent_listener::event_tx().send(crate::window_manager_event::WindowManagerEvent::Manage(window));
+    wm.follow_ups.enqueue(&wm.incoming_events, crate::window_manager_event::WindowManagerEvent::Manage(window));
     true
 }
 
 /// at start: every open window that komorebi left out
 fn adopt_open_windows(wm: &Arc<Mutex<WindowManager>>) {
     let Ok(windows) = crate::windows_api::WindowsApi::alt_tab_windows() else { return };
-    let wm = wm.lock();
-    let adopted = windows.into_iter().filter(|w| adopt_unmanaged(&wm, *w)).count();
+    let mut wm = wm.lock();
+    let adopted = windows.into_iter().filter(|w| adopt_unmanaged(&mut wm, *w)).count();
     if adopted > 0 {
         tracing::info!("hypr: {adopted} open windows were not tiled - tiling them now");
     }

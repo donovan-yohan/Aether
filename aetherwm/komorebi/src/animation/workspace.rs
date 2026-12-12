@@ -567,6 +567,8 @@ lazy_static! {
     static ref SWITCHING_MONITORS: Mutex<HashSet<isize>> = Mutex::new(HashSet::new());
     /// Monitors (by hmonitor) whose overlay is currently on screen
     static ref COVERED_MONITORS: Mutex<HashSet<isize>> = Mutex::new(HashSet::new());
+    /// A replacement already relying on the overlay must not lose it to a peer frame.
+    static ref QUEUED_OVERLAYS: Mutex<QueuedOverlays> = Mutex::new(QueuedOverlays::default());
     /// The workspace index currently on screen for each monitor (by hmonitor)
     static ref SHOWN_WORKSPACES: Mutex<HashMap<isize, usize>> = Mutex::new(HashMap::new());
 }
@@ -972,14 +974,14 @@ pub fn windows_moving(workspace: &Workspace, moves: &[(isize, Rect, bool)]) -> b
     });
 
     tracing::info!("overlay: animating {} windows", moves.len());
-    if animator().send(job).is_err() {
+    let Some(covered) = queue_overlay(hmonitor, job) else {
         return false;
-    }
+    };
 
     // when the overlay is already up from the previous change, there is nothing to wait for;
     // even if the overlay is late, the thumbnails track the live window positions, so the
     // windows still have to be placed directly
-    if !COVERED_MONITORS.lock().contains(&hmonitor) {
+    if !covered {
         let _ = ack_receiver.recv_timeout(OVERLAY_READY_TIMEOUT);
     }
     true
@@ -1064,16 +1066,10 @@ pub fn workspace_shown(
         ack: ack_sender,
     };
 
-    SWITCHING_MONITORS.lock().insert(hmonitor);
-    // when the overlay is already up from the previous switch, the real windows change
-    // underneath it anyway, so rapid switches don't wait for the next animation to start
-    let covered = COVERED_MONITORS.lock().contains(&hmonitor);
-    if animator().send(Job::Workspace(command)).is_ok() {
-        if !covered {
-            let _ = ack_receiver.recv_timeout(OVERLAY_READY_TIMEOUT);
-        }
-    } else {
-        SWITCHING_MONITORS.lock().remove(&hmonitor);
+    // A previous overlay can reach its hard deadline while this job is queued.
+    // Wait for this switch's own composited frame before changing visibility.
+    if queue_overlay(hmonitor, Job::Workspace(command)).is_some() {
+        let _ = ack_receiver.recv_timeout(OVERLAY_READY_TIMEOUT);
     }
 }
 
@@ -1205,6 +1201,50 @@ struct Animation {
     shadow_level: f64,
     /// Aether: closed windows' snapshots shrinking away, drawn over everything
     ghosts: Vec<GhostThumb>,
+}
+
+#[derive(Default)]
+struct QueuedOverlays {
+    counts: HashMap<isize, usize>,
+}
+
+impl QueuedOverlays {
+    fn admitted(&mut self, monitor: isize) {
+        *self.counts.entry(monitor).or_default() += 1;
+    }
+
+    fn started(&mut self, monitor: isize) {
+        if let Some(count) = self.counts.get_mut(&monitor) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&monitor);
+            }
+        }
+    }
+
+    fn pending(&self, monitor: isize) -> bool {
+        self.counts.contains_key(&monitor)
+    }
+
+    fn keep_cover(&self, monitor: isize, elapsed: Duration, duration: Duration) -> bool {
+        self.pending(monitor) && elapsed < duration + Duration::from_secs(3)
+    }
+}
+
+// Serialize admission with retirement, not with rendering or the ready wait.
+// Only movement jobs can reuse the previous cover without a readiness wait.
+fn queue_overlay(hmonitor: isize, job: Job) -> Option<bool> {
+    let mut queued = QUEUED_OVERLAYS.lock();
+    let switching = matches!(job, Job::Workspace(_));
+    let covered = COVERED_MONITORS.lock().contains(&hmonitor);
+    if animator().send(job).is_err() {
+        return None;
+    }
+    queued.admitted(hmonitor);
+    if switching {
+        SWITCHING_MONITORS.lock().insert(hmonitor);
+    }
+    Some(covered)
 }
 
 fn animator() -> &'static Sender<Job> {
@@ -3068,7 +3108,32 @@ fn attach_ghosts(
     });
 }
 
-fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = HashMap::new();
+// DwmFlush paces frames when the queue is empty. Under load, give commands
+// at most the existing fallback frame interval before checking all overlays.
+const FRAME_BUDGET: Duration = Duration::from_millis(4);
+
+#[derive(Default)]
+struct JobBurst {
+    started: Option<Instant>,
+}
+
+impl JobBurst {
+    // Check before dispatch, so ghost and identical-target early returns count too.
+    // Always allow one job after a frame, even if that frame itself ran long.
+    fn next<T>(&mut self, receiver: &Receiver<T>, now: Instant) -> Option<T> {
+        if now.duration_since(*self.started.get_or_insert(now)) < FRAME_BUDGET
+            && let Ok(job) = receiver.try_recv()
+        {
+            return Some(job);
+        }
+        self.started = None;
+        None
+    }
+}
+
+fn run(receiver: Receiver<Job>) {
+    let mut burst = JobBurst::default();
+    let mut overlays: HashMap<isize, isize> = HashMap::new();
     let mut animations: HashMap<isize, Animation> = HashMap::new();
     let mut backdrops = Backdrops::default();
     let mut snapshot: Option<BlurSnapshot> = None;
@@ -3140,7 +3205,7 @@ fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = H
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
             }
         } else {
-            receiver.try_recv().ok()
+            burst.next(&receiver, Instant::now())
         };
 
         let command = match command {
@@ -3174,6 +3239,8 @@ fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = H
                 Job::Windows(command) => command.hmonitor,
                 Job::Ghost(command) => command.hmonitor,
             };
+
+            QUEUED_OVERLAYS.lock().started(hmonitor);
 
             // a new animation on a monitor which is still animating replaces that animation;
             // the overlay stays up so there is no flash of the real windows in between
@@ -3277,7 +3344,10 @@ fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = H
                     }
                 }
             } else if matches!(job, Job::Workspace(_)) {
-                SWITCHING_MONITORS.lock().remove(&hmonitor);
+                let queued = QUEUED_OVERLAYS.lock();
+                if !queued.pending(hmonitor) {
+                    SWITCHING_MONITORS.lock().remove(&hmonitor);
+                }
             }
 
             let _ = match &job {
@@ -3303,7 +3373,7 @@ fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = H
                 .placed
                 .is_none_or(|placed| placed.elapsed() >= WINDOWS_REDRAW_TIME);
             // safety cap: no overlay ever stays up longer than a few seconds, whatever got stuck
-            let overdue = animation.started.elapsed() > animation.duration + Duration::from_secs(3);
+            let overdue = animation.started.elapsed() >= animation.duration + Duration::from_secs(3);
             if (progress >= 1.0 && settled && !animation.effects_running()) || overdue {
                 finished.push(*hmonitor);
             }
@@ -3311,20 +3381,114 @@ fn run(receiver: Receiver<Job>) {    let mut overlays: HashMap<isize, isize> = H
 
         if !animations.is_empty() {
             if unsafe { DwmFlush() }.is_err() {
-                std::thread::sleep(Duration::from_millis(4));
+                std::thread::sleep(FRAME_BUDGET);
             }
         }
 
         for hmonitor in finished {
+            let queued = QUEUED_OVERLAYS.lock();
+            let animation = &animations[&hmonitor];
+            if queued.keep_cover(hmonitor, animation.started.elapsed(), animation.duration) {
+                continue;
+            }
             if let Some(animation) = animations.remove(&hmonitor) {
-                if !animation.windows {
+                if !animation.windows && !queued.pending(hmonitor) {
                     SWITCHING_MONITORS.lock().remove(&hmonitor);
                 }
                 COVERED_MONITORS.lock().remove(&hmonitor);
+                drop(queued);
                 animation.finish(true);
             }
         }
 
         pump_messages();
+    }
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+
+    #[test]
+    fn peer_frames_progress_under_sustained_jobs() {
+        // Deterministic clock. Model both cheap identical-target early returns
+        // and commands costing a whole compositor interval. No real HWNDs.
+        for cost_ms in [1, 16] {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            for id in 0..500 {
+                tx.send(id).unwrap();
+            }
+            let mut burst = JobBurst::default();
+            let start = Instant::now();
+            let mut now = start;
+            let mut last_frame = start;
+            let mut max_gap = Duration::ZERO;
+            let mut frames = 0;
+            let mut received = 0;
+            let mut placed = None;
+            let mut finished = None;
+            while received < 500 {
+                if let Some(id) = burst.next(&rx, now) {
+                    assert_eq!(id, received);
+                    received += 1;
+                    now += Duration::from_millis(cost_ms);
+                    continue;
+                }
+                frames += 1;
+                assert!(frames <= received, "must admit work between frames");
+                max_gap = max_gap.max(now.duration_since(last_frame));
+                last_frame = now;
+                let elapsed = now.duration_since(start);
+                if elapsed >= Duration::from_millis(100) {
+                    let at = *placed.get_or_insert(elapsed);
+                    if elapsed >= Duration::from_millis(200) && elapsed - at >= WINDOWS_REDRAW_TIME {
+                        finished.get_or_insert(received);
+                    }
+                }
+                now += Duration::from_millis(16);
+            }
+            eprintln!("job={cost_ms}ms frames={frames} max_gap={max_gap:?} placed={placed:?} finished_after_jobs={finished:?}");
+            assert!(finished.is_some_and(|count| count < 500));
+            assert!(max_gap <= Duration::from_millis(if cost_ms == 1 { 20 } else { 32 }));
+            assert!(rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn queued_replacement_cannot_extend_the_safety_deadline() {
+        let mut queued = QueuedOverlays::default();
+        let duration = Duration::from_millis(100);
+        queued.admitted(1);
+        assert!(queued.keep_cover(1, Duration::from_millis(3099), duration));
+        assert!(!queued.keep_cover(1, Duration::from_millis(3100), duration));
+        assert!(!queued.keep_cover(1, Duration::from_millis(3200), duration));
+        assert!(queued.pending(1));
+        assert!(!queued.keep_cover(2, duration, duration));
+    }
+
+    #[test]
+    fn only_the_monitor_with_a_queued_replacement_keeps_its_cover() {
+        let mut queued = QueuedOverlays::default();
+        queued.admitted(1);
+        queued.admitted(2);
+        queued.admitted(1);
+        queued.started(1);
+        queued.started(2);
+        assert!(queued.pending(1));
+        assert!(!queued.pending(2));
+        queued.started(1);
+        assert!(!queued.pending(1));
+    }
+
+    #[test]
+    fn empty_active_queue_yields_immediately_and_resets_the_budget() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut burst = JobBurst::default();
+        let now = Instant::now();
+        tx.send(1).unwrap();
+        assert_eq!(burst.next(&rx, now), Some(1));
+        assert_eq!(burst.next(&rx, now), None);
+        tx.send(2).unwrap();
+        assert_eq!(burst.next(&rx, now + Duration::from_secs(1)), Some(2));
     }
 }

@@ -40,7 +40,6 @@ use crate::SESSION_FLOATING_APPLICATIONS;
 use crate::SUBSCRIPTION_PIPES;
 use crate::SUBSCRIPTION_SOCKET_OPTIONS;
 use crate::SUBSCRIPTION_SOCKETS;
-use crate::TCP_CONNECTIONS;
 use crate::TRAY_AND_MULTI_WINDOW_IDENTIFIERS;
 use crate::WINDOWS_11;
 use crate::WORKSPACE_MATCHING_RULES;
@@ -89,6 +88,7 @@ use crate::transparency_manager;
 use crate::window::RuleDebug;
 use crate::window::Window;
 use crate::window_manager::WindowManager;
+use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api::WindowsApi;
 use crate::winevent_listener;
 use crate::workspace::WorkspaceLayer;
@@ -100,6 +100,14 @@ use stackbar_manager::STACKBAR_TAB_BACKGROUND_COLOUR;
 use stackbar_manager::STACKBAR_TAB_HEIGHT;
 use stackbar_manager::STACKBAR_TAB_WIDTH;
 use stackbar_manager::STACKBAR_UNFOCUSED_TEXT_COLOUR;
+
+pub fn listen_for_configuration(
+    wm: Arc<Mutex<WindowManager>>,
+) -> crossbeam_channel::Receiver<eyre::Result<()>> {
+    let completion = wm.lock().follow_ups.begin_configuration();
+    listen_for_commands(wm);
+    completion
+}
 
 #[tracing::instrument]
 pub fn listen_for_commands(wm: Arc<Mutex<WindowManager>>) {
@@ -164,13 +172,6 @@ pub fn listen_for_commands_tcp(wm: Arc<Mutex<WindowManager>>, port: usize) {
                         .expect("incoming connection should have an address")
                         .to_string();
 
-                    let mut connections = TCP_CONNECTIONS.lock();
-
-                    connections.insert(
-                        addr.clone(),
-                        stream.try_clone().expect("stream should be cloneable"),
-                    );
-
                     tracing::info!("listening for incoming tcp messages from {}", &addr);
 
                     match read_commands_tcp(&wm, &mut stream, &addr) {
@@ -223,7 +224,7 @@ impl WindowManager {
         message: SocketMessage,
         reply: impl std::io::Write,
     ) -> eyre::Result<()> {
-        self.process_command_from(message, reply, None, None)
+        self.process_command_from(message, reply, None, None, None)
     }
 
     /// Only for a rule whose source selection was checked under the same WM lock.
@@ -233,11 +234,11 @@ impl WindowManager {
         hwnd: isize,
     ) -> eyre::Result<()> {
         superseded_workspace_focus(&message);
-        self.process_command_from(message, std::io::sink(), Some(hwnd), None)
+        self.process_command_from(message, std::io::sink(), Some(hwnd), None, None)
     }
 
     pub(crate) fn replay_desktop_press(&mut self, input_revision: u64) -> eyre::Result<()> {
-        self.process_command_from(SocketMessage::ToggleDesktop, std::io::sink(), None, Some(input_revision))
+        self.process_command_from(SocketMessage::ToggleDesktop, std::io::sink(), None, Some(input_revision), None)
     }
 
     fn process_command_from(
@@ -246,10 +247,18 @@ impl WindowManager {
         reply: impl std::io::Write,
         selected_rule_hwnd: Option<isize>,
         desktop_input_revision: Option<u64>,
+        target: Option<LifecycleTarget>,
     ) -> eyre::Result<()> {
-        if let Some(completion) =
-            self.prepare_command(message, reply, selected_rule_hwnd, desktop_input_revision)?
-        {
+        let handshake = self.follow_ups.configuring() && matches!(message, SocketMessage::CompleteConfiguration);
+        let result = self.prepare_command(message, reply, selected_rule_hwnd, desktop_input_revision, target);
+        if handshake {
+            self.follow_ups.finish_configuration(match &result {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err(eyre::eyre!("configuration completion was ignored")),
+                Err(error) => Err(eyre::eyre!("configuration completion failed: {error}")),
+            });
+        }
+        if let Some(completion) = result? {
             completion.publish()?;
         }
         Ok(())
@@ -261,6 +270,7 @@ impl WindowManager {
         mut reply: impl std::io::Write,
         selected_rule_hwnd: Option<isize>,
         desktop_input_revision: Option<u64>,
+        target: Option<LifecycleTarget>,
     ) -> eyre::Result<Option<CommandCompletion>> {
         if crate::quit::requested() {
             return Ok(None);
@@ -448,7 +458,11 @@ impl WindowManager {
                 WindowsApi::left_click();
             }
             SocketMessage::Close => {
-                Window::from(WindowsApi::foreground_window()?).close()?;
+                self.follow_ups.check_capacity()?;
+                let target = LifecycleTarget::resolve(target)?;
+                Window::from(target.hwnd).close_with_unmanage(|window| {
+                    self.follow_ups.submit(&winevent_listener::event_tx(), WindowManagerEvent::Unmanage(window))
+                })?;
             }
             SocketMessage::Minimize => {
                 Window::from(WindowsApi::foreground_window()?).minimize();
@@ -1908,7 +1922,9 @@ impl WindowManager {
                         wm.track_desktop_presentation_owners();
                     }
 
-                    // Set self to the new wm instance
+                    // The event reader survives reload, including any saturated senders.
+                    wm.follow_ups = std::mem::take(&mut self.follow_ups);
+                    wm.has_pending_raise_op = self.has_pending_raise_op;
                     *self = wm;
 
                     // check if there are any bars
@@ -2047,10 +2063,12 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
                 }
             }
             SocketMessage::ManageFocusedWindow => {
-                self.manage_focused_window()?;
+                let target = LifecycleTarget::resolve(target)?;
+                self.manage_window(target.hwnd)?;
             }
             SocketMessage::UnmanageFocusedWindow => {
-                self.unmanage_focused_window()?;
+                let target = LifecycleTarget::resolve(target)?;
+                self.unmanage_window(target.hwnd, target.owner)?;
             }
             SocketMessage::InvisibleBorders(_rect) => {}
             SocketMessage::WorkAreaOffset(rect) => {
@@ -2479,12 +2497,14 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
         // Update list of known_hwnds and their monitor/workspace index pair
         self.update_known_hwnds();
 
+        let state = State::from(self.as_ref());
+        let state_changed = initial_state.differs_for_subscribers(&state);
         Ok(Some(CommandCompletion {
             notification: Notification {
                 event: NotificationEvent::Socket(message),
-                state: self.as_ref().into(),
+                state,
             },
-            state_changed: initial_state.has_been_modified(self.as_ref()),
+            state_changed,
             force_update_borders,
         }))
     }
@@ -2518,6 +2538,51 @@ fn superseded_workspace_focus(message: &SocketMessage) -> Option<u64> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct LifecycleTarget {
+    hwnd: isize,
+    owner: (u32, u32),
+}
+
+impl LifecycleTarget {
+    fn foreground() -> eyre::Result<Self> {
+        let hwnd = WindowsApi::foreground_window()?;
+        Ok(Self { hwnd, owner: WindowsApi::window_thread_process_id(hwnd) })
+    }
+
+    fn resolve(reserved: Option<Self>) -> eyre::Result<Self> {
+        Self::validate(reserved, Self::foreground()?)
+    }
+
+    fn validate(reserved: Option<Self>, current: Self) -> eyre::Result<Self> {
+        if let Some(target) = reserved {
+            if target.owner.0 == 0 || current != target {
+                eyre::bail!("foreground window changed during lifecycle command admission");
+            }
+            return Ok(target);
+        }
+        Ok(current)
+    }
+}
+
+fn admit_lifecycle_command(
+    wm: &mut parking_lot::MutexGuard<'_, WindowManager>,
+    message: &SocketMessage,
+) -> eyre::Result<Option<LifecycleTarget>> {
+    if !wm.is_paused && !crate::quit::requested()
+        && matches!(message, SocketMessage::ManageFocusedWindow | SocketMessage::UnmanageFocusedWindow | SocketMessage::Close)
+        && wm.follow_ups.check_capacity().is_err()
+    {
+        if wm.follow_ups.configuring() {
+            return crate::process_event::wait_for_command_space(wm).map(|_| None);
+        }
+        let target = LifecycleTarget::foreground()?;
+        crate::process_event::wait_for_command_space(wm)?;
+        return Ok(Some(target));
+    }
+    Ok(None)
+}
+
 pub fn read_commands_uds(
     wm: &Arc<Mutex<WindowManager>>,
     mut stream: UnixStream,
@@ -2531,24 +2596,29 @@ pub fn read_commands_uds(
         let message = SocketMessage::from_str(&line?)?;
         let workspace_focus = superseded_workspace_focus(&message);
 
-        match wm.try_lock_for(Duration::from_secs(1)) {
+        let guard = if matches!(message, SocketMessage::CompleteConfiguration) {
+            Some(wm.lock())
+        } else {
+            wm.try_lock_for(Duration::from_secs(1))
+        };
+        match guard {
             None => {
                 tracing::warn!(
                     "could not acquire window manager lock, not processing message: {message}"
                 );
             }
             Some(mut wm) => {
+                let configuring = wm.follow_ups.configuring();
+                let target = admit_lifecycle_command(&mut wm, &message)?;
                 if wm.is_paused {
-                    return match message {
-                        SocketMessage::TogglePause
-                        | SocketMessage::State
-                        | SocketMessage::GlobalState
-                        | SocketMessage::Stop => Ok(wm.process_command(message, &mut stream)?),
-                        _ => {
-                            tracing::trace!("ignoring while paused");
-                            Ok(())
-                        }
-                    };
+                    let allowed = matches!(message, SocketMessage::TogglePause | SocketMessage::State
+                        | SocketMessage::GlobalState | SocketMessage::Stop);
+                    if !configuring {
+                        return if allowed { wm.process_command(message, &mut stream) } else { Ok(()) };
+                    }
+                    if !allowed && !matches!(message, SocketMessage::CompleteConfiguration) {
+                        continue;
+                    }
                 }
 
                 if let Some(sequence) = workspace_focus
@@ -2559,7 +2629,13 @@ pub fn read_commands_uds(
                     continue;
                 }
 
-                wm.process_command(message.clone(), &mut stream)?;
+                if let Err(error) = wm.process_command_from(message, &mut stream, None, None, target) {
+                    if !configuring {
+                        return Err(error);
+                    }
+                    // A rejected command must not discard the rest of the script batch.
+                    tracing::error!("configuration command failed: {error}");
+                }
             }
         }
     }
@@ -2583,6 +2659,7 @@ pub(crate) fn run_command_if(
         tracing::warn!("could not acquire window manager lock, not processing message: {message}");
         return Ok(());
     };
+    let target = admit_lifecycle_command(&mut wm, &message)?;
     if wm.is_paused
         && !matches!(
             message,
@@ -2601,7 +2678,7 @@ pub(crate) fn run_command_if(
     if !still_current(&wm) {
         eyre::bail!("panel workspace target changed before dispatch");
     }
-    wm.process_command(message, std::io::sink())
+    wm.process_command_from(message, std::io::sink(), None, None, target)
 }
 
 pub fn read_commands_tcp(
@@ -2614,23 +2691,17 @@ pub fn read_commands_tcp(
     loop {
         let mut buf = vec![0; 1024];
         match reader.read(&mut buf) {
-            Err(..) => {
-                tracing::warn!("removing disconnected tcp client: {addr}");
-                let mut connections = TCP_CONNECTIONS.lock();
-                connections.remove(addr);
-                break;
-            }
+            Ok(0) => break,
+            Err(error) => return Err(error.into()),
             Ok(size) => {
                 let Ok(message) = SocketMessage::from_str(&String::from_utf8_lossy(&buf[..size]))
                 else {
                     tracing::warn!("client sent an invalid message, disconnecting: {addr}");
-                    let mut connections = TCP_CONNECTIONS.lock();
-                    connections.remove(addr);
                     break;
                 };
 
                 let mut wm = wm.lock();
-
+                let target = admit_lifecycle_command(&mut wm, &message)?;
                 if wm.is_paused {
                     return match message {
                         SocketMessage::TogglePause
@@ -2644,7 +2715,7 @@ pub fn read_commands_tcp(
                     };
                 }
 
-                wm.process_command(message.clone(), &mut *stream)?;
+                wm.process_command_from(message, &mut *stream, None, None, target)?;
             }
         }
     }
@@ -2679,6 +2750,18 @@ mod tests {
         stream
             .write_all(serde_json::to_string(&message).unwrap().as_bytes())
             .unwrap();
+    }
+
+    #[test]
+    fn saturated_lifecycle_target_rejects_replacement_and_handle_reuse() {
+        let window = |hwnd, tid| super::LifecycleTarget { hwnd, owner: (tid, 42) };
+        assert!(super::LifecycleTarget::validate(Some(window(1, 7)), window(2, 7)).is_err());
+        assert!(super::LifecycleTarget::validate(Some(window(1, 7)), window(1, 8)).is_err());
+        assert!(super::LifecycleTarget::validate(Some(window(1, 0)), window(1, 0)).is_err());
+        assert_eq!(
+            super::LifecycleTarget::validate(Some(window(1, 7)), window(1, 7)).unwrap(),
+            window(1, 7)
+        );
     }
 
     #[test]

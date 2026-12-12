@@ -89,6 +89,7 @@ pub struct WindowManager {
     pub(crate) display_layout_inventory: Vec<crate::hypr::display_layout::Identity>,
     pub monitor_usr_idx_map: HashMap<usize, usize>,
     pub incoming_events: Receiver<WindowManagerEvent>,
+    pub(crate) follow_ups: crate::process_event::FollowUps,
     pub command_listener: UnixListener,
     pub is_paused: bool,
     pub work_area_offset: Option<Rect>,
@@ -169,6 +170,7 @@ impl WindowManager {
             display_layout_inventory: Vec::new(),
             monitor_usr_idx_map: HashMap::new(),
             incoming_events: incoming,
+            follow_ups: Default::default(),
             command_listener: listener,
             is_paused: false,
             virtual_desktop_id: current_virtual_desktop(),
@@ -612,6 +614,10 @@ impl WindowManager {
         // at the end of this function
         {
             let workspace_matching_rules = WORKSPACE_MATCHING_RULES.lock();
+            if workspace_matching_rules.is_empty() {
+                return Ok(());
+            }
+
             let regex_identifiers = REGEX_IDENTIFIERS.lock();
             // Go through all the monitors and workspaces
             for (i, monitor) in self.monitors().iter().enumerate() {
@@ -821,18 +827,23 @@ impl WindowManager {
 
     #[tracing::instrument(skip(self))]
     pub fn manage_focused_window(&mut self) -> eyre::Result<()> {
-        let hwnd = WindowsApi::foreground_window()?;
+        self.manage_window(WindowsApi::foreground_window()?)
+    }
+
+    pub(crate) fn manage_window(&mut self, hwnd: isize) -> eyre::Result<()> {
         let event = WindowManagerEvent::Manage(Window::from(hwnd));
-        Ok(winevent_listener::event_tx().send(event)?)
+        self.follow_ups.submit(&winevent_listener::event_tx(), event)
     }
 
     #[tracing::instrument(skip(self))]
     pub fn unmanage_focused_window(&mut self) -> eyre::Result<()> {
         let hwnd = WindowsApi::foreground_window()?;
-        let event = WindowManagerEvent::UnmanageExplicit(
-            Window::from(hwnd), WindowsApi::window_thread_process_id(hwnd),
-        );
-        Ok(winevent_listener::event_tx().send(event)?)
+        self.unmanage_window(hwnd, WindowsApi::window_thread_process_id(hwnd))
+    }
+
+    pub(crate) fn unmanage_window(&mut self, hwnd: isize, owner: (u32, u32)) -> eyre::Result<()> {
+        let event = WindowManagerEvent::UnmanageExplicit(Window::from(hwnd), owner);
+        self.follow_ups.submit(&winevent_listener::event_tx(), event)
     }
 
     #[tracing::instrument(skip(self))]
@@ -887,8 +898,8 @@ impl WindowManager {
             }
 
             let event = WindowManagerEvent::Raise(Window::from(hwnd));
+            self.follow_ups.submit(&winevent_listener::event_tx(), event)?;
             self.has_pending_raise_op = true;
-            winevent_listener::event_tx().send(event)?;
         } else {
             tracing::debug!(
                 "not raising unknown window: {}",

@@ -53,7 +53,6 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -221,8 +220,6 @@ lazy_static! {
     pub static ref SUBSCRIPTION_SOCKETS: Arc<Mutex<HashMap<String, PathBuf>>> =
         Arc::new(Mutex::new(HashMap::new()));
     pub static ref SUBSCRIPTION_SOCKET_OPTIONS: Arc<Mutex<HashMap<String, SubscribeOptions>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    static ref TCP_CONNECTIONS: Arc<Mutex<HashMap<String, TcpStream>>> =
         Arc::new(Mutex::new(HashMap::new()));
     static ref HIDING_BEHAVIOUR: Arc<Mutex<HidingBehaviour>> =
         Arc::new(Mutex::new(HidingBehaviour::Cloak));
@@ -401,8 +398,29 @@ pub fn notify_subscribers(
     notification: Notification,
     state_has_been_modified: bool,
 ) -> eyre::Result<()> {
+    // Hypr also drives rule and appearance hooks without legacy subscribers.
+    crate::hypr::ipc::on_state(&notification.state);
+
+    notify_legacy_subscribers(
+        &notification.event,
+        state_has_been_modified,
+        &SUBSCRIPTION_SOCKETS,
+        &SUBSCRIPTION_SOCKET_OPTIONS,
+        &SUBSCRIPTION_PIPES,
+        || Ok(serde_json::to_string(&notification)?),
+    )
+}
+
+fn notify_legacy_subscribers(
+    event: &NotificationEvent,
+    state_has_been_modified: bool,
+    socket_registry: &Mutex<HashMap<String, PathBuf>>,
+    socket_options: &Mutex<HashMap<String, SubscribeOptions>>,
+    pipe_registry: &Mutex<HashMap<String, Arc<File>>>,
+    encode: impl FnOnce() -> eyre::Result<String>,
+) -> eyre::Result<()> {
     let is_override_event = matches!(
-        notification.event,
+        event,
         NotificationEvent::Socket(SocketMessage::AddSubscriberSocket(_))
             | NotificationEvent::Socket(SocketMessage::AddSubscriberSocketWithOptions(_, _))
             | NotificationEvent::Socket(SocketMessage::Theme(_))
@@ -412,22 +430,32 @@ pub fn notify_subscribers(
             | NotificationEvent::WindowManager(WindowManagerEvent::Uncloak(_, _))
     );
 
-    // Hyprland IPC (hypr/ipc.rs): the events for what changed
-    crate::hypr::ipc::on_state(&notification.state);
+    let eligible = |socket: &str, options: &HashMap<String, SubscribeOptions>| {
+        state_has_been_modified
+            || is_override_event
+            || options.get(socket).is_none_or(|o| !o.filter_state_changes)
+    };
 
-    let notification = &serde_json::to_string(&notification)?;
+    // Check both registries together for an empty turn. Encoding reads native
+    // window metadata, so release the guards and recheck recipients at delivery.
+    {
+        let sockets = socket_registry.lock();
+        let has_socket = !sockets.is_empty() && {
+            let options = socket_options.lock();
+            sockets.keys().any(|socket| eligible(socket, &options))
+        };
+        if !has_socket && pipe_registry.lock().is_empty() {
+            return Ok(());
+        }
+    }
+
+    let notification = encode()?;
     let mut stale_sockets = vec![];
-    let mut sockets = SUBSCRIPTION_SOCKETS.lock();
-    let options = SUBSCRIPTION_SOCKET_OPTIONS.lock();
+    let mut sockets = socket_registry.lock();
+    let options = socket_options.lock();
 
     for (socket, path) in &mut *sockets {
-        let apply_state_filter = (*options)
-            .get(socket)
-            .copied()
-            .unwrap_or_default()
-            .filter_state_changes;
-
-        if !apply_state_filter || state_has_been_modified || is_override_event {
+        if eligible(socket, &options) {
             match UnixStream::connect(path) {
                 Ok(mut stream) => {
                     tracing::debug!("pushed notification to subscriber: {socket}");
@@ -440,6 +468,7 @@ pub fn notify_subscribers(
         }
     }
 
+    drop(options);
     for socket in stale_sockets {
         tracing::warn!("removing stale subscription: {socket}");
         sockets.remove(&socket);
@@ -455,7 +484,7 @@ pub fn notify_subscribers(
     // The socket guard still serializes the legacy delivery turn, but pipe
     // add/remove must not wait for a write to the old connection. A snapshot
     // owns connected files, not just names that could be rebound mid-turn.
-    let pipes: Vec<_> = SUBSCRIPTION_PIPES
+    let pipes: Vec<_> = pipe_registry
         .lock()
         .iter()
         .map(|(name, file)| (name.clone(), Arc::clone(file)))
@@ -484,7 +513,7 @@ pub fn notify_subscribers(
     }
 
     for (subscriber, failed) in stale_pipes {
-        let mut pipes = SUBSCRIPTION_PIPES.lock();
+        let mut pipes = pipe_registry.lock();
         if pipes
             .get(&subscriber)
             .is_some_and(|live| Arc::ptr_eq(live, &failed))
@@ -495,6 +524,96 @@ pub fn notify_subscribers(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod legacy_notification_tests {
+    use super::*;
+
+    #[test]
+    fn only_eligible_sockets_request_encoding() {
+        let sockets = Mutex::new(HashMap::new());
+        let options = Mutex::new(HashMap::new());
+        let pipes = Mutex::new(HashMap::new());
+        let ordinary = NotificationEvent::Socket(SocketMessage::State);
+        let title = NotificationEvent::WindowManager(WindowManagerEvent::TitleUpdate(
+            winevent::WinEvent::ObjectNameChange,
+            Window::from(0_isize),
+        ));
+        let needs_payload = |event: &NotificationEvent, changed| {
+            let result =
+                notify_legacy_subscribers(event, changed, &sockets, &options, &pipes, || {
+                    assert!(sockets.try_lock().is_some());
+                    assert!(options.try_lock().is_some());
+                    assert!(pipes.try_lock().is_some());
+                    eyre::bail!("encoder called")
+                });
+            match result {
+                Ok(()) => false,
+                Err(error) => {
+                    assert_eq!(error.to_string(), "encoder called");
+                    true
+                }
+            }
+        };
+        assert!(!needs_payload(&title, true));
+        sockets.lock().insert("bar".into(), PathBuf::new());
+        options.lock().insert(
+            "bar".into(),
+            SubscribeOptions {
+                filter_state_changes: true,
+            },
+        );
+        assert!(!needs_payload(&ordinary, false));
+        assert!(needs_payload(&ordinary, true));
+        assert!(needs_payload(&title, false));
+        assert!(needs_payload(
+            &NotificationEvent::Socket(SocketMessage::AddSubscriberSocket("bar".into())),
+            false
+        ));
+        sockets.lock().insert("default".into(), PathBuf::new());
+        assert!(needs_payload(&ordinary, false));
+    }
+
+    #[test]
+    fn pipes_get_every_payload_even_when_sockets_are_filtered() -> eyre::Result<()> {
+        let sockets = Mutex::new(HashMap::new());
+        let options = Mutex::new(HashMap::new());
+        let pipes = Mutex::new(HashMap::new());
+        let path = DATA_DIR.join("legacy-notifications.jsonl");
+        pipes
+            .lock()
+            .insert("pipe".into(), Arc::new(File::create(&path)?));
+        let publish = |payload: &str| {
+            notify_legacy_subscribers(
+                &NotificationEvent::Socket(SocketMessage::State),
+                false,
+                &sockets,
+                &options,
+                &pipes,
+                || Ok(payload.to_owned()),
+            )
+        };
+        publish("1")?;
+        sockets.lock().insert("bar".into(), DATA_DIR.join("bar"));
+        options.lock().insert(
+            "bar".into(),
+            SubscribeOptions {
+                filter_state_changes: true,
+            },
+        );
+        publish("2")?;
+        publish("2")?;
+        assert!(sockets.lock().contains_key("bar"));
+        sockets.lock().insert("stale".into(), DATA_DIR.join("stale"));
+        publish("3")?;
+        assert!(!sockets.lock().contains_key("stale"));
+        assert!(sockets.lock().contains_key("bar"));
+        pipes.lock().clear();
+        assert_eq!(std::fs::read_to_string(&path)?, "1\n2\n2\n3\n");
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 }
 
 pub fn load_configuration() -> eyre::Result<()> {
