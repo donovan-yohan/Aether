@@ -197,7 +197,8 @@ source += '\n' + cut(hypr_mod, 'static NUMBERED_WORKSPACES:', 'fn workspace_gaps
 source += '\n' + cut(hypr_mod, 'pub(crate) fn numbered_workspaces()', 'pub(crate) fn check_numbered_workspace_slot')
 source += '\n' + cut(hypr_mod, 'pub fn reload(wm:', '/// `komorebi --hyprland`')
 if has_display_layouts:
-    source += '\nfn startup_fixture(wm: Arc<Mutex<WindowManager>>, conf: HyprConf) {\n' + cut(hypr_mod, '    if let Err(error) = load(&wm, || conf.clone())', '    for command in &conf.exec_once') + '}\n'
+    startup_end = '    let mut commands = conf.exec_once' if 'let mut commands = conf.exec_once' in main_text else '    for command in &conf.exec_once'
+    source += '\nfn startup_fixture(wm: Arc<Mutex<WindowManager>>, conf: HyprConf) {\n' + cut(hypr_mod, '    if let Err(error) = load(&wm, || conf.clone())', startup_end) + '}\n'
 if legacy_load:
     source += '\n' + cut(hypr_mod, 'pub fn apply_layouts(', '/// Aether: windows the WM never tiles.')
 source += '\nfn load_fixture(wm: &Arc<Mutex<WindowManager>>, conf: &HyprConf) -> Result<()> { ' + (
@@ -294,5 +295,9 @@ with tempfile.TemporaryDirectory(prefix='aether-numbered-') as tmp:
     path.write_text(source)
     binary = Path(tmp) / 'host'
     cfg = (['--cfg', 'launcher_placement'] if combined else []) + (['--cfg', 'display_layouts'] if has_display_layouts else []) + (['--cfg', 'appearance'] if has_appearance else []) + (['--cfg', 'reconcile_cache'] if has_cache else [])
+    if 'device_id: String,' in cut(ipc, 'pub struct Monitor {', '\n}'):
+        cfg += ['--cfg', 'ipc_device_id']
+    if has_display_layouts and 'display_scrolling_columns:' in (src / monitor).read_text():
+        cfg += ['--cfg', 'display_columns']
     subprocess.run(['rustc', '--edition=2024', '-Awarnings', *cfg, '--test', str(path), '-o', str(binary)], check=True)
     raise SystemExit(subprocess.run([str(binary), '--test-threads=1', *selector]).returncode)

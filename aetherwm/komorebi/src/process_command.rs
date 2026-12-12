@@ -64,7 +64,6 @@ use crate::core::LayoutOptions;
 use crate::core::MoveBehaviour;
 use crate::core::OperationDirection;
 use crate::core::Rect;
-use crate::core::ScrollingLayoutOptions;
 use crate::core::Sizing;
 use crate::core::SocketMessage;
 use crate::core::StateQuery;
@@ -1078,30 +1077,18 @@ impl WindowManager {
                 self.retile_all(true)?
             }
             SocketMessage::FlipLayout(layout_flip) => self.flip_layout(layout_flip)?,
-            SocketMessage::ScrollingLayoutColumns(count) => {
+            SocketMessage::ScrollingLayoutColumns(_) | SocketMessage::CycleScrollingLayoutColumns => {
                 let focused_workspace = self.focused_workspace_mut()?;
-
-                let options = match focused_workspace.layout_options {
-                    Some(mut opts) => {
-                        if let Some(scrolling) = &mut opts.scrolling {
-                            scrolling.columns = count.into();
-                        }
-
-                        opts
+                let columns = if let SocketMessage::ScrollingLayoutColumns(count) = message {
+                    count.get()
+                } else {
+                    match focused_workspace.scrolling_columns().unwrap_or(2) {
+                        2 => 3,
+                        3 => 4,
+                        _ => 2,
                     }
-                    None => LayoutOptions {
-                        scrolling: Some(ScrollingLayoutOptions {
-                            columns: count.into(),
-                            center_focused_column: Default::default(),
-                        }),
-                        grid: None,
-                        column_ratios: None,
-                        row_ratios: None,
-                        dwindle: None,
-                    },
                 };
-
-                focused_workspace.layout_options = Some(options);
+                focused_workspace.scrolling_columns_override = NonZeroUsize::new(columns);
                 self.update_focused_workspace(false, false)?;
             }
             SocketMessage::ChangeLayout(layout) => self.change_workspace_layout_default(layout)?,

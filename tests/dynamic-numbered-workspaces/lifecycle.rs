@@ -61,6 +61,7 @@ struct Workspace {
     layout: core::Layout, layout_options: Option<core::LayoutOptions>, layout_rules: Vec<(usize, core::Layout)>,
     #[cfg(display_layouts)]
     layout_source: display_layout::WorkspaceLayoutSource,
+    display_scrolling_columns: Option<usize>,
     layout_base: Option<core::Layout>,
     layout_options_rules: Vec<(usize, core::LayoutOptions)>,
     layout_defaults_cache: HashMap<DefaultLayout, core::LayoutOptions>,
@@ -124,6 +125,7 @@ struct Monitor {
     id: isize, workspaces: Ring<Workspace>, desktop_reveal: DesktopReveal,
     name: String, device: String, device_id: String, serial_number_id: Option<String>,
     display_layout_default: Option<DefaultLayout>,
+    display_scrolling_columns: Option<usize>,
     #[cfg(display_layouts)]
     startup_preference_serial: Option<String>,
     work_area_offset: Option<Rect>, window_based_work_area_offset: Option<Rect>, window_based_work_area_offset_limit: usize,
@@ -260,6 +262,8 @@ mod ipc_model {
             focused_workspace: monitor.focused_workspace_idx(),
             workspace_names: monitor.workspaces().iter().map(|w| w.name.clone()).collect(),
             numbered_slots: Some((0..monitor.workspaces().len()).filter(|&slot| monitor.shows_numbered_workspace(m, slot)).collect()),
+            #[cfg(ipc_device_id)]
+            device_id: monitor.device_id.clone(),
             #[cfg(appearance)]
             appearance: None,
         }).collect();

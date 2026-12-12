@@ -6171,6 +6171,18 @@
         {
           "type": "object",
           "properties": {
+            "type": {
+              "type": "string",
+              "const": "CycleScrollingLayoutColumns"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "content": {
               "$ref": "#/$defs/PathBuf"
             },

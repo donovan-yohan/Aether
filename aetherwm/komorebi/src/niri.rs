@@ -135,22 +135,26 @@ pub fn config_path() -> PathBuf {
 /// The columns of a scrolling workspace. `widths` = each column's own share of the screen (None = the default
 /// width), `latest` = where the columns were drawn last time (the view only moves as far as it has to).
 pub fn columns(area: &Rect, widths: &[Option<f32>], focused: usize, latest: &[Rect], padding: i32) -> Vec<Rect> {
-    calculate_columns(area, widths, focused, latest, padding, true)
+    calculate_columns(area, widths, focused, latest, padding, None, true)
 }
 
-/// An inactive overview card cannot consume the real workspace's one-shot centering.
-pub(crate) fn project_columns(area: &Rect, widths: &[Option<f32>], focused: usize, latest: &[Rect], padding: i32) -> Vec<Rect> {
-    calculate_columns(area, widths, focused, latest, padding, false)
-}
-
-fn calculate_columns(area: &Rect, widths: &[Option<f32>], focused: usize, latest: &[Rect], padding: i32, consume_center: bool) -> Vec<Rect> {
+/// Projection must not consume the real workspace's one-shot centering.
+pub(crate) fn calculate_columns(
+    area: &Rect, widths: &[Option<f32>], focused: usize, latest: &[Rect], padding: i32,
+    columns: Option<usize>, consume_center: bool,
+) -> Vec<Rect> {
     let config = config();
     let view = area.right.max(1);
+    // Repeat the same distribution of spare pixels along the strip. Every run of
+    // N automatic columns spans exactly one view, without resizing shared tiles.
+    let count = columns.filter(|&n| n > 0).map(|n| n.min((view / 96).max(1) as usize) as i32);
     let px: Vec<i32> = widths
         .iter()
-        .map(|w| match w {
-            Some(p) => (view as f32 * p).round() as i32,
-            None => config.default_width.px(view),
+        .enumerate()
+        .map(|(i, w)| match (w, count) {
+            (Some(p), _) => (view as f32 * p).round() as i32,
+            (None, Some(n)) => view / n + i32::from(i as i32 % n < view % n),
+            (None, None) => config.default_width.px(view),
         })
         .map(|w| w.clamp(96.min(view), view))
         .collect();
@@ -174,8 +178,15 @@ fn calculate_columns(area: &Rect, widths: &[Option<f32>], focused: usize, latest
     let f = focused.min(px.len() - 1);
     let (fx, fw) = (xs[f], px[f]);
 
-    // where the view was: the first column was drawn at area.left - camera (+ its padding)
-    let mut camera = latest.first().map_or(0, |r| area.left + padding - r.left);
+    // Visible entries in latest include borders; parked ones only have padding.
+    // Recover the leading slot by its centre (invariant under both insets), not
+    // the previous pixel offset, which can also be stale after a count change.
+    let mut camera = if count.is_some() && widths.iter().all(Option::is_none) {
+        let first = latest.iter().position(|r| r.left + r.right / 2 >= area.left).unwrap_or(0);
+        xs.get(first).copied().unwrap_or(0)
+    } else {
+        latest.first().map_or(0, |r| area.left + padding - r.left)
+    };
     let center = |camera: &mut i32| *camera = fx + fw / 2 - view / 2;
     let visible = fx >= camera && fx + fw <= camera + view;
     if (consume_center && CENTER_ONCE.swap(false, Ordering::SeqCst)) || config.center == Center::Always {
@@ -231,7 +242,8 @@ pub fn action(wm: &Arc<Mutex<WindowManager>>, action: &str, arg: &str) -> bool {
     let Ok(workspace) = wm.focused_workspace_mut() else { return false };
     let view = workspace.globals.work_area.right.max(1);
     let presets: Vec<f32> = config.presets.iter().map(|w| w.proportion(view)).collect();
-    let default = config.default_width.proportion(view);
+    let default = workspace.scrolling_columns()
+        .map_or_else(|| config.default_width.proportion(view), |count| 1.0 / count as f32);
     let Some(container) = workspace.focused_container_mut() else { return false };
     let current = container.column_width.unwrap_or(default);
 
@@ -855,6 +867,16 @@ binds { Mod+Alt+H { move-column-left; } }
         assert_eq!(crate::hypr::rules::caption_for_test("caption #303030 #ffffff"), Some((0x303030, 0xffffff, 0x303030)));
         assert!(hypr.contains("animation = windowsIn, 1, 3.0, niriBounce, popin 80%"), "{hypr}");
         assert!(hypr.contains("bind = ALT, H, swapwindow, l"));
+    }
+
+    #[test]
+    fn scrolling_columns_preserve_explicit_widths_and_default_when_unset() {
+        let area = Rect { left: 0, top: 0, right: 1200, bottom: 800 };
+        let widths = [None, Some(0.5), None];
+        let plain = calculate_columns(&area, &widths, 0, &[], 0, None, false);
+        let thirds = calculate_columns(&area, &widths, 0, &[], 0, Some(3), false);
+        assert_eq!(plain.iter().map(|r| r.right).collect::<Vec<_>>(), [600, 600, 600]);
+        assert_eq!(thirds.iter().map(|r| r.right).collect::<Vec<_>>(), [400, 600, 400]);
     }
 
     #[test]

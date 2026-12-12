@@ -196,7 +196,7 @@ impl LayoutEdit {
                 _ => Self::Unsupported,
             },
             // These dispatchers would act on the real workspace, never a card.
-            "resizeactive" | "swapsplit" | "niri" => Self::Unsupported,
+            "resizeactive" | "swapsplit" | "niri" | "scrollingcolumns" => Self::Unsupported,
             _ => return None,
         })
     }
@@ -2360,6 +2360,7 @@ mod edit_tests {
             ("resizeactive", "-20 0"),
             ("swapsplit", ""),
             ("niri", "maximize-column"),
+            ("scrollingcolumns", "next"),
         ] {
             assert_eq!(LayoutEdit::from_binding(d, a), Some(LayoutEdit::Unsupported));
         }

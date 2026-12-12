@@ -38,6 +38,29 @@ for Windows. Plan and status: [HYPRLAND-PLAN.md](./HYPRLAND-PLAN.md).
 - Not on Windows / not done: gradient borders (first colour), blur and shadows (Windows draws them),
   pseudotile, pin, several masters.
 
+### Choose how many scrolling columns fit
+
+Run `aetherwmc monitor-information` and replace the example IDs with the exact
+`serial_number_id` or full `device_id` of each display. In `hyprland.conf`, edit
+any existing rule for that display rather than adding a second one. Then run
+`hyprctl reload`.
+
+```ini
+aether:display_layout:serial:WIDE-SERIAL = scrolling, 3
+aether:display_layout:device:TABLET-DEVICE-ID = scrolling, 2
+
+# Optional. Pick an unused chord.
+bind = ALT CTRL, C, scrollingcolumns, next
+```
+
+`hyprctl dispatch scrollingcolumns 3` or `aetherwmc scrolling-layout-columns 3`
+sets the focused workspace only. This choice takes precedence over column rules
+and display defaults for the life of that workspace. It leaves other layout
+settings alone. `next` cycles 2 → 3 → 4 → 2. With five automatic
+tiles at three columns, focusing C, D, then E shows ABC, BCD, then CDE.
+A manually sized column keeps its width. Plain `scrolling` keeps the existing
+width default. The minimum column width is 96 pixels when space permits.
+
 ### Move a window from the overview
 
 Open your existing `overview` binding (or run `hyprctl dispatch overview` in Hyprland mode).

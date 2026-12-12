@@ -2007,6 +2007,7 @@ impl WindowManager {
                 .get_mut(idx)
                 .ok_or_eyre("there is no monitor")?;
 
+            workspace.display_scrolling_columns = target_monitor.display_scrolling_columns;
             workspace.apply_display_layout_default(target_monitor.display_layout_default);
             target_monitor.append_dynamic_workspace(workspace);
             target_monitor.update_workspaces_globals(offset);
@@ -4563,6 +4564,91 @@ mod tests {
                 socket_path: Some(socket_path),
             },
         )
+    }
+
+    #[test]
+    fn scrolling_columns_commands_change_only_the_focused_workspace() {
+        use crate::hypr::dispatch::{Action, translate};
+        let (mut wm, _context) = setup_window_manager();
+        for (id, count) in [(11, 3), (22, 2)] {
+            let mut m = monitor::new(id, Rect::default(), Rect::default(), String::new(),
+                String::new(), id.to_string(), None);
+            m.display_scrolling_columns = Some(count);
+            m.install_display_layout_default(Some(DefaultLayout::Scrolling));
+            m.ensure_workspace_count(2);
+            wm.monitors_mut().push_back(m);
+        }
+        let ws = wm.focused_workspace_mut().unwrap();
+        ws.layout_options = Some(crate::core::LayoutOptions {
+            scrolling: None, grid: None, column_ratios: None, row_ratios: None,
+            dwindle: Some(Default::default()),
+        });
+        // Keep the workspace occupied without a native HWND or desktop focus request.
+        ws.add_container_to_back(crate::container::Container::preselect());
+        assert_eq!(ws.scrolling_columns(), Some(3));
+        for (arg, expected) in [("next", 4), ("next", 2), ("3", 3)] {
+            let Action::Wm(messages) = translate("scrollingcolumns", arg) else { panic!() };
+            for message in messages {
+                wm.process_command(message, std::io::sink()).unwrap();
+            }
+            let ws = wm.focused_workspace().unwrap();
+            assert_eq!(ws.scrolling_columns(), Some(expected));
+            assert!(ws.layout_options.unwrap().dwindle.is_some());
+            assert_eq!(wm.monitors()[0].workspaces()[1].scrolling_columns(), Some(3));
+            assert_eq!(wm.monitors()[1].workspaces()[0].scrolling_columns(), Some(2));
+        }
+    }
+
+    #[test]
+    fn scrolling_columns_override_beats_rules_without_masking_other_layout_defaults() {
+        use crate::core::{LayoutOptions, ScrollingLayoutOptions};
+        use crate::hypr::dispatch::{Action, translate};
+        use crate::workspace::CachedLayoutDefault;
+
+        for use_rule in [true, false] {
+            let (mut wm, _context) = setup_window_manager();
+            let mut m = monitor::new(11, Rect::default(), Rect::default(), String::new(),
+                String::new(), String::new(), None);
+            m.display_scrolling_columns = Some(3);
+            m.install_display_layout_default(Some(DefaultLayout::Scrolling));
+            m.ensure_workspace_count(1);
+            wm.monitors_mut().push_back(m);
+            let ws = wm.focused_workspace_mut().unwrap();
+            for _ in 0..5 {
+                ws.add_container_to_back(crate::container::Container::preselect());
+            }
+            let mut ratios = [None; crate::core::MAX_RATIOS];
+            ratios[0] = Some(0.6);
+            let bsp = LayoutOptions {
+                scrolling: None, grid: None, column_ratios: Some(ratios), row_ratios: None, dwindle: None,
+            };
+            ws.layout_defaults_cache.insert(DefaultLayout::BSP, CachedLayoutDefault {
+                layout_options: Some(bsp), layout_options_rules: vec![],
+            });
+            if use_rule {
+                ws.layout_options_rules.push((5, LayoutOptions {
+                    scrolling: Some(ScrollingLayoutOptions { columns: 2, center_focused_column: Some(false) }),
+                    column_ratios: None, ..bsp
+                }));
+            }
+            assert_eq!(ws.scrolling_columns(), Some(if use_rule { 2 } else { 3 }));
+            for (arg, expected) in [("3", 3), ("next", 4)] {
+                let Action::Wm(messages) = translate("scrollingcolumns", arg) else { panic!() };
+                for message in messages {
+                    wm.process_command(message, std::io::sink()).unwrap();
+                }
+                let ws = wm.focused_workspace().unwrap();
+                assert_eq!(ws.scrolling_columns(), Some(expected));
+                assert!(ws.layout_options.is_none());
+            }
+            let ws = wm.focused_workspace_mut().unwrap();
+            if !use_rule {
+                ws.set_explicit_layout(Layout::Default(DefaultLayout::BSP));
+                assert_eq!(ws.effective_layout_options(), Some(bsp));
+                ws.set_explicit_layout(Layout::Default(DefaultLayout::Scrolling));
+                assert_eq!(ws.scrolling_columns(), Some(4));
+            }
+        }
     }
 
     #[test]

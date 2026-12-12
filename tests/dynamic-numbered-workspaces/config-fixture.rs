@@ -118,7 +118,22 @@ impl WindowManager {
 mod process_command {
     use super::*;
     use std::time::Duration;
-    mod eyre { pub use crate::color_eyre::Result; }
+    // Config messages never reserve a foreground HWND. Reject other commands
+    // rather than granting them a lifecycle admission in the host adapter.
+    fn admit_lifecycle_command(_: &mut WindowManager, message: &SocketMessage) -> Result<Option<()>> {
+        match message {
+            SocketMessage::ContainerPadding(..) | SocketMessage::WorkspacePadding(..)
+            | SocketMessage::WorkspaceName(..) | SocketMessage::WorkspaceLayout(..) => Ok(None),
+            _ => unreachable!("unexpected config command: {message:?}"),
+        }
+    }
+    impl WindowManager {
+        fn process_command_from(&mut self, message: SocketMessage, reply: impl std::io::Write,
+            selected: Option<isize>, revision: Option<u64>, target: Option<()>) -> Result<()> {
+            assert_eq!((selected, revision, target), (None, None, None));
+            self.process_command(message, reply)
+        }
+    }
     static LATEST_WORKSPACE_FOCUS: AtomicU64 = AtomicU64::new(0);
     static LATEST_OTHER_COMMAND: AtomicU64 = AtomicU64::new(0);
     fn superseded_workspace_focus(_: &SocketMessage) -> Option<u64> { None }
@@ -228,6 +243,35 @@ fn scoped_defaults_apply_to_existing_and_fresh_numbered_workspaces() {
     focus(&mut manager, 0x39).unwrap();
     assert_eq!(manager.monitors()[0].workspaces()[8].layout, core::Layout::Default(DefaultLayout::Rows));
     assert_eq!(manager.monitors()[1].focused_workspace_idx(), 0);
+}
+
+#[test]
+#[cfg(display_columns)]
+fn display_reload_column_only_change_retiles_the_focused_slot_on_its_display() {
+    let wm = physical_displays();
+    let config = |layout: &str| parse(&format!("{BASE_LAYOUTS}\n\
+        aether:display_layout:serial:Maker:Portrait:007 = {layout}\n\
+        aether:display_layout:device:PANEL-PATH-B = scrolling, 2"));
+    load_fixture(&wm, &config("scrolling, 3")).unwrap();
+    let peer_retiles = {
+        let mut manager = wm.lock();
+        assert_eq!(manager.monitors()[0].workspaces()[0].display_scrolling_columns, Some(3));
+        focus(&mut manager, 0x39).unwrap();
+        assert_eq!(manager.monitors()[0].workspaces()[8].display_scrolling_columns, Some(3));
+        manager.monitors()[1].workspaces()[0].layout_retiles
+    };
+    for (layout, columns, retiles) in [("scrolling, 4", Some(4), 1), ("scrolling, 4", Some(4), 1), ("scrolling", None, 2)] {
+        *RELOAD_CONFIG_INPUT.lock() = Some(config(layout));
+        reload(&wm).unwrap();
+        let manager = wm.lock();
+        let slots = manager.monitors()[0].workspaces();
+        assert_eq!(slots[0].display_scrolling_columns, columns);
+        assert_eq!(slots[8].display_scrolling_columns, columns);
+        assert_eq!(slots[8].layout_retiles, retiles);
+        let peer = &manager.monitors()[1].workspaces()[0];
+        assert_eq!(peer.display_scrolling_columns, Some(2));
+        assert_eq!(peer.layout_retiles, peer_retiles);
+    }
 }
 
 // The real config/refresh path chooses the workspace. Only the native placement
