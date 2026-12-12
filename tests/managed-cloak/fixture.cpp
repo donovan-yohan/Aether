@@ -5,6 +5,7 @@
 #include <QtNetwork/QLocalServer>
 #include <QtNetwork/QLocalSocket>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -62,9 +63,12 @@ int GetWindowTextLengthW(HWND h) { return native[h].titled ? 6 : 0; }
 int GetWindowTextW(HWND, wchar_t* buf, int) { return QString("Hermes").toWCharArray(buf); }
 int GetClassNameW(HWND h, wchar_t* buf, int) { return native[h].cls.toWCharArray(buf); }
 int RealGetWindowClassW(HWND h, wchar_t* buf, int n) { return GetClassNameW(h, buf, n); }
+std::function<void(HWND)> afterOwnerSample;
 DWORD GetWindowThreadProcessId(HWND h, DWORD* pid) {
     *pid = IsWindow(h) ? native.value(h).pid : 0;
-    return IsWindow(h) ? native.value(h).thread : 0;
+    auto thread = IsWindow(h) ? native.value(h).thread : 0;
+    if (afterOwnerSample) afterOwnerSample(h);
+    return thread;
 }
 int DwmGetWindowAttribute(HWND h, int, DWORD* value, int) { *value = native[h].cloak; return 0; }
 HWND GetForegroundWindow() { return foreground; }
@@ -291,6 +295,40 @@ int main(int argc, char** argv) {
     enqueue(b, EVENT_OBJECT_DESTROY, owner.thread);
     dispatch();
     check(!row() && !vd->komorebiWindow(b), "adjacent destroys must not merge across assignments");
+    state({});
+
+    // Stop the GUI after sampling the owner and let the WinEvent thread finish
+    // its destroy first. The recycled HWND has the same pid, thread and class.
+    auto overlap = [&](DWORD thread) {
+        bool delivered = false;
+        afterOwnerSample = [&](HWND h) {
+            if (h != b || delivered) return;
+            delivered = true;
+            std::thread hook([&] { enqueue(b, EVENT_OBJECT_DESTROY, thread); });
+            hook.join();
+        };
+        vd->komorebiState(packet(tile));
+        afterOwnerSample = {};
+        check(delivered, "destroy ran during owner sampling");
+        dispatch();
+    };
+    overlap(owner.thread);
+    check(!row() && !vd->komorebiWindow(b), "destroy during first assignment blocks stale publication");
+    state(tile);
+    check(row(), "independent snapshot restores a newly assigned handle");
+    overlap(owner.thread + 1);
+    check(row() && vd->komorebiWindow(b), "different thread cannot invalidate sampled assignment");
+    overlap(owner.thread);
+    check(!row() && !vd->komorebiWindow(b), "destroy during tracked refresh beats stale publication");
+    state({});
+    native[b].cloak = 1;
+    state(tile);
+    check(!row() && vd->komorebiWindow(b), "assigned but untracked before overlapping refresh");
+    overlap(owner.thread);
+    native[b].cloak = DWM_CLOAKED_SHELL;
+    event(b, EVENT_OBJECT_CLOAKED);
+    check(!row() && !vd->komorebiWindow(b), "destroy during untracked refresh beats stale publication");
+    check(vd->komorebiWindow(a), "overlap preserves unaffected assignments");
     state({});
 
     QTemporaryDir dir;

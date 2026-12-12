@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include <qt_windows.h>
 #include <functional>
@@ -107,8 +108,8 @@ public:
 		bool operator==(const KomorebiWindow&) const = default;
 	};
 	[[nodiscard]] const KomorebiWindow* komorebiWindow(HWND hwnd) const;
-	// The WinEvent thread can only capture a revision, never a pointer into the GUI's map.
-	[[nodiscard]] quint64 assignmentForDestroy(HWND hwnd, DWORD pid, DWORD thread) const;
+	// Record a destroy against any in-flight snapshot and capture the published revision.
+	[[nodiscard]] quint64 assignmentForDestroy(HWND hwnd, DWORD pid, DWORD thread);
 	bool noteWindowDestroyed(HWND hwnd, quint64 revision);
 
 	static QString guidToString(const GUID& guid);
@@ -192,7 +193,15 @@ private:
 	QTimer komorebiRetry;
 	QByteArray komorebiBuffer;
 	QLocalSocket* komorebiSocket = nullptr;
-	mutable std::mutex assignmentMutex;
+	struct DestroyedOwner {
+		HWND hwnd;
+		DWORD pid, thread;
+		bool matches(const KomorebiWindow& window) const {
+			return (!pid || pid == window.pid) && (!thread || thread == window.thread);
+		}
+	};
+	std::mutex assignmentMutex;
+	std::optional<QList<DestroyedOwner>> destroysDuringSnapshot;
 	quint64 assignmentRevision = 0;
 	QHash<HWND, KomorebiWindow> extOf;
 	void setKomorebiWindows(QHash<HWND, KomorebiWindow> windows, bool listChanged = false);

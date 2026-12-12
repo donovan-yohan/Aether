@@ -1433,10 +1433,13 @@ const VirtualDesktops::KomorebiWindow* VirtualDesktops::komorebiWindow(HWND hwnd
 	return &iter.value();
 }
 
-quint64 VirtualDesktops::assignmentForDestroy(HWND hwnd, DWORD pid, DWORD thread) const {
+quint64 VirtualDesktops::assignmentForDestroy(HWND hwnd, DWORD pid, DWORD thread) {
 	auto lock = std::lock_guard(this->assignmentMutex);
+	auto destroyed = DestroyedOwner {hwnd, pid, thread};
+	// The first assignment may still be in flight, with no published row to retire.
+	if (this->destroysDuringSnapshot) this->destroysDuringSnapshot->append(destroyed);
 	auto iter = this->extOf.constFind(hwnd);
-	if (iter == this->extOf.cend() || (pid && iter->pid != pid) || (thread && iter->thread != thread)) return 0;
+	if (iter == this->extOf.cend() || !destroyed.matches(*iter)) return 0;
 	return this->assignmentRevision;
 }
 
@@ -1449,6 +1452,13 @@ void VirtualDesktops::setKomorebiWindows(QHash<HWND, KomorebiWindow> windows, bo
 	QHash<HWND, KomorebiWindow> previous;
 	{
 		auto lock = std::lock_guard(this->assignmentMutex);
+		if (this->destroysDuringSnapshot) {
+			for (const auto& destroyed: *this->destroysDuringSnapshot) {
+				auto iter = windows.find(destroyed.hwnd);
+				if (iter != windows.end() && destroyed.matches(*iter)) windows.erase(iter);
+			}
+			this->destroysDuringSnapshot.reset();
+		}
 		// Even an identical full snapshot can reassign a recycled HWND before the queue drains.
 		++this->assignmentRevision;
 		previous = std::exchange(this->extOf, std::move(windows));
@@ -1480,6 +1490,12 @@ void VirtualDesktops::komorebiState(const QByteArray& json) {
 		return;
 	}
 
+	// Don't hold the hook's mutex through Win32 calls or signal delivery. Only
+	// destroys observed during this sample can veto its publication.
+	{
+		auto lock = std::lock_guard(this->assignmentMutex);
+		this->destroysDuringSnapshot.emplace();
+	}
 	QHash<HWND, KomorebiWindow> map;
 	for (const auto& monitorValue: monitors) {
 		auto workspaces = elementsOf(monitorValue.toObject().value("workspaces"));
