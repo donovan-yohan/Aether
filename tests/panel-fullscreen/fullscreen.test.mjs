@@ -7,8 +7,8 @@ const drawers = read('modules/drawers/ContentWindow.qml');
 const shortcuts = read('daemons/Shortcuts.qml');
 const hypr = read('services/Hypr.qml');
 
-function expression(source, name) {
-    const result = source.match(new RegExp(`^    readonly property bool ${name}: (.+)$`, 'm'));
+function expression(source, name, type = 'bool') {
+    const result = source.match(new RegExp(`^    readonly property ${type} ${name}: (.+)$`, 'm'));
     assert.ok(result, `Missing property: ${name}`);
     return result[1];
 }
@@ -124,6 +124,24 @@ test('Windows fullscreen follows the individual surface when its fallback worksp
     assert.deepEqual(os.drawers(physical), [false, false]);
     assert.deepEqual(os.drawers(peer), [true, true]);
     assert.equal(os.shortcut(), false);
+});
+
+test('Windows restores the persistent bar after local fullscreen while a peer stays fullscreen', () => {
+    const bar = read('modules/bar/BarWrapper.qml');
+    const visible = new Function('fullscreen', 'disabled', 'Config', `return ${expression(bar, 'shouldBeVisible')};`);
+    const zone = new Function('disabled', 'Config', 'contentWidth', `return ${expression(bar, 'exclusiveZone', 'int')};`);
+    const config = { bar: { persistent: true }, border: { thickness: 2 } };
+    const lg = display();
+    const hyte = display();
+    const game = trackedWindow(lg, lg.activeWorkspace);
+    const lamp = trackedWindow(hyte, lg.activeWorkspace, { workspaceFallback: true });
+    const os = windowsShell([game, lamp]);
+    os.focus(lg);
+    const state = monitor => [visible(os.drawers(monitor)[1], false, config), zone(false, config, 56)];
+    assert.deepEqual(state(lg), [false, 56]);
+    game.lastIpcObject = { ...game.lastIpcObject, visibleFullscreen: false };
+    assert.deepEqual(state(lg), [true, 56]);
+    assert.deepEqual(state(hyte), [false, 56]);
 });
 
 test('a tracked Windows HWND stops suppressing when its fullscreen surface is no longer visible', () => {
