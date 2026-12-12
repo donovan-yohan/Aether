@@ -221,6 +221,7 @@ RESERVE_PARK
 
 struct Move {
     hwnd: isize,
+    strip: bool,
     layout: Option<(core::Rect, bool)>,
     placement: Option<Ticket>,
 }
@@ -315,9 +316,9 @@ mod tests {
         NATIVE.lock().extend([(departing, (20, 30)), (staying, (60, 70))]);
         let target = (core::Rect(200, 300), false);
         let mut running = Animation { windows: true, placed: None, thumbnails: [departing, staying].into_iter()
-            .map(|hwnd| Move { hwnd, layout: Some(target), placement: Some(placement_lane::animate(hwnd)) }).collect() };
-        let command = WindowsCommand { windows: vec![Move { hwnd: departing, layout: None, placement: None },
-            Move { hwnd: staying, layout: Some(target), placement: Some(placement_lane::animate(staying)) }] };
+            .map(|hwnd| Move { hwnd, strip: false, layout: Some(target), placement: Some(placement_lane::animate(hwnd)) }).collect() };
+        let command = WindowsCommand { windows: vec![Move { hwnd: departing, strip: false, layout: None, placement: None },
+            Move { hwnd: staying, strip: false, layout: Some(target), placement: Some(placement_lane::animate(staying)) }] };
         assert!(running.accept_same_targets(&command));
         running.place();
         assert_eq!(NATIVE.lock().get(&staying), Some(&(200, 300)), "same target still places using fresh authority");

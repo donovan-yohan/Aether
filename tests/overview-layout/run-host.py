@@ -41,7 +41,8 @@ parts = {
     'KEY_ADMISSION': cut(binds, 'fn route_overview_layout(', 'fn inject_mask('),
     'KEY_HOOK': cut(binds, 'fn modifier_bit(', '/// Hyprland key name')
     + cut(binds, 'fn matching(', '/// a window bindm may drag'),
-    'LAYOUTS': cut(ws, '    pub(crate) fn layout_area(', '    pub fn update(&mut self)')
+    'LAYOUTS': cut(ws, '    pub(crate) fn layout_area(', '    fn animate_scroll(')
+    + item(ws, '    fn decorate_tile(')
     + cut(ws, '    pub(crate) fn layout_rule(', '    fn update_inner(')
     + cut(ws, '    pub(crate) fn effective_layout_options(', '    pub fn hide(')
     + cut(ws, '    fn constrain_arrangement_resize(', '    pub fn new_monocle_container('),

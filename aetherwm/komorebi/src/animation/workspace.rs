@@ -35,6 +35,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -444,6 +445,26 @@ const DOOR_SLACK: i32 = 48;
 
 fn rect_of(layout: &Rect) -> RECT {
     RECT { left: layout.left, top: layout.top, right: layout.left + layout.right, bottom: layout.top + layout.bottom }
+}
+
+fn strip_visit(mut start: RECT, end: RECT, residual: i32, area: Rect) -> Option<RECT> {
+    start.left += residual;
+    start.right += residual;
+    (start.left.min(end.left) < area.left + area.right && start.right.max(end.right) > area.left)
+        .then_some(start)
+}
+
+fn movement_frame(start: RECT, end: RECT, eased: f64) -> RECT {
+    #[allow(clippy::cast_possible_truncation)]
+    let lerp = |from: i32, to: i32| {
+        (f64::from(from) + f64::from(to - from) * eased).round() as i32
+    };
+    RECT {
+        left: lerp(start.left, end.left),
+        top: lerp(start.top, end.top),
+        right: lerp(start.right, end.right),
+        bottom: lerp(start.bottom, end.bottom),
+    }
 }
 
 fn overlaps(a: &RECT, b: &RECT) -> bool {
@@ -868,6 +889,56 @@ fn window_animations_enabled() -> bool {
             .unwrap_or_else(|| ANIMATION_ENABLED_GLOBAL.load(Ordering::SeqCst))
 }
 
+struct ScrollVisibility {
+    owner: (u32, u32),
+    hidden: bool,
+}
+
+lazy_static! {
+    static ref SCROLL_VISIBILITY: Mutex<HashMap<isize, Arc<ScrollVisibility>>> = Mutex::new(HashMap::new());
+}
+
+// Only bridge the interval between this strip's hide/restore and its lane
+// returning. A pending resize alone says nothing about who cloaked a window.
+pub(crate) fn scroll_visibility(hwnd: isize, hidden: bool, change: impl FnOnce()) {
+    let owner = WindowsApi::window_thread_process_id(hwnd);
+    change();
+    if owner.0 != 0 && owner.1 != 0 && crate::placement_lane::is_pending(hwnd) {
+        track_scroll_visibility(hwnd, ScrollVisibility { owner, hidden });
+    }
+}
+
+fn track_scroll_visibility(hwnd: isize, change: ScrollVisibility) {
+    let ticket = Arc::new(change);
+    SCROLL_VISIBILITY.lock().insert(hwnd, ticket.clone());
+    crate::placement_lane::after_pending(hwnd, move || {
+        let mut pending = SCROLL_VISIBILITY.lock();
+        if pending.get(&hwnd).is_some_and(|current| Arc::ptr_eq(current, &ticket)) {
+            pending.remove(&hwnd);
+        }
+    });
+}
+
+fn scroll_pending(hwnd: isize, hidden: bool) -> bool {
+    let Some(ticket) = SCROLL_VISIBILITY.lock().get(&hwnd).cloned() else { return false };
+    ticket.hidden == hidden && ticket.owner == WindowsApi::window_thread_process_id(hwnd)
+        && crate::HIDDEN_HWNDS.lock().contains(&hwnd) == hidden
+        && SCROLL_VISIBILITY.lock().get(&hwnd).is_some_and(|current| Arc::ptr_eq(current, &ticket))
+}
+
+// A parked tile still has WS_VISIBLE and no DWM cloak. Only its own active
+// park and native offscreen position can stand in for a settled cloak.
+fn overlay_hidden(hwnd: isize) -> Option<bool> {
+    let cloaked = WindowsApi::is_window_cloaked(hwnd).ok()?;
+    if scroll_pending(hwnd, !cloaked) {
+        return Some(!cloaked);
+    }
+    if !cloaked && crate::window::Window::from(hwnd).has_tile_park() {
+        return crate::park::is_physically_parked(hwnd).then_some(true);
+    }
+    Some(cloaked)
+}
+
 /// Called by a workspace instead of moving its windows to `moves` (window, layout rect, raise).
 /// Returns true when an overlay animation now covers the work area; the animation then places
 /// the windows itself. Returns false when the caller has to place the windows.
@@ -891,7 +962,7 @@ pub fn windows_moving(workspace: &Workspace, moves: &[(isize, Rect, bool)]) -> b
     let shown = |hwnd: isize| {
         WindowsApi::is_window(hwnd)
             && !WindowsApi::is_iconic(hwnd)
-            && !WindowsApi::is_window_cloaked(hwnd).unwrap_or(true)
+            && overlay_hidden(hwnd) == Some(false)
     };
 
     let wa = workspace.globals.work_area;
@@ -940,7 +1011,9 @@ pub fn windows_moving(workspace: &Workspace, moves: &[(isize, Rect, bool)]) -> b
     let windows = managed
         .iter()
         .map(|hwnd| (*hwnd, true))
-        .chain(unmanaged_windows(wa, &managed).into_iter().map(|hwnd| (hwnd, false)))
+        .chain(unmanaged_windows(wa, &managed).into_iter()
+            .filter(|&hwnd| !scroll_pending(hwnd, true))
+            .map(|hwnd| (hwnd, false)))
         .filter_map(|(hwnd, managed)| {
             let layout = moves
                 .iter()
@@ -950,6 +1023,7 @@ pub fn windows_moving(workspace: &Workspace, moves: &[(isize, Rect, bool)]) -> b
             Some(WindowMove {
                 hwnd,
                 frame: frame_rect(hwnd).or_else(|| raw_window_rect(hwnd))?,
+                strip_target: None,
                 layout,
                 placement: layout.map(|_| WindowsApi::animate_placement(hwnd)),
                 managed,
@@ -957,6 +1031,53 @@ pub fn windows_moving(workspace: &Workspace, moves: &[(isize, Rect, bool)]) -> b
         })
         .collect::<Vec<_>>();
 
+    tracing::info!("overlay: animating {} windows", moves.len());
+    queue_windows(workspace, hmonitor, windows)
+}
+
+/// A strip has a virtual position even for a cloaked column. Never submit
+/// those coordinates to the placement lane: they may be on another monitor.
+pub(crate) fn scroll_strip(workspace: &Workspace, strip: &[(isize, Rect, Rect, bool)]) -> bool {
+    if !window_animations_enabled() || crate::animation::movement_animations_suppressed()
+        || !matches!(*crate::HIDING_BEHAVIOUR.lock(), crate::core::HidingBehaviour::Cloak)
+        || !crate::com::cloak_available()
+    {
+        return false;
+    }
+    let wa = workspace.globals.work_area;
+    let hmonitor = WindowsApi::monitor_from_point(POINT {
+        x: wa.left + wa.right / 2,
+        y: wa.top + wa.bottom / 2,
+    });
+    if SWITCHING_MONITORS.lock().contains(&hmonitor) { return false; }
+
+    let mut windows = Vec::with_capacity(strip.len());
+    let mut managed = Vec::with_capacity(strip.len());
+    for &(hwnd, from, to, hidden) in strip {
+        // An inactive workspace can also be laid out. Never cover its active peer.
+        if !WindowsApi::is_window_visible(hwnd) || WindowsApi::is_iconic(hwnd)
+            || overlay_hidden(hwnd) != Some(hidden)
+        {
+            return false;
+        }
+        managed.push(hwnd);
+        windows.push(WindowMove {
+            hwnd, frame: rect_of(&from), strip_target: Some(rect_of(&to)),
+            layout: None, placement: None, managed: true,
+        });
+    }
+    // Include floating windows and other apps above the wallpaper without moving them.
+    windows.extend(unmanaged_windows(wa, &managed).into_iter().filter_map(|hwnd| {
+        Some(WindowMove {
+            hwnd, frame: frame_rect(hwnd).or_else(|| raw_window_rect(hwnd))?,
+            strip_target: None, layout: None, placement: None, managed: false,
+        })
+    }));
+    queue_windows(workspace, hmonitor, windows)
+}
+
+fn queue_windows(workspace: &Workspace, hmonitor: isize, windows: Vec<WindowMove>) -> bool {
+    let wa = workspace.globals.work_area;
     let focused = workspace
         .monocle_container
         .as_ref()
@@ -973,7 +1094,6 @@ pub fn windows_moving(workspace: &Workspace, moves: &[(isize, Rect, bool)]) -> b
         ack: ack_sender,
     });
 
-    tracing::info!("overlay: animating {} windows", moves.len());
     let Some(covered) = queue_overlay(hmonitor, job) else {
         return false;
     };
@@ -1116,6 +1236,8 @@ struct WindowMove {
     hwnd: isize,
     /// The visible frame before the move
     frame: RECT,
+    /// A visual endpoint, never a native placement.
+    strip_target: Option<RECT>,
     /// Where komorebi lays the window out, and whether it is raised, if it is being placed
     layout: Option<(Rect, bool)>,
     placement: Option<crate::windows_api::WindowPlacementAnimation>,
@@ -1131,6 +1253,16 @@ struct WindowsCommand {
     windows: Vec<WindowMove>,
     focused: Option<isize>,
     ack: Sender<()>,
+}
+
+impl WindowsCommand {
+    fn place_now(&self) {
+        for window in &self.windows {
+            if let (Some((layout, top)), Some(placement)) = (window.layout, &window.placement) {
+                let _ = WindowsApi::place_animation(window.hwnd, &layout, top, placement, false);
+            }
+        }
+    }
 }
 
 enum Job {
@@ -1157,6 +1289,7 @@ struct Thumbnail {
     /// with a minimum size really end up) after that.
     placed_from: RECT,
     target: Option<RECT>,
+    strip: bool,
     /// Window animations: where the real window still has to be placed (layout, raise)
     layout: Option<(Rect, bool)>,
     placement: Option<crate::windows_api::WindowPlacementAnimation>,
@@ -2358,6 +2491,7 @@ impl Animation {
                         current: start_rect,
                         placed_from: start_rect,
                         target: None,
+                        strip: false,
                         layout: None,
                         placement: None,
                         shadow: shadow_ids,
@@ -2483,10 +2617,20 @@ impl Animation {
             })
             .unwrap_or_default();
 
+        // Repeating a focus key retargets the entire strip from the last drawn
+        // camera, including columns which had not yet entered the old viewport.
+        let residual = previous.and_then(|p| p.thumbnails.iter().find_map(|t| {
+            if !t.strip { return None; }
+            let w = command.windows.iter().find(|w| w.hwnd == t.hwnd && w.strip_target.is_some())?;
+            (t.target == Some(w.frame)).then_some(t.current.left - w.frame.left)
+        })).unwrap_or_default();
         // Aether: a window being closed with a close animation is drawn by its snapshot, not live
         let mut hwnds = command
             .windows
             .iter()
+            .filter(|w| w.strip_target.is_none_or(|target| {
+                strip_visit(w.frame, target, residual, wa).is_some()
+            }))
             .map(|window| window.hwnd)
             .filter(|hwnd| !is_closing(*hwnd))
             .collect::<Vec<_>>();
@@ -2502,6 +2646,9 @@ impl Animation {
             hwnds
                 .iter()
                 .filter_map(|hwnd| {
+                    if command.windows.iter().any(|w| w.hwnd == *hwnd && w.strip_target.is_some()) {
+                        return None;
+                    }
                     let carried = previous
                         .and_then(|p| p.thumbnails.iter().find(|t| t.hwnd == *hwnd))
                         .and_then(|t| t.open);
@@ -2545,7 +2692,10 @@ impl Animation {
             if doors.is_some() {
                 open = None;
             }
-            let start_rect = doors.unwrap_or_else(|| previous
+            let start_rect = if let Some(target) = window.strip_target {
+                let Some(start) = strip_visit(window.frame, target, residual, wa) else { continue };
+                start
+            } else { doors.unwrap_or_else(|| previous
                 .and_then(|previous| previous.thumbnails.iter().find(|t| t.hwnd == hwnd))
                 .map(|thumbnail| thumbnail.current)
                 .or_else(|| {
@@ -2560,7 +2710,7 @@ impl Animation {
                     };
                     Some(style.at(target, area, 0.0).0)
                 })
-                .unwrap_or(window.frame));
+                .unwrap_or(window.frame)) };
 
             // unmanaged windows can be any shape, so they get no backdrop and no shadow
             let framed = window.managed && has_system_frame(hwnd);
@@ -2579,12 +2729,8 @@ impl Animation {
                     start_rect,
                     current: start_rect,
                     placed_from: window.frame,
-                    target: window.layout.map(|(layout, _)| RECT {
-                        left: layout.left,
-                        top: layout.top,
-                        right: layout.left + layout.right,
-                        bottom: layout.top + layout.bottom,
-                    }),
+                    target: window.strip_target.or_else(|| window.layout.map(|(layout, _)| rect_of(&layout))),
+                    strip: window.strip_target.is_some(),
                     layout: window.layout,
                     placement: window.placement.clone(),
                     shadow: shadow_ids,
@@ -2664,12 +2810,46 @@ impl Animation {
     /// Places the windows of this animation which `next` doesn't place itself
     fn place_unless_in(&mut self, next: &WindowsCommand) {
         for thumbnail in &mut self.thumbnails {
-            if next.windows.iter().any(|w| w.hwnd == thumbnail.hwnd && w.layout.is_some()) {
+            if next.windows.iter().any(|w| w.hwnd == thumbnail.hwnd && (w.layout.is_some() || w.strip_target.is_some())) {
                 thumbnail.layout = None;
             }
         }
 
         self.place();
+    }
+
+    // Scroll placements already ran under the overlay, so a foreground-driven
+    // relayout can repeat them even after the normal placement threshold.
+    fn refresh_strip(&mut self, command: &WindowsCommand) -> bool {
+        if self.work_area != command.work_area || !command.windows.iter().any(|w| w.layout.is_some()) {
+            return false;
+        }
+        let area = rect_of(&self.work_area);
+        for t in &self.thumbnails {
+            let layout = command.windows.iter().find(|w| w.hwnd == t.hwnd).and_then(|w| w.layout);
+            let expected = t.target.filter(|r| t.strip && r.left >= area.left && r.right <= area.right);
+            if layout.map(|(l, top)| (rect_of(&l), top)) != expected.map(|r| (r, false)) {
+                return false;
+            }
+        }
+        if command.windows.iter().any(|w| w.strip_target.is_some()
+            || !self.thumbnails.iter().any(|t| t.hwnd == w.hwnd)) {
+            return false;
+        }
+        self.focused[1] = command.focused;
+        command.place_now();
+        true
+    }
+
+    fn reuse_motion(&mut self, command: &WindowsCommand) -> bool {
+        if self.thumbnails.iter().any(|t| t.strip) {
+            return self.refresh_strip(command);
+        }
+        if command.windows.iter().any(|w| w.strip_target.is_some()) || !self.has_same_targets(command) {
+            return false;
+        }
+        self.focused[1] = command.focused;
+        true
     }
 
     /// Whether a new window command would only repeat the placements of this animation
@@ -2774,7 +2954,9 @@ impl Animation {
             };
             // incoming windows track their live position, so that the thumbnails always
             // land exactly where the real windows have been laid out
-            let rect = if thumbnail.incoming {
+            let rect = if self.thumbnails[idx].strip {
+                self.thumbnails[idx].target.unwrap_or(thumbnail.start_rect)
+            } else if thumbnail.incoming {
                 frame_rect(thumbnail.hwnd).unwrap_or(thumbnail.start_rect)
             } else {
                 thumbnail.start_rect
@@ -2793,10 +2975,6 @@ impl Animation {
                     Some(target) if rect == placed_from => target,
                     _ => rect,
                 };
-                #[allow(clippy::cast_possible_truncation)]
-                let lerp = |from: i32, to: i32| {
-                    (f64::from(from) + f64::from(to - from) * eased).round() as i32
-                };
                 if let Some((style, started)) = self.thumbnails[idx].open {
                     // Aether: an opening window grows in on its own clock towards where it is laid out
                     let t = (started.elapsed().as_secs_f64()
@@ -2809,12 +2987,7 @@ impl Animation {
                     open_opacity = Some(if t >= 1.0 { 1.0 } else { o });
                     r
                 } else {
-                    RECT {
-                        left: lerp(start.left, rect.left),
-                        top: lerp(start.top, rect.top),
-                        right: lerp(start.right, rect.right),
-                        bottom: lerp(start.bottom, rect.bottom),
-                    }
+                    movement_frame(start, rect, eased)
                 }
             } else {
                 rect
@@ -3067,6 +3240,7 @@ fn attach_ghosts(
                     Some(WindowMove {
                         hwnd,
                         frame: frame_rect(hwnd).or_else(|| raw_window_rect(hwnd))?,
+                        strip_target: None,
                         layout: None,
                         placement: None,
                         managed: false,
@@ -3259,11 +3433,12 @@ fn run(receiver: Receiver<Job>) {
             // layout updates which only repeat the targets of the running animation (eg. from
             // the focus events that follow a layout change) leave it running undisturbed
             if let (Job::Windows(command), Some(running)) = (&job, previous.as_mut())
-                && running.has_same_targets(command)
+                && running.reuse_motion(command)
             {
                 // Keep the clock, but use the command's placement authority,
                 // including no placement for a window leaving the move list.
                 for thumbnail in &mut running.thumbnails {
+                    if thumbnail.strip { continue; }
                     if let Some(window) = command
                         .windows
                         .iter()
@@ -3330,19 +3505,7 @@ fn run(receiver: Receiver<Job>) {
                 COVERED_MONITORS.lock().insert(hmonitor);
             } else if let Job::Windows(command) = &job {
                 // No overlay does not cancel the actual layout publication.
-                for window in &command.windows {
-                    if let (Some((layout, top)), Some(placement)) =
-                        (window.layout, &window.placement)
-                    {
-                        let _ = WindowsApi::place_animation(
-                            window.hwnd,
-                            &layout,
-                            top,
-                            placement,
-                            false,
-                        );
-                    }
-                }
+                command.place_now();
             } else if matches!(job, Job::Workspace(_)) {
                 let queued = QUEUED_OVERLAYS.lock();
                 if !queued.pending(hmonitor) {
@@ -3408,6 +3571,90 @@ fn run(receiver: Receiver<Job>) {
 #[cfg(test)]
 mod scheduling_tests {
     use super::*;
+
+    #[test]
+    fn strip_focus_retile_preserves_exit_before_and_after_placement() {
+        let area = Rect { left: 0, top: 0, right: 1000, bottom: 900 };
+        let tile = |i| Rect { left: i * 500, right: 500, ..area };
+        let started = Instant::now();
+        let thumbnails = (0..3).map(|i| {
+            let start = rect_of(&tile(i));
+            let target = rect_of(&tile(i - 1));
+            Thumbnail {
+                id: 0, hwnd: i as isize + 1, blur_patch: None, incoming: true,
+                start_rect: start, current: movement_frame(start, target, 0.65),
+                placed_from: start, target: Some(target), strip: true,
+                layout: None, placement: None, shadow: vec![], open: None,
+            }
+        }).collect();
+        let mut running = Animation {
+            overlay: 0, work_area: area, wallpaper: None, thumbnails, blur: None,
+            borders: vec![], border_geometry: (0, 0), forward: true, kind: Default::default(),
+            started, duration: Duration::from_millis(200), focused: [None, Some(3)],
+            windows: true, placed: None, shadow_from: 1.0, shadow_level: 1.0, ghosts: vec![],
+        };
+        let mut repeat = WindowsCommand {
+            hmonitor: 0, work_area: area, focused: Some(2), ack: crossbeam_channel::bounded(1).0,
+            windows: (0..2).map(|i| WindowMove {
+                hwnd: i as isize + 2, frame: rect_of(&tile(i)), strip_target: None,
+                layout: Some((tile(i), false)), placement: None, managed: true,
+            }).collect(),
+        };
+        for placed in [None, Some(started)] {
+            running.placed = placed;
+            assert!(running.reuse_motion(&repeat));
+            assert_eq!(running.focused[1], repeat.focused);
+            assert_eq!((running.started, running.placed), (started, placed));
+            assert_eq!(running.thumbnails[0].current.right, 175);
+            repeat.focused = Some(3);
+        }
+        repeat.windows[0].strip_target = Some(rect_of(&tile(1)));
+        assert!(!running.reuse_motion(&repeat));
+        repeat.windows[0].strip_target = None;
+        repeat.windows.pop();
+        assert!(!running.reuse_motion(&repeat));
+    }
+
+    #[test]
+    fn strip_visibility_marker_cannot_retire_a_later_reversal() {
+        let hwnd = -443322;
+        let release = crate::placement_lane::reserve(hwnd, true, || {});
+        let change = |hidden| ScrollVisibility { owner: (11, 12), hidden };
+        track_scroll_visibility(hwnd, change(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::placement_lane::after_pending(hwnd, move || {
+            let pending = SCROLL_VISIBILITY.lock();
+            tx.send(pending.get(&hwnd).map(|v| v.hidden)).unwrap();
+        });
+        track_scroll_visibility(hwnd, change(true));
+        let settled = crate::placement_lane::settled(hwnd);
+        release();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some(true));
+        settled.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!SCROLL_VISIBILITY.lock().contains_key(&hwnd));
+    }
+
+    #[test]
+    fn strip_keeps_both_edges_and_retargets_from_the_drawn_camera() {
+        let area = Rect { left: -1500, top: 60, right: 1500, bottom: 900 };
+        let tile = |i| RECT { left: -1500 + i * 500, right: -1000 + i * 500, top: 60, bottom: 960 };
+        let visit = |i, step, residual| strip_visit(tile(i), tile(i + step), residual, area);
+        // ABC -> BCD: both edge windows are half visible at the same time.
+        let mid = |i| movement_frame(visit(i, -1, 0).unwrap(), tile(i - 1), 0.5);
+        assert_eq!((mid(0).right, mid(3).left), (-1250, -250));
+        assert_eq!(mid(0).right, mid(1).left);
+        assert_eq!(mid(1).right, mid(2).left);
+        assert_eq!(mid(2).right, mid(3).left);
+        assert!(visit(4, -1, 0).is_none());
+        let residual = mid(1).left - tile(0).left;
+        for i in 0..4 {
+            // Continue to CDE or reverse immediately, without losing A.
+            assert_eq!(visit(i - 1, -1, residual), Some(mid(i)));
+            assert_eq!(visit(i - 1, 1, residual), Some(mid(i)));
+        }
+        assert_eq!(visit(3, -1, residual).unwrap().left, mid(3).right);
+        assert!(visit(3, 1, residual).is_none());
+    }
 
     #[test]
     fn peer_frames_progress_under_sustained_jobs() {
