@@ -1292,11 +1292,16 @@ void WinPanelWindow::setButtonHeld(bool held) {
 }
 
 void WinPanelWindow::onWindowScreenChanged() {
-	if (this->mEmbedParent == nullptr || this->mTrackedScreen == nullptr || this->screenRestorePending)
-	{
+	if (this->mEmbedParent == nullptr) {
+		// A native move can change the backing screen without changing the explicit
+		// target or its DPI. updateScreen() then keeps the same screen and skips layout.
+		if (this->mScreen != nullptr && this->window->screen() != this->mScreen) {
+			this->scheduleUpdateDimensions();
+		}
 		return;
 	}
 
+	if (this->mTrackedScreen == nullptr || this->screenRestorePending) return;
 	if (this->window->screen() == this->mTrackedScreen) return;
 	this->screenRestorePending = true;
 
