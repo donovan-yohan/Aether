@@ -27,6 +27,8 @@ struct WindowEvent {
 	DWORD event = 0;
 	HWND hwnd = nullptr;
 	DWORD time = 0;
+	quint64 destroyedRow = 0;
+	quint64 assignmentRevision = 0;
 };
 
 class TrackedWindow: public QObject {
@@ -106,6 +108,8 @@ private:
 
 	WindowTracker* tracker;
 	HWND mHwnd;
+	DWORD nativePid = 0, nativeThread = 0;
+	quint64 rowId = 0;
 	bool uwpFrame = false;
 
 	struct {
@@ -165,6 +169,7 @@ private:
 	Q_DISABLE_COPY_MOVE(WindowTracker);
 
 	struct Dirty {
+		quint64 destroyedRow = 0;
 		bool eligibility = false;
 		bool title = false;
 		bool state = false;
@@ -173,7 +178,7 @@ private:
 	};
 
 	void startEventThread();
-	void onEvent(DWORD event, HWND hwnd, DWORD time);
+	void onEvent(const WindowEvent& e);
 	void schedule();
 	void flush();
 
@@ -187,6 +192,7 @@ private:
 	void onScreensChanged();
 	void onDesktopsChanged();
 
+	quint64 nextRowId = 0;
 	QList<TrackedWindow*> mWindows;
 	QHash<HWND, TrackedWindow*> byHwnd;
 	TrackedWindow* mActive = nullptr;

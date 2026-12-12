@@ -652,7 +652,10 @@ GUID VirtualDesktops::windowDesktopId(HWND hwnd) const {
 }
 
 qsizetype VirtualDesktops::windowDesktopIndex(HWND hwnd) const {
-	if (this->ext) return this->extOf.value(hwnd, this->mCurrent);
+	if (this->ext) {
+		auto* window = this->komorebiWindow(hwnd);
+		return window ? window->desktop : this->mCurrent;
+	}
 	if (this->own) {
 		if (hwnd == nullptr) return -1;
 		if (this->ownPinned.contains(hwnd)) return -1;
@@ -677,7 +680,7 @@ qsizetype VirtualDesktops::windowDesktopIndex(HWND hwnd) const {
 }
 
 bool VirtualDesktops::isWindowOnCurrent(HWND hwnd) const {
-	if (this->ext) return this->extOf.value(hwnd, this->mCurrent) == this->mCurrent;
+	if (this->ext) return this->windowDesktopIndex(hwnd) == this->mCurrent;
 	if (this->own) {
 		auto index = this->windowDesktopIndex(hwnd);
 		if (index <= -2) return !this->mShownSpecial.isEmpty() && this->specialName(index) == this->mShownSpecial;
@@ -1320,7 +1323,8 @@ void VirtualDesktops::applyKomorebi(const QString& dir, const QString& whkd, boo
 			this->komorebiServer->deleteLater();
 			this->komorebiServer = nullptr;
 		}
-		this->extOf.clear();
+		this->komorebiSocket = nullptr;
+		this->setKomorebiWindows({});
 		this->refresh(true);
 		return;
 	}
@@ -1378,8 +1382,14 @@ void VirtualDesktops::applyKomorebi(const QString& dir, const QString& whkd, boo
 		QObject::connect(this->komorebiServer, &QLocalServer::newConnection, this, [this]() {
 			while (auto* socket = this->komorebiServer->nextPendingConnection()) {
 				this->komorebiRetry.stop();
+				if (this->komorebiSocket) {
+					this->komorebiSocket->deleteLater();
+					this->setKomorebiWindows({});
+				}
+				this->komorebiSocket = socket;
 				this->komorebiBuffer.clear();
 				QObject::connect(socket, &QLocalSocket::readyRead, this, [this, socket]() {
+					if (socket != this->komorebiSocket) return;
 					this->komorebiBuffer += socket->readAll();
 					qsizetype end = 0;
 					while ((end = this->komorebiBuffer.indexOf('\n')) != -1) {
@@ -1391,6 +1401,9 @@ void VirtualDesktops::applyKomorebi(const QString& dir, const QString& whkd, boo
 				// komorebi restarted (or stopped): subscribe again once it is back
 				QObject::connect(socket, &QLocalSocket::disconnected, this, [this, socket]() {
 					socket->deleteLater();
+					if (socket != this->komorebiSocket) return;
+					this->komorebiSocket = nullptr;
+					this->setKomorebiWindows({});
 					if (this->ext) this->komorebiRetry.start();
 				});
 			}
@@ -1411,6 +1424,59 @@ void VirtualDesktops::komorebiSubscribe() {
 	runKomorebic({"subscribe-pipe", KOMOREBI_PIPE});
 }
 
+const VirtualDesktops::KomorebiWindow* VirtualDesktops::komorebiWindow(HWND hwnd) const {
+	auto iter = this->extOf.constFind(hwnd);
+	if (iter == this->extOf.cend()) return nullptr;
+	DWORD pid = 0;
+	auto thread = GetWindowThreadProcessId(hwnd, &pid);
+	if (!thread || thread != iter->thread || pid != iter->pid) return nullptr;
+	return &iter.value();
+}
+
+quint64 VirtualDesktops::assignmentForDestroy(HWND hwnd, DWORD pid, DWORD thread) {
+	auto lock = std::lock_guard(this->assignmentMutex);
+	auto destroyed = DestroyedOwner {hwnd, pid, thread};
+	// The first assignment may still be in flight, with no published row to retire.
+	if (this->destroysDuringSnapshot) this->destroysDuringSnapshot->append(destroyed);
+	auto iter = this->extOf.constFind(hwnd);
+	if (iter == this->extOf.cend() || !destroyed.matches(*iter)) return 0;
+	return this->assignmentRevision;
+}
+
+bool VirtualDesktops::noteWindowDestroyed(HWND hwnd, quint64 revision) {
+	auto lock = std::lock_guard(this->assignmentMutex);
+	return revision && revision == this->assignmentRevision && this->extOf.remove(hwnd);
+}
+
+void VirtualDesktops::setKomorebiWindows(QHash<HWND, KomorebiWindow> windows, bool listChanged) {
+	QHash<HWND, KomorebiWindow> previous;
+	{
+		auto lock = std::lock_guard(this->assignmentMutex);
+		if (this->destroysDuringSnapshot) {
+			for (const auto& destroyed: *this->destroysDuringSnapshot) {
+				auto iter = windows.find(destroyed.hwnd);
+				if (iter != windows.end() && destroyed.matches(*iter)) windows.erase(iter);
+			}
+			this->destroysDuringSnapshot.reset();
+		}
+		// Even an identical full snapshot can reassign a recycled HWND before the queue drains.
+		++this->assignmentRevision;
+		previous = std::exchange(this->extOf, std::move(windows));
+	}
+	if (previous == this->extOf) {
+		if (listChanged) emit this->desktopsChanged();
+		return;
+	}
+	for (auto iter = previous.cbegin(); iter != previous.cend(); ++iter) {
+		if (!this->extOf.contains(iter.key())) emit this->komorebiWindowChanged(iter.key(), false);
+	}
+	for (auto iter = this->extOf.cbegin(); iter != this->extOf.cend(); ++iter) {
+		auto old = previous.constFind(iter.key());
+		if (old == previous.cend() || *old != *iter) emit this->komorebiWindowChanged(iter.key(), true);
+	}
+	emit this->desktopsChanged();
+}
+
 void VirtualDesktops::komorebiState(const QByteArray& json) {
 	auto doc = QJsonDocument::fromJson(json);
 	auto state = doc.object().value("state").toObject();
@@ -1419,23 +1485,39 @@ void VirtualDesktops::komorebiState(const QByteArray& json) {
 	auto monitorsRing = state.value("monitors").toObject();
 	auto monitors = monitorsRing.value("elements").toArray();
 	auto focusedMonitor = monitorsRing.value("focused").toInt();
-	if (monitors.isEmpty()) return;
+	if (monitors.isEmpty()) {
+		if (monitorsRing.value("elements").isArray()) this->setKomorebiWindows({});
+		return;
+	}
 
-	QHash<HWND, qsizetype> map;
+	// Don't hold the hook's mutex through Win32 calls or signal delivery. Only
+	// destroys observed during this sample can veto its publication.
+	{
+		auto lock = std::lock_guard(this->assignmentMutex);
+		this->destroysDuringSnapshot.emplace();
+	}
+	QHash<HWND, KomorebiWindow> map;
 	for (const auto& monitorValue: monitors) {
 		auto workspaces = elementsOf(monitorValue.toObject().value("workspaces"));
 		for (qsizetype i = 0; i < workspaces.size(); i++) {
 			auto ws = workspaces.at(i).toObject();
 			auto add = [&map, i](const QJsonArray& windows) {
 				for (const auto& w: windows) {
-					auto hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(w.toObject().value("hwnd").toInteger())); // NOLINT
-					map.insert(hwnd, i);
+					auto window = w.toObject();
+					auto hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(window.value("hwnd").toInteger())); // NOLINT
+					if (!hwnd) continue;
+					// The pipe carries exe/class but no pid. Bind this snapshot to the native owner too.
+					DWORD pid = 0;
+					auto thread = GetWindowThreadProcessId(hwnd, &pid);
+					if (!thread || !pid) continue;
+					map.insert(hwnd, {i, pid, thread, window.value("exe").toString(), window.value("class").toString()});
 				}
 			};
 			for (const auto& container: elementsOf(ws.value("containers"))) {
 				add(elementsOf(container.toObject().value("windows")));
 			}
 			add(elementsOf(ws.value("floating_windows")));
+			if (ws.value("maximized_window").isObject()) add({ws.value("maximized_window")});
 			auto monocle = ws.value("monocle_container");
 			if (monocle.isObject()) add(elementsOf(monocle.toObject().value("windows")));
 		}
@@ -1454,15 +1536,13 @@ void VirtualDesktops::komorebiState(const QByteArray& json) {
 
 	auto listChanged = list.size() != this->mDesktops.size();
 	for (qsizetype i = 0; !listChanged && i < list.size(); i++) listChanged = list[i].name != this->mDesktops[i].name;
-	auto mapChanged = map != this->extOf;
 	auto currentChanged = current != this->mCurrent;
 
 	this->mDesktops = list;
-	this->extOf = map;
 	this->mCurrent = current;
 	this->mCurrentId = ownGuid(current);
 
-	if (listChanged || mapChanged) emit this->desktopsChanged();
+	this->setKomorebiWindows(std::move(map), listChanged);
 	if (currentChanged) emit this->currentChanged();
 }
 

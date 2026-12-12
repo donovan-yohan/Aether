@@ -3,7 +3,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -51,11 +51,16 @@ constexpr UINT WM_QS_WINEVENTS = WM_APP + 1;
 constexpr int MOVING_FLUSH_MS = 50;
 constexpr int SWEEP_INTERVAL_MS = 10000;
 
-std::mutex gEventMutex;                       // NOLINT
-std::vector<WindowEvent> gEvents;             // NOLINT
-std::unordered_set<HWND> gTracked;            // NOLINT
-std::atomic<bool> gEventWakePending = false;  // NOLINT
-std::atomic<HWND> gEventTarget = nullptr;     // NOLINT
+struct TrackedOwner {
+	quint64 rowId;
+	DWORD pid, thread;
+};
+
+std::mutex gEventMutex;                         // NOLINT
+std::vector<WindowEvent> gEvents;               // NOLINT
+std::unordered_map<HWND, TrackedOwner> gTracked; // NOLINT
+std::atomic<bool> gEventWakePending = false;    // NOLINT
+std::atomic<HWND> gEventTarget = nullptr;       // NOLINT
 
 bool onlyForTracked(DWORD event) {
 	switch (event) {
@@ -80,7 +85,7 @@ void CALLBACK queueEvent(
     HWND hwnd,
     LONG idObject,
     LONG idChild,
-    DWORD /*eventThread*/,
+    DWORD eventThread,
     DWORD eventTime
 ) {
 	if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || hwnd == nullptr) return;
@@ -93,15 +98,28 @@ void CALLBACK queueEvent(
 	{
 		auto lock = std::lock_guard(gEventMutex);
 
-		if (!gTracked.contains(hwnd)) {
+		auto queued = WindowEvent {.event = event, .hwnd = hwnd, .time = eventTime};
+		auto tracked = gTracked.find(hwnd);
+		if (event == EVENT_OBJECT_DESTROY) {
+			// The HWND may already be invalid or reused. Capture the row and assignment independently.
+			DWORD pid = 0;
+			if (tracked != gTracked.end() && (!eventThread || tracked->second.thread == eventThread)) {
+				queued.destroyedRow = tracked->second.rowId;
+				pid = tracked->second.pid;
+				eventThread = tracked->second.thread;
+			}
+			queued.assignmentRevision = VirtualDesktops::instance()->assignmentForDestroy(hwnd, pid, eventThread);
+			if (!queued.destroyedRow && !queued.assignmentRevision) return;
+		} else if (tracked == gTracked.end()) {
 			if (trackedOnly) return;
 
 			auto announces = event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_NAMECHANGE;
 			if (announces && !mayBecomeTracked(hwnd)) return;
 		}
 
-		if (!gEvents.empty() && gEvents.back().event == event && gEvents.back().hwnd == hwnd) return;
-		gEvents.push_back({.event = event, .hwnd = hwnd, .time = eventTime});
+		if (event != EVENT_OBJECT_DESTROY && !gEvents.empty() && gEvents.back().event == event
+		    && gEvents.back().hwnd == hwnd) return;
+		gEvents.push_back(queued);
 	}
 
 	if (!gEventWakePending.exchange(true)) {
@@ -248,7 +266,8 @@ TrackedWindow* TrackedWindow::owner() const {
 
 void TrackedWindow::refreshIdentity() {
 	DWORD pid = 0;
-	GetWindowThreadProcessId(this->mHwnd, &pid);
+	this->nativeThread = GetWindowThreadProcessId(this->mHwnd, &pid);
+	this->nativePid = pid;
 
 	this->uwpFrame = windowClass(this->mHwnd) == QString::fromWCharArray(UWP_FRAME_CLASS);
 
@@ -518,6 +537,13 @@ WindowTracker::WindowTracker() {
 	    &WindowTracker::onDesktopsChanged
 	);
 
+	QObject::connect(this->mDesktops, &VirtualDesktops::komorebiWindowChanged, this, [this](HWND hwnd, bool assigned) {
+		// A cloak can arrive before the first assignment, or outlive the last one.
+		if (this->byHwnd.contains(hwnd)) this->dirty[hwnd].eligibility = true;
+		else if (assigned) this->candidates.insert(hwnd);
+		this->schedule();
+	});
+
 	QObject::connect(this->mDesktops, &VirtualDesktops::currentChanged, this, [this]() {
 		for (auto* window: this->mWindows) {
 			if (isShown(window->hwnd())) window->refreshDesktop(false);
@@ -576,14 +602,15 @@ void WindowTracker::drainEvents() {
 		events.swap(gEvents);
 	}
 
-	for (const auto& e: events) this->onEvent(e.event, e.hwnd, e.time);
+	for (const auto& e: events) this->onEvent(e);
 
 	events.clear();
 	this->spareEvents = std::move(events);
 }
 
-void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time) {
-	auto tracked = this->byHwnd.contains(hwnd);
+void WindowTracker::onEvent(const WindowEvent& e) {
+	const auto& [event, hwnd, time, destroyedRow, assignmentRevision] = e;
+	auto* tracked = this->byHwnd.value(hwnd);
 
 	switch (event) {
 	case EVENT_SYSTEM_FOREGROUND:
@@ -600,7 +627,13 @@ void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time) {
 			return;
 		}
 		break;
-	case EVENT_OBJECT_DESTROY:
+	case EVENT_OBJECT_DESTROY: {
+		auto retired = assignmentRevision && this->mDesktops->noteWindowDestroyed(hwnd, assignmentRevision);
+		if (tracked && tracked->rowId == destroyedRow) {
+			if (this->mDesktops->komorebiMode()) this->dirty[hwnd].destroyedRow = destroyedRow;
+		} else if (!retired) return;
+		[[fallthrough]];
+	}
 	case EVENT_OBJECT_HIDE:
 		if (!tracked) return;
 		this->dirty[hwnd].eligibility = true;
@@ -644,10 +677,10 @@ void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time) {
 
 		if (event == EVENT_SYSTEM_MOVESIZESTART) {
 			this->moving.insert(hwnd);
-			emit this->moveSizeStarted(this->byHwnd.value(hwnd));
+			emit this->moveSizeStarted(tracked);
 		} else {
 			this->moving.remove(hwnd);
-			emit this->moveSizeEnded(this->byHwnd.value(hwnd));
+			emit this->moveSizeEnded(tracked);
 		}
 		break;
 	default: return;
@@ -657,8 +690,8 @@ void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time) {
 }
 
 void WindowTracker::noteMoveSize(HWND hwnd, bool started) {
-	auto event = started ? EVENT_SYSTEM_MOVESIZESTART : EVENT_SYSTEM_MOVESIZEEND;
-	this->onEvent(event, hwnd, GetTickCount());
+	DWORD event = started ? EVENT_SYSTEM_MOVESIZESTART : EVENT_SYSTEM_MOVESIZEEND;
+	this->onEvent({.event = event, .hwnd = hwnd, .time = GetTickCount()});
 }
 
 void WindowTracker::schedule() {
@@ -684,6 +717,19 @@ void WindowTracker::flush() {
 		if (window == nullptr) continue;
 
 		const auto& d = iter.value();
+
+		if (d.eligibility && this->mDesktops->komorebiMode()) {
+			DWORD pid = 0;
+			auto thread = GetWindowThreadProcessId(iter.key(), &pid);
+			if (d.destroyedRow == window->rowId || thread != window->nativeThread || pid != window->nativePid) {
+				this->removeWindow(window);
+				if (this->isEligible(iter.key())) {
+					this->addWindow(iter.key());
+					if (iter.key() == GetForegroundWindow()) this->foregroundDirty = true;
+				}
+				continue;
+			}
+		}
 
 		if (d.eligibility && !this->isEligible(iter.key())) {
 			this->removeWindow(window);
@@ -752,9 +798,22 @@ bool WindowTracker::isEligible(HWND hwnd) const {
 	DWORD cloaked = 0;
 	DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
 
-	if (cloaked != 0 && this->mDesktops->isWindowOnCurrent(hwnd)) return false;
+	if (!cloaked) return true;
+	if (!this->mDesktops->komorebiMode()) return !this->mDesktops->isWindowOnCurrent(hwnd);
 
-	return true;
+	// AetherWM uses the shell cloak. Its monitor-local slot may equal the focused
+	// index even while hidden, and the focus notification can lag the cloak.
+	auto* window = this->mDesktops->komorebiWindow(hwnd);
+	if (!window || window->exe.isEmpty()) return false;
+	wchar_t cls[512] {};
+	auto length = RealGetWindowClassW(hwnd, cls, 512);
+	if (!length || window->cls != QString::fromWCharArray(cls, length)) return false;
+	auto* process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, window->pid);
+	if (!process) return false;
+	auto exe = QFileInfo(processImagePath(process)).fileName();
+	CloseHandle(process);
+	if (exe.compare(window->exe, Qt::CaseInsensitive) != 0) return false;
+	return cloaked == DWM_CLOAKED_SHELL || !this->mDesktops->isWindowOnCurrent(hwnd);
 }
 
 void WindowTracker::addWindow(HWND hwnd) {
@@ -772,7 +831,8 @@ void WindowTracker::addWindow(HWND hwnd) {
 
 	{
 		auto lock = std::lock_guard(gEventMutex);
-		gTracked.insert(hwnd);
+		window->rowId = ++this->nextRowId;
+		gTracked.emplace(hwnd, TrackedOwner {window->rowId, window->nativePid, window->nativeThread});
 	}
 
 	qCDebug(logTracker) << "Tracking" << window->addressHex() << window->appId() << window->title();
