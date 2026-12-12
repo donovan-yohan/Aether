@@ -1433,18 +1433,30 @@ const VirtualDesktops::KomorebiWindow* VirtualDesktops::komorebiWindow(HWND hwnd
 	return &iter.value();
 }
 
-void VirtualDesktops::noteWindowDestroyed(HWND hwnd, DWORD pid, DWORD thread) {
-	// A queued destroy can trail the next owner's assignment.
+quint64 VirtualDesktops::assignmentForDestroy(HWND hwnd, DWORD pid, DWORD thread) const {
+	auto lock = std::lock_guard(this->assignmentMutex);
 	auto iter = this->extOf.constFind(hwnd);
-	if (iter != this->extOf.cend() && iter->pid == pid && iter->thread == thread) this->extOf.erase(iter);
+	if (iter == this->extOf.cend() || (pid && iter->pid != pid) || (thread && iter->thread != thread)) return 0;
+	return this->assignmentRevision;
+}
+
+bool VirtualDesktops::noteWindowDestroyed(HWND hwnd, quint64 revision) {
+	auto lock = std::lock_guard(this->assignmentMutex);
+	return revision && revision == this->assignmentRevision && this->extOf.remove(hwnd);
 }
 
 void VirtualDesktops::setKomorebiWindows(QHash<HWND, KomorebiWindow> windows, bool listChanged) {
-	if (windows == this->extOf) {
+	QHash<HWND, KomorebiWindow> previous;
+	{
+		auto lock = std::lock_guard(this->assignmentMutex);
+		// Even an identical full snapshot can reassign a recycled HWND before the queue drains.
+		++this->assignmentRevision;
+		previous = std::exchange(this->extOf, std::move(windows));
+	}
+	if (previous == this->extOf) {
 		if (listChanged) emit this->desktopsChanged();
 		return;
 	}
-	auto previous = std::exchange(this->extOf, std::move(windows));
 	for (auto iter = previous.cbegin(); iter != previous.cend(); ++iter) {
 		if (!this->extOf.contains(iter.key())) emit this->komorebiWindowChanged(iter.key(), false);
 	}

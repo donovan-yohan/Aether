@@ -5,12 +5,18 @@
 #include <QtNetwork/QLocalServer>
 #include <QtNetwork/QLocalSocket>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 using ULONGLONG = quint64;
 using DWORD = quint32;
 using HWND = void*;
 using HANDLE = void*;
+using HWINEVENTHOOK = void*;
+using LONG = int;
+constexpr LONG OBJID_WINDOW = 0, CHILDID_SELF = 0;
+constexpr unsigned WM_QS_WINEVENTS = 1;
+void PostMessageW(HWND, unsigned, int, int) { qFatal("unexpected native wake"); }
 using HMONITOR = void*;
 using HMODULE = void*;
 using WORD = quint16;
@@ -56,9 +62,13 @@ int GetWindowTextLengthW(HWND h) { return native[h].titled ? 6 : 0; }
 int GetWindowTextW(HWND, wchar_t* buf, int) { return QString("Hermes").toWCharArray(buf); }
 int GetClassNameW(HWND h, wchar_t* buf, int) { return native[h].cls.toWCharArray(buf); }
 int RealGetWindowClassW(HWND h, wchar_t* buf, int n) { return GetClassNameW(h, buf, n); }
-DWORD GetWindowThreadProcessId(HWND h, DWORD* pid) { *pid = native.value(h).pid; return native.value(h).thread; }
+DWORD GetWindowThreadProcessId(HWND h, DWORD* pid) {
+    *pid = IsWindow(h) ? native.value(h).pid : 0;
+    return IsWindow(h) ? native.value(h).thread : 0;
+}
 int DwmGetWindowAttribute(HWND h, int, DWORD* value, int) { *value = native[h].cloak; return 0; }
 HWND GetForegroundWindow() { return foreground; }
+DWORD GetTickCount() { return 0; }
 HANDLE OpenProcess(int, int, DWORD pid) { return reinterpret_cast<HANDLE>(quintptr(pid)); }
 void CloseHandle(HANDLE) {}
 bool QueryFullProcessImageNameW(HANDLE, int, wchar_t* buf, DWORD* n) {
@@ -121,7 +131,11 @@ int main(int argc, char** argv) {
     auto b = reinterpret_cast<HWND>(0x11000);
     auto c = reinterpret_cast<HWND>(0x12000);
     native[a] = native[b] = native[c] = {};
-    auto event = [&](HWND h, DWORD e) { tracker.onEvent(e, h, 0); app.processEvents(); };
+    auto enqueue = [](HWND h, DWORD e, DWORD thread) {
+        queueEvent(nullptr, e, h, OBJID_WINDOW, CHILDID_SELF, thread, 0);
+    };
+    auto dispatch = [&] { tracker.drainEvents(); app.processEvents(); };
+    auto event = [&](HWND h, DWORD e) { enqueue(h, e, native.value(h).thread); dispatch(); };
     auto packet = [&](QJsonObject ws, int focus = 4, bool peer = false, int slot = 4) {
         QJsonArray slotsOnMonitor{QJsonObject{}, QJsonObject{}, QJsonObject{}, tiled(member(a)), QJsonObject{}};
         slotsOnMonitor[slot] = ws;
@@ -207,7 +221,8 @@ int main(int argc, char** argv) {
     state(tile);
     event(b, EVENT_OBJECT_CLOAKED);
     auto* beforeDestroy = row();
-    tracker.onEvent(EVENT_OBJECT_DESTROY, b, 0);
+    enqueue(b, EVENT_OBJECT_DESTROY, native[b].thread);
+    tracker.drainEvents();
     state(tile);
     check(row() && row() != beforeDestroy, "coalesced destroy and fresh assignment replace same-owner row");
     auto* replaced = row();
@@ -215,13 +230,68 @@ int main(int argc, char** argv) {
     state(tile);
     check(replaced && row() && row() != replaced && row()->pid() == native[b].pid, "owner refresh replaces old row");
     // A newer assignment may already have arrived before the previous owner's queued destroy.
-    native[b].thread++;
+    auto previousThread = native[b].thread++;
     vd->komorebiState(packet(tile));
-    event(b, EVENT_OBJECT_DESTROY);
+    enqueue(b, EVENT_OBJECT_DESTROY, previousThread);
+    dispatch();
     check(row(), "old destroy cannot cancel a different assigned native owner");
     vd->komorebiState(R"({"state":{"monitors":{"elements":[]}}})");
     app.processEvents();
     check(!row(), "empty monitor set clears membership");
+
+    native[b] = {};
+    foreground = b;
+    enqueue(b, EVENT_SYSTEM_FOREGROUND, native[b].thread);
+    dispatch();
+    auto* active = row();
+    check(active && tracker.activeWindow() == active && active->activated(), "foreground before replacement");
+    native[b].pid++;
+    enqueue(b, EVENT_OBJECT_SHOW, native[b].thread);
+    dispatch();
+    check(row() && row() != active && row()->pid() == native[b].pid && tracker.activeWindow() == row()
+          && row()->activated(), "foreground replacement stays active without another foreground event");
+    foreground = a;
+    state(tile);
+    check(row(), "assigned before app cloak");
+    native[b].cloak = 1;
+    event(b, EVENT_OBJECT_CLOAKED);
+    check(!row() && vd->komorebiWindow(b), "app cloak drops row but retains current assignment");
+    auto owner = native.take(b);
+    enqueue(b, EVENT_OBJECT_LOCATIONCHANGE, owner.thread);
+    enqueue(b, EVENT_OBJECT_HIDE, owner.thread);
+    enqueue(c, EVENT_OBJECT_DESTROY, native[c].thread);
+    enqueue(b, EVENT_OBJECT_DESTROY, owner.thread + 1);
+    check(gEvents.empty() && !gEventWakePending, "untracked noise must not wake the tracker");
+    enqueue(b, EVENT_OBJECT_DESTROY, owner.thread);
+    native[b] = owner;
+    native[b].cloak = DWM_CLOAKED_SHELL;
+    event(b, EVENT_OBJECT_CLOAKED);
+    check(!row() && !vd->komorebiWindow(b), "untracked destroy prevents same-owner shell cloak inheritance");
+
+    state(tile);
+    check(row(), "fresh assignment after untracked destroy");
+    native[b].cloak = 1;
+    event(b, EVENT_OBJECT_CLOAKED);
+    check(!row() && vd->komorebiWindow(b), "untracked before queued destroy");
+    enqueue(b, EVENT_OBJECT_DESTROY, owner.thread);
+    state({});
+    native[b].cloak = DWM_CLOAKED_SHELL;
+    state(tile);
+    auto* successor = row();
+    dispatch();
+    check(successor && row() == successor && vd->komorebiWindow(b), "old destroy cannot retire re-assigned row");
+    enqueue(b, EVENT_OBJECT_DESTROY, owner.thread);
+    vd->komorebiState(packet(tile));
+    dispatch();
+    check(row() && row() != successor && vd->komorebiWindow(b), "new same-owner snapshot survives queued destroy");
+    state(tile);
+    check(row(), "assigned before consecutive destroys");
+    enqueue(b, EVENT_OBJECT_DESTROY, owner.thread);
+    vd->komorebiState(packet(tile));
+    enqueue(b, EVENT_OBJECT_DESTROY, owner.thread);
+    dispatch();
+    check(!row() && !vd->komorebiWindow(b), "adjacent destroys must not merge across assignments");
+    state({});
 
     QTemporaryDir dir;
     vd->komorebiServer = new QLocalServer(vd);

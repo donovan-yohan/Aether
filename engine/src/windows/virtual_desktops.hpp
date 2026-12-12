@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 
 #include <qt_windows.h>
 #include <functional>
@@ -106,7 +107,9 @@ public:
 		bool operator==(const KomorebiWindow&) const = default;
 	};
 	[[nodiscard]] const KomorebiWindow* komorebiWindow(HWND hwnd) const;
-	void noteWindowDestroyed(HWND hwnd, DWORD pid, DWORD thread);
+	// The WinEvent thread can only capture a revision, never a pointer into the GUI's map.
+	[[nodiscard]] quint64 assignmentForDestroy(HWND hwnd, DWORD pid, DWORD thread) const;
+	bool noteWindowDestroyed(HWND hwnd, quint64 revision);
 
 	static QString guidToString(const GUID& guid);
 
@@ -189,6 +192,8 @@ private:
 	QTimer komorebiRetry;
 	QByteArray komorebiBuffer;
 	QLocalSocket* komorebiSocket = nullptr;
+	mutable std::mutex assignmentMutex;
+	quint64 assignmentRevision = 0;
 	QHash<HWND, KomorebiWindow> extOf;
 	void setKomorebiWindows(QHash<HWND, KomorebiWindow> windows, bool listChanged = false);
 

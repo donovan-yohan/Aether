@@ -39,7 +39,7 @@ parts = [
     'void VirtualDesktops::komorebiSubscribe() {\n' + span(vd, 'QObject::connect(this->komorebiServer,',
         'this->komorebiRetry.setInterval(') + '}',
     span(vd, 'void VirtualDesktops::komorebiSubscribe(', 'QString VirtualDesktops::specialName(').split('\n}\n', 1)[1],
-    span(wt, 'constexpr int MOVING_FLUSH_MS', 'bool onlyForTracked('),
+    span(wt, 'constexpr int MOVING_FLUSH_MS', 'void eventThreadMain('),
     span(wt, 'constexpr const wchar_t* UWP_FRAME_CLASS', 'QString appUserModelIdOf(HWND'),
     span(wt, 'QString processImagePath(', 'bool covers('),
     span(wt, 'bool isShown(', '} // namespace'),
@@ -47,8 +47,7 @@ parts = [
     span(wt, 'void TrackedWindow::refreshIdentity(', 'void TrackedWindow::refreshState('),
     span(wt, 'void TrackedWindow::refreshDesktop(', 'void TrackedWindow::activate('),
     span(wt, 'WindowTracker::WindowTracker()', 'void WindowTracker::startEventThread('),
-    span(wt, 'void WindowTracker::onEvent(', 'void WindowTracker::noteMoveSize('),
-    span(wt, 'void WindowTracker::schedule()', 'void WindowTracker::rescan('),
+    span(wt, 'void WindowTracker::drainEvents()', 'void WindowTracker::rescan('),
     span(wt, 'void WindowTracker::onDesktopsChanged()', '} // namespace'),
 ]
 lib = qt('QT_INSTALL_LIBS')
