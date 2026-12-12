@@ -158,8 +158,10 @@ pub fn translate(dispatcher: &str, arg: &str) -> Action {
         "togglefloating" | "setfloating" | "settiled" => wm(SocketMessage::ToggleFloat),
         // fullscreen 0 = real fullscreen, 1 = maximize (keeps gaps and bars), 2 = fullscreen state only
         "fullscreen" => match arg {
+            "" | "0" => wm(SocketMessage::ToggleMaximize),
             "1" => wm(SocketMessage::ToggleMonocle),
-            _ => wm(SocketMessage::ToggleMaximize),
+            "2" => Action::Nothing,
+            _ => Action::Unsupported(format!("fullscreen {arg}")),
         },
         "fullscreenstate" => wm(SocketMessage::ToggleMaximize),
         "movefocus" => direction(arg).map_or_else(|| Action::Unsupported(format!("movefocus {arg}")), |d| wm(SocketMessage::FocusWindow(d))),
@@ -272,6 +274,8 @@ mod tests {
         assert_eq!(translate("togglefloating", ""), wm(vec![SocketMessage::ToggleFloat]));
         assert_eq!(translate("fullscreen", "1"), wm(vec![SocketMessage::ToggleMonocle]));
         assert_eq!(translate("fullscreen", "0"), wm(vec![SocketMessage::ToggleMaximize]));
+        assert_eq!(translate("fullscreen", "2"), Action::Nothing);
+        assert!(matches!(translate("fullscreen", "nonsense"), Action::Unsupported(_)));
         assert_eq!(translate("movefocus", "l"), wm(vec![SocketMessage::FocusWindow(OperationDirection::Left)]));
         assert_eq!(translate("swapwindow", "d"), wm(vec![SocketMessage::MoveWindow(OperationDirection::Down)]));
         assert_eq!(

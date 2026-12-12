@@ -914,7 +914,11 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
                     }
                 } else {
-                    queue(bind);
+                    // As with wheel binds, run every ordinary action in order.
+                    // A drag still has to own the press from the first match.
+                    for action in binds.iter().filter(|b| !b.flags.mouse) {
+                        queue(action);
+                    }
                 }
                 EATEN_BUTTONS.fetch_or(1 << button, Ordering::SeqCst);
                 if mods & (SUPER | ALT) != 0 {

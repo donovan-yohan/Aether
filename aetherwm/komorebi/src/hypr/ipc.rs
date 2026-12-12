@@ -562,6 +562,38 @@ pub fn socket_dir() -> String {
     dir
 }
 
+// A pipe name is text. Resolve only the runtime prefix, never the instance
+// signature: shortening a long signature can route a different session here.
+#[cfg(windows)]
+fn runtime_aliases(dir: &str) -> Vec<String> {
+    use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let Some((runtime, signature)) = dir.split_once("/hypr/") else { return vec![] };
+    let wide: Vec<u16> = runtime.replace('/', "\\").encode_utf16().chain(Some(0)).collect();
+    let mut aliases: Vec<String> = Vec::new();
+    for long in [true, false] {
+        let mut buf = [0u16; 1024];
+        let n = unsafe {
+            if long {
+                GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf))
+            } else {
+                GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf))
+            }
+        } as usize;
+        if n == 0 || n >= buf.len() {
+            continue;
+        }
+        if let Ok(path) = String::from_utf16(&buf[..n]) {
+            let alias = format!("{}/hypr/{signature}", path.replace('\\', "/"));
+            if !dir.eq_ignore_ascii_case(&alias) && !aliases.iter().any(|s| s.eq_ignore_ascii_case(&alias)) {
+                aliases.push(alias);
+            }
+        }
+    }
+    aliases
+}
+
 fn pipe_name(path: &str) -> Vec<u16> {
     format!(r"\\.\pipe\{path}").encode_utf16().chain(Some(0)).collect()
 }
@@ -789,9 +821,16 @@ pub(super) fn start_with_reader(wm: Arc<Mutex<WindowManager>>, start_reader: imp
     // Observe staged window opens before serving commands that can enqueue more.
     start_reader(wm);
     let dir = socket_dir();
-    tracing::info!("hypr ipc: listening on {dir}/.socket.sock and .socket2.sock (named pipes)");
-    serve(pipe_name(&format!("{dir}/.socket.sock")), on_request_client);
-    serve(pipe_name(&format!("{dir}/.socket2.sock")), on_event_client);
+    let listen = |dir: &str| {
+        tracing::info!("hypr ipc: listening on {dir}/.socket.sock and .socket2.sock (named pipes)");
+        serve(pipe_name(&format!("{dir}/.socket.sock")), on_request_client);
+        serve(pipe_name(&format!("{dir}/.socket2.sock")), on_event_client);
+    };
+    listen(&dir);
+    #[cfg(windows)]
+    for alias in runtime_aliases(&dir) {
+        listen(&alias);
+    }
 }
 
 // ------------------------------------------------------------------------------------------- requests
@@ -839,7 +878,12 @@ pub fn handle_request(request: &str) -> String {
         }
         "dispatch" => {
             let (dispatcher, arg) = args.split_once(' ').map_or((args, ""), |(d, a)| (d, a.trim()));
-            match WM.lock().clone() {
+            // Keep multi-message actions (e.g. resize delta then axis) together across
+            // clients, without holding the registry while dispatch acquires the WM.
+            static DISPATCH: Mutex<()> = Mutex::new(());
+            let _dispatch = DISPATCH.lock();
+            let manager = WM.lock().clone();
+            match manager {
                 Some(wm) => {
                     match run_dispatch(&wm, dispatcher, arg) {
                         Ok(()) => "ok".into(),

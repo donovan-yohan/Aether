@@ -444,6 +444,10 @@ fn parse_bind(key: &str, value: &str, submap: Option<String>) -> Option<Bind> {
     Some(Bind { flags, mods, key, dispatcher, arg, submap, description })
 }
 
+fn known_matcher(name: &str) -> bool {
+    matches!(name.trim().to_ascii_lowercase().replace('_', "").as_str(), "class" | "title" | "initialclass" | "initialtitle")
+}
+
 /// windowrule = float, ^(kitty)$                         (v1: rule, class regex or `title:regex`)
 /// windowrulev2 = float, class:^(kitty)$, title:^(.*)$   (v2)
 /// windowrule = float, class:^(kitty)$                   (Hyprland 0.48+: v1 keyword, v2 syntax)
@@ -459,7 +463,10 @@ fn parse_window_rule(keyword: &str, value: &str) -> Option<WindowRule> {
             continue;
         }
         match part.split_once(':') {
-            Some((name, regex)) if !name.contains(' ') && !name.is_empty() => {
+            // A v1 class regex can contain ':'. Keep explicit v2 fields for
+            // rules::compile to reject without failing a display-layout reload.
+            Some((name, regex)) if known_matcher(name)
+                || (keyword == "windowrulev2" && !name.contains(' ') && !name.is_empty()) => {
                 matchers.push((name.trim().to_string(), regex.trim().to_string()))
             }
             _ if keyword == "windowrule" => matchers.push(("class".to_string(), part.to_string())),
