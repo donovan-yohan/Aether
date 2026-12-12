@@ -639,18 +639,18 @@ pub(crate) fn opens_on_empty(id: i64) -> bool {
 
 pub fn workspace_shown(id: i64, empty: bool) {
     let mut last = LAST_EMPTY.lock();
-    if !empty {
-        if *last == Some(id) {
-            *last = None;
-        }
+    if empty && *last == Some(id) {
         return;
     }
-    if *last == Some(id) {
+    // Leaving ends the visit even if the next workspace has no command.
+    *last = None;
+    if !empty {
         return;
     }
     let command = WORKSPACE_RULES.read().iter().find(|r| r.id == id).and_then(|r| r.on_created_empty.clone());
     if let Some(command) = command {
         *last = Some(id);
+        drop(last);
         super::binds::exec(&command);
     }
 }

@@ -186,6 +186,8 @@ const BLUR_MAX_AGE: Duration = Duration::from_secs(600);
 const WINDOWS_PLACED_AT: f64 = 0.5;
 /// The least time placed windows get to redraw before the overlay is removed
 const WINDOWS_REDRAW_TIME: Duration = Duration::from_millis(50);
+/// A single move can submit several layouts, especially across monitors.
+const SAME_GESTURE: Duration = Duration::from_millis(120);
 /// Source windows for thumbnails of our own content live far outside of any monitor
 const OFFSCREEN: i32 = -20000;
 
@@ -3419,9 +3421,13 @@ fn run(receiver: Receiver<Job>) {
             // a new animation on a monitor which is still animating replaces that animation;
             // the overlay stays up so there is no flash of the real windows in between
             let mut previous = animations.remove(&hmonitor);
-            // Aether: going fast - a new move while one still runs: the first finishes quickly from where it
-            // is (retargeted, never cut off) and the next follows at once
-            let hurried = matches!(job, Job::Windows(_)) && previous.as_ref().is_some_and(|p| p.windows && p.progress() < 1.0);
+            // Keep the scrolling strip's rapid-key timing. Ordinary retiles from
+            // the same gesture retarget without halving the configured duration.
+            let ordinary_move = matches!(&job, Job::Windows(c) if !c.windows.iter().any(|w| w.strip_target.is_some()));
+            let hurried = matches!(job, Job::Windows(_)) && previous.as_ref().is_some_and(|p| {
+                let elapsed = p.started.elapsed();
+                p.windows && elapsed < p.duration && (!ordinary_move || elapsed >= SAME_GESTURE)
+            });
 
             let overlay = match overlays.get(&hmonitor) {
                 Some(overlay) => Some(*overlay),
@@ -3501,6 +3507,10 @@ fn run(receiver: Receiver<Job>) {
                 }
                 // make sure the overlay has been composited before the real windows change
                 let _ = unsafe { DwmFlush() };
+                if ordinary_move {
+                    // Overlay setup must not consume the first frames of a swap.
+                    animation.started = Instant::now();
+                }
                 animations.insert(hmonitor, animation);
                 COVERED_MONITORS.lock().insert(hmonitor);
             } else if let Job::Windows(command) = &job {

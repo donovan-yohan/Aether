@@ -190,7 +190,7 @@ test('WM installs placement before final release and observes application startu
 test('exit waiters enqueue one restore through the event owner, which samples actual native focus', () => {
   const wm = source('aetherwm/komorebi/src/hypr/launch_workspace.rs');
   const events = source('aetherwm/komorebi/src/process_event.rs');
-  assert.match(events, /select_biased![\s\S]*?recv\(receiver\)[\s\S]*?recv\(retirement_rx\)/);
+  assert.match(events, /Select::new_biased\(\);\s*select\.recv\(&receiver\);\s*let wake = select\.recv\(&reopened\);\s*let retire = select\.recv\(retirement_rx\);\s*let ready = select\.ready\(\);/);
   assert.match(events, /let retirement_rx = if crate::quit::requested\(\) \|\| deferred.is_some\(\) \{\s*&suspended\s*\} else \{\s*&retirements/);
   assert.match(wm, /GetForegroundWindow\(\)/);
   assert.match(wm, /let origin = retirement_destination\(wm, &message\)[\s\S]*?wm\.focus_workspace\(origin\)/);
