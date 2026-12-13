@@ -435,7 +435,19 @@ public:
 			if (hwnd == nullptr || !IsWindowVisible(hwnd)) continue;
 
 			const auto topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-			if (topmost == this->fullscreenCovers(hwnd)) panel->updateLayer();
+			const auto shouldBeTopmost = !this->fullscreenCovers(hwnd);
+			if (topmost == shouldBeTopmost) continue;
+
+			// A normal promotion can return success but leave the bar below the wallpaper.
+			// Bypass WM_WINDOWPOSCHANGING only for a missed promotion. Let updateLayer
+			// put overlapping overlays back above the recovered panel.
+			if (shouldBeTopmost && !panel->isEmbedded()) {
+				constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+				                     | SWP_NOSENDCHANGING;
+				SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+			}
+
+			panel->updateLayer();
 		}
 	}
 
