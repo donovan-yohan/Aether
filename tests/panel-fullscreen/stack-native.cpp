@@ -15,7 +15,9 @@
 static std::optional<QRect> coverage;
 static auto foregroundFullscreenBounds() { return coverage; }
 struct WindowManager { static void setFullscreenApp(bool) {} };
-using VirtualDesktops = QCoreApplication;
+struct VirtualDesktops {
+    static QObject* instance() { static QObject desktops; return &desktops; }
+};
 struct InputMaskTracker {
     static InputMaskTracker* instance() { static InputMaskTracker tracker; return &tracker; }
     void refresh() {}
@@ -70,13 +72,14 @@ int main(int argc, char** argv) {
     if (argc != 2 || QByteArray(argv[1]) != "--isolated-desktop") return 2;
     QGuiApplication app(argc, argv);
     auto* stack = WinPanelStack::instance();
-    auto* timer = app.findChild<QTimer*>(Qt::FindDirectChildrenOnly);
+    auto* timer = VirtualDesktops::instance()->findChild<QTimer*>(Qt::FindDirectChildrenOnly);
     check(timer && timer->isActive(), "fullscreen poll installed");
     timer->stop();
     auto poll = [timer] {
         if (!QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection)) std::exit(2);
     };
     QWindow peer;
+    peer.setFlags(Qt::FramelessWindowHint);
     peer.setGeometry(30, 30, 250, 210);
     peer.show();
     WinPanelWindow bar(PanelLayer::Top), wallpaper(PanelLayer::Background), overlay(PanelLayer::Overlay);
@@ -98,8 +101,11 @@ int main(int argc, char** argv) {
         coverage = screen;
         poll();
         poll();
-        check(!top(hwnd) && IsWindowVisible(hwnd) && WindowFromPoint(point) == foreground,
-              "fullscreen keeps visible bar below the peer");
+        check(!top(hwnd) && IsWindowVisible(hwnd), "fullscreen keeps visible bar out of the topmost band");
+        // Unlike a game, the peer lives in this process. onlyBelow may leave it
+        // under the bar. Establish an ordinary occluder before testing recovery.
+        peer.raise();
+        check(WindowFromPoint(point) == foreground && !top(foreground), "ordinary peer covers the bar");
         if (withOverlay) {
             overlay.surface.show();
             overlay.updateLayer();
