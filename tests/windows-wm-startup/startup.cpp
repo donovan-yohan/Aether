@@ -94,6 +94,11 @@ int main(int argc, char** argv) {
 	expect(reconcileWm(false, true, false, true, true, true, true) == Handoff::Wait, "a later match cannot undo cancellation");
 	expect(reconcileWm(false, false, true, false, false, false, false) == Handoff::Retire, "unclaimed early child expires");
 	expect(reconcileWm(true, true, true, true, true, true, true) == Handoff::FallBack, "exact exit authorizes fallback even with a stale ready event");
+	using qs::windows::startup::retryWmStart;
+	expect(retryWmStart(1, 20, 1) && retryWmStart(1, 20, 2), "a WM that fails on its way up is started again");
+	expect(!retryWmStart(1, 20, 3), "a WM that keeps failing is left alone after three starts");
+	expect(!retryWmStart(0, 20, 1), "a WM that was stopped stays stopped");
+	expect(!retryWmStart(1, 15000, 1), "a WM that ran for a while is not a failed start");
 	using qs::windows::startup::waitForProvisionalOwner;
 	expect(waitForProvisionalOwner(false, false), "replacement shell waits through old child restoration");
 	expect(!waitForProvisionalOwner(false, true), "replacement shell may launch after exact child exit");

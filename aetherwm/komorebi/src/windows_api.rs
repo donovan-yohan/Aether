@@ -2022,6 +2022,8 @@ impl WindowsApi {
                 "updating value of ForegroundLockTimeout to {value} in order to enable keyboard-driven focus updating"
             );
 
+            // Windows refuses this too while another app owns the foreground
+            Self::unlock_foreground();
             Self::system_parameters_info_w(
                 SPI_SETFOREGROUNDLOCKTIMEOUT,
                 0,

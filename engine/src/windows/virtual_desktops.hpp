@@ -188,6 +188,10 @@ private:
 	std::unique_ptr<ProvisionalIncumbent> retiringWm;
 	bool provisionalWmPending();
 	void reconcileEarlyWm();
+	struct WmLaunch;
+	std::unique_ptr<WmLaunch> wmLaunch;            // the last ordinary start, until it settles
+	void startWm();
+	void retryFailedWm();
 	void applyKomorebi(const QString& dir, const QString& whkd, bool adoptingEarly);
 	bool waitingForProvisional = false;
 	QString deferredWmDirectory, deferredWhkd;
