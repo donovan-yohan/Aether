@@ -4,7 +4,7 @@ A packaged Aether launch can start a compatible installed AetherWM from the save
 
 The fast path requires the stock top-level Aether config and the standard AetherWM install. Disabled tiling, unreadable settings, alternate/custom entry points, and other WM installs keep the normal settings-driven path. Older AetherWM binaries decline the internal flag and then receive the normal launch. Legacy `komorebi.json`, `.ps1`, and `.ahk` startup retains its ordinary order.
 
-Windows can refuse foreground permission to a WM started while another app owns the foreground, which is ordinary at sign-in. AetherWM logs the refusal and keeps starting. Its log opens before any other startup work, so a failed start leaves its reason in `%TEMP%\komorebi.log.<UTC date>`. If the WM still exits with an error within 15 seconds, Quickshell starts it again, up to three starts in total. A clean exit is never restarted.
+Windows can refuse foreground permission to a WM started while another app owns the foreground, which is ordinary at sign-in. AetherWM logs the refusal and keeps starting. Its log opens before any other startup work, so a failed start leaves its reason in `%TEMP%\komorebi.log.<UTC date>`. If a WM from the normal settings-driven launch exits with an error within 15 seconds, Quickshell starts it again, up to three normal starts. A clean exit is never restarted. A provisional WM that fails before adoption falls back to those three starts. One that fails after adoption is not retried.
 
 ## Tests
 

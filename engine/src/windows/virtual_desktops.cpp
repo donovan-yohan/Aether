@@ -1465,6 +1465,8 @@ void VirtualDesktops::komorebiSubscribe() {
 		this->retryFailedWm();
 		return;
 	}
+	// another WM took over from one of ours that failed: stopping it later must not bring ours back
+	if (this->wmLaunch && WaitForSingleObject(this->wmLaunch->process, 0) == WAIT_OBJECT_0) this->wmLaunch.reset();
 	runKomorebic({"subscribe-pipe", KOMOREBI_PIPE});
 }
 
