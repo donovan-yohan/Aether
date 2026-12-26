@@ -201,10 +201,16 @@ struct Opts {
     log_level: LogLevel,
 }
 
-#[tracing::instrument]
-#[allow(clippy::cognitive_complexity)]
 fn main() -> eyre::Result<()> {
     let opts: Opts = Opts::parse();
+    // The shell starts us without a console, so an error from before the log opens is lost.
+    // The guards flush the log when they drop: startup errors have to return through here.
+    let (_guard, _color_guard) = setup(opts.log_level.clone())?;
+    run(opts).inspect_err(|error| tracing::error!("AetherWM could not start: {error:#}"))
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn run(opts: Opts) -> eyre::Result<()> {
     let early = opts.early_shell.as_deref().map(komorebi::early_shell::EarlyShell::open).transpose()?;
     let _provisional_lifetime = early.as_ref().map(komorebi::early_shell::EarlyShell::process_marker);
     // Legacy startup scripts have no deferred-delivery contract. A normal
@@ -216,30 +222,13 @@ fn main() -> eyre::Result<()> {
     }
     CUSTOM_FFM.store(opts.focus_follows_mouse, Ordering::SeqCst);
 
-    let mut set_foreground_window_retries = 5;
-    let mut set_foreground_window_succeeded = false;
-
-    let process_id = WindowsApi::current_process_id();
-    while set_foreground_window_retries > 0 && !set_foreground_window_succeeded {
-        match WindowsApi::allow_set_foreground_window(process_id) {
-            Ok(_) => {
-                set_foreground_window_succeeded = true;
-            }
-            Err(error) => {
-                tracing::error!("{error}");
-                set_foreground_window_retries -= 1;
-            }
-        }
-
-        if set_foreground_window_retries == 0 {
-            bail!("failed call to AllowSetForegroundWindow after 5 retries");
-        }
+    // Windows refuses this while another app owns the foreground, which is ordinary at sign-in.
+    // Every focus request unlocks the foreground for itself, so carry on without it.
+    if let Err(error) = WindowsApi::allow_set_foreground_window(WindowsApi::current_process_id()) {
+        tracing::warn!("Windows refused foreground permission at startup: {error}");
     }
 
     WindowsApi::set_process_dpi_awareness_context()?;
-
-    // Aether: windows an earlier run left parked off-screen (it was killed) come back
-    komorebi::park::restore_left_over();
 
     let session_id = WindowsApi::process_id_to_session_id()?;
     SESSION_ID.store(session_id, Ordering::SeqCst);
@@ -260,17 +249,20 @@ fn main() -> eyre::Result<()> {
         }
 
         if len > 1 {
-            tracing::error!(
+            bail!(
                 "aetherwm.exe is already running, please exit the existing process before starting a new one"
             );
-            std::process::exit(1);
         }
     }
 
-    // File logging worker guard has to have an assignment in the main fn to work
-    let (_guard, _color_guard) = setup(opts.log_level)?;
+    // Aether: windows an earlier run left parked off-screen (it was killed) come back.
+    // Only after the check above: the parked windows of a running WM are not ours.
+    komorebi::park::restore_left_over();
 
-    WindowsApi::foreground_lock_timeout()?;
+    // Refused under the same conditions as the foreground permission above.
+    if let Err(error) = WindowsApi::foreground_lock_timeout() {
+        tracing::warn!("could not clear ForegroundLockTimeout: {error}");
+    }
 
     winevent_listener::start();
 

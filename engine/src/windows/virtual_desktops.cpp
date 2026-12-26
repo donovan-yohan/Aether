@@ -63,6 +63,14 @@ struct VirtualDesktops::ProvisionalIncumbent {
 	}
 };
 
+struct VirtualDesktops::WmLaunch {
+	HANDLE process = nullptr;
+	int attempts = 0;
+	~WmLaunch() {
+		if (process) CloseHandle(process);
+	}
+};
+
 namespace {
 Q_LOGGING_CATEGORY(logDesktops, "quickshell.windows.desktops", QtWarningMsg);
 
@@ -1124,6 +1132,7 @@ void VirtualDesktops::setKomorebiHyprland(bool hyprland, bool hyprlandAlt, const
 	this->komorebiHyprland = hyprland;
 	this->komorebiHyprlandAlt = hyprlandAlt;
 	if (!this->ext || this->komorebiDir.isEmpty()) return;
+	this->wmLaunch.reset(); // the restart below owns the WM now
 
 	// stop komorebi, wait for it, start it again in the other mode - off the UI thread (komorebic stop waits for
 	// komorebi, which may take a moment or hang)
@@ -1315,9 +1324,9 @@ void VirtualDesktops::applyKomorebi(const QString& dir, const QString& whkd, boo
 	}
 	this->deferredWmDirectory.clear();
 	this->deferredWhkd.clear();
+	this->wmLaunch.reset();
 	if (dir.isEmpty()) this->retiringWm.reset();
 	const auto hyprland = this->komorebiHyprland;
-	const auto hyprlandAlt = this->komorebiHyprlandAlt;
 	if (dir.isEmpty()) {
 		if (!this->ext) return;
 		this->ext = false;
@@ -1349,18 +1358,7 @@ void VirtualDesktops::applyKomorebi(const QString& dir, const QString& whkd, boo
 	this->ext = true;
 
 	// start komorebi and the hotkey daemon with the shell
-	if (!adoptingEarly && !processRunning(wmProc(dir).c_str())) {
-		auto line = komorebiStartLine(dir, hyprland, hyprlandAlt);
-		STARTUPINFOW si {};
-		si.cb = sizeof(si);
-		PROCESS_INFORMATION pi {};
-		if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-			CloseHandle(pi.hThread);
-			CloseHandle(pi.hProcess);
-		} else {
-			qCWarning(logDesktops) << "Could not start komorebi from" << dir << "- error" << GetLastError();
-		}
-	}
+	if (!adoptingEarly && !processRunning(wmProc(dir).c_str())) this->startWm();
 	// Hyprland mode: komorebi handles hyprland.conf's binds itself - a whkd as well would double them up
 	if (hyprland && processRunning(L"whkd.exe")) killProcesses(L"whkd.exe");
 	if (!hyprland && !whkd.isEmpty() && QFileInfo::exists(whkd)) {
@@ -1422,9 +1420,51 @@ void VirtualDesktops::applyKomorebi(const QString& dir, const QString& whkd, boo
 	this->komorebiRetry.start();
 }
 
+void VirtualDesktops::startWm() {
+	auto launch = std::make_unique<WmLaunch>();
+	launch->attempts = this->wmLaunch ? this->wmLaunch->attempts + 1 : 1;
+	this->wmLaunch.reset();
+	auto line = komorebiStartLine(this->komorebiDir, this->komorebiHyprland, this->komorebiHyprlandAlt);
+	STARTUPINFOW si {};
+	si.cb = sizeof(si);
+	PROCESS_INFORMATION pi {};
+	if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+		qCWarning(logDesktops) << "Could not start komorebi from" << this->komorebiDir << "- error" << GetLastError();
+		return;
+	}
+	CloseHandle(pi.hThread);
+	launch->process = pi.hProcess;
+	this->wmLaunch = std::move(launch);
+}
+
+void VirtualDesktops::retryFailedWm() {
+	if (!this->wmLaunch || WaitForSingleObject(this->wmLaunch->process, 0) != WAIT_OBJECT_0) return;
+	DWORD code = 0;
+	FILETIME created {}, exited {}, kernel {}, user {};
+	if (!GetExitCodeProcess(this->wmLaunch->process, &code)
+	    || !GetProcessTimes(this->wmLaunch->process, &created, &exited, &kernel, &user)) {
+		this->wmLaunch.reset();
+		return;
+	}
+	const auto ticks = [](const FILETIME& time) {
+		return (static_cast<quint64>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+	};
+	const auto ranFor = (ticks(exited) - ticks(created)) / 10000;
+	const auto retry = startup::retryWmStart(code, ranFor, this->wmLaunch->attempts);
+	if (code != 0) {
+		qCWarning(logDesktops) << "The window manager exited with code" << code << "after" << ranFor << "ms, start"
+		                       << this->wmLaunch->attempts << (retry ? "- starting it again" : "- not starting it again");
+	}
+	if (retry) this->startWm();
+	else this->wmLaunch.reset();
+}
+
 void VirtualDesktops::komorebiSubscribe() {
 	if (!this->ext) return;
-	if (!processRunning(wmProc(this->komorebiDir).c_str())) return;
+	if (!processRunning(wmProc(this->komorebiDir).c_str())) {
+		this->retryFailedWm();
+		return;
+	}
 	runKomorebic({"subscribe-pipe", KOMOREBI_PIPE});
 }
 

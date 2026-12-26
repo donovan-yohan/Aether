@@ -96,6 +96,7 @@ RegistryWatcher::~RegistryWatcher() = default;
 void RegistryWatcher::run() {}
 struct VirtualDesktops::EarlyWm {};
 struct VirtualDesktops::ProvisionalIncumbent {};
+struct VirtualDesktops::WmLaunch {};
 VirtualDesktops::VirtualDesktops() = default;
 VirtualDesktops::~VirtualDesktops() = default;
 VirtualDesktops* VirtualDesktops::instance() { static VirtualDesktops vd; return &vd; }

@@ -32,6 +32,14 @@ constexpr Handoff reconcileWm(bool exited, bool retiring, bool expired, bool req
 // momentary basename census. Acceptance is the surviving-incumbent case.
 constexpr bool waitForProvisionalOwner(bool accepted, bool exited) { return !accepted && !exited; }
 
+// A WM that fails on its way up gets another try. A clean exit is someone stopping it, and one that ran for a while
+// is not a failed start: neither comes back by itself.
+constexpr int WM_START_ATTEMPTS = 3;
+constexpr quint64 WM_START_WINDOW_MS = 15000;
+constexpr bool retryWmStart(quint32 exitCode, quint64 ranForMs, int attempts) {
+	return exitCode != 0 && ranForMs < WM_START_WINDOW_MS && attempts < WM_START_ATTEMPTS;
+}
+
 // Only the bundled AetherWM is eligible for the fast path. Other integrations
 // and incomplete or invalid saves continue through the shell's normal loader.
 inline std::optional<WmStartup> readWmStartup(const QByteArray& bytes, const QString& installedDirectory) {
