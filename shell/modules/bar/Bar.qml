@@ -77,6 +77,11 @@ ColumnLayout {
         }
     }
 
+    function statusIconAt(entry: EntryWrapper, y: real): Item {
+        const items = (entry.item as StatusIcons).items;
+        return items.childAt(items.width / 2, mapToItem(items, 0, y).y);
+    }
+
     function checkPopout(y: real): void {
         const ch = childAt(width / 2, y) as EntryWrapper;
 
@@ -99,8 +104,7 @@ ColumnLayout {
             popouts.currentCenter = top + ch.height / 2;
             popouts.hasCurrent = true;
         } else if (id === "statusIcons" && Config.bar.popouts.statusIcons) {
-            const items = (ch.item as StatusIcons).items;
-            const icon = items.childAt(items.width / 2, mapToItem(items, 0, y).y);
+            const icon = statusIconAt(ch, y);
             if (icon) {
                 popouts.currentName = icon.name;
                 popouts.currentCenter = Qt.binding(() => icon.mapToItem(root, 0, icon.implicitHeight / 2).y);
@@ -138,7 +142,10 @@ ColumnLayout {
 
     function handleWheel(y: real, angleDelta: point): void {
         const ch = childAt(width / 2, y) as EntryWrapper;
-        if (ch?.entryId === "workspaces" && Config.bar.scrollActions.workspaces) {
+        if (ch?.entryId === "statusIcons" && statusIconAt(ch, y)?.modelData?.id === "audio") {
+            if (Config.bar.scrollActions.volume)
+                Audio.scrollMixerVolume(Audio.sink, angleDelta.y);
+        } else if (ch?.entryId === "workspaces" && Config.bar.scrollActions.workspaces) {
             // Workspace scroll
             const mon = Hypr.monitorFor(screen);
             const specialWs = mon?.lastIpcObject.specialWorkspace.name;
@@ -243,6 +250,10 @@ ColumnLayout {
                 delegate: EntryWrapper {
                     StatusIcons {
                         objectName: "taskbarStatusIcons"
+                        onAudioRequested: anchor => {
+                            if (!root.fullscreen && !root.popouts.isDetached)
+                                root.checkPopout(anchor.mapToItem(root, 0, anchor.height / 2).y);
+                        }
                     }
                 }
             }

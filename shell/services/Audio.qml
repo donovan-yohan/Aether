@@ -46,6 +46,17 @@ Singleton {
         setVolume(volume - (amount || GlobalConfig.services.audioIncrement));
     }
 
+    // The mixer has a separate mute button: changing a level must not unmute it.
+    function setMixerVolume(node: PwNode, value: real): void {
+        if (node?.ready && node.audio && (node.isStream ? node.isSink : node === sink || node === source))
+            node.audio.volume = Math.max(0, Math.min(1, GlobalConfig.services.maxVolume, value));
+    }
+
+    function scrollMixerVolume(node: PwNode, delta: real): void {
+        if (delta && node?.audio)
+            setMixerVolume(node, node.audio.volume + Math.sign(delta) * GlobalConfig.services.audioIncrement);
+    }
+
     function setSourceVolume(newVolume: real): void {
         if (source?.ready && source?.audio) {
             source.audio.muted = false;

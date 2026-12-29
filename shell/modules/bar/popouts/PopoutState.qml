@@ -6,4 +6,5 @@ QtObject {
     property var appHint: null
 
     signal detachRequested(mode: string)
+    signal audioDeviceRequested(input: bool)
 }

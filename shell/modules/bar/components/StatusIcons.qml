@@ -4,6 +4,7 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Caelestia.Config
+import Caelestia.I18n
 import qs.components
 import qs.services
 import qs.utils
@@ -14,6 +15,7 @@ StyledRect {
 
     property color colour: Colours.palette.m3secondary
     readonly property alias items: iconColumn
+    signal audioRequested(anchor: Item)
 
     readonly property int spacing: Tokens.spacing.medium / 2
 
@@ -79,14 +81,22 @@ StyledRect {
                 DelegateChoice {
                     roleValue: "audio"
                     delegate: EntryWrapper {
-                        margin: Tokens.spacing.extraSmall / 2
+                        id: speaker
+
+                        Accessible.role: Accessible.Button
+                        Accessible.name: Tr.tr("Volume mixer")
+                        Accessible.onPressAction: root.audioRequested(speaker)
 
                         MaterialIcon {
                             animate: true
                             text: Icons.getVolumeIcon(Audio.volume, Audio.muted)
                             color: root.colour
-                            fontStyle: Tokens.font.icon.medium
                             fill: 1
+
+                            TapHandler {
+                                margin: speaker.margin
+                                onTapped: root.audioRequested(speaker)
+                            }
                         }
                     }
                 }
