@@ -15,6 +15,7 @@ Item {
 
     required property ShellScreen screen
     required property real offsetScale
+    required property real availableWidth
 
     readonly property alias content: content
     readonly property alias winfo: winfo
@@ -32,6 +33,8 @@ Item {
 
     property string detachedMode
     property string queuedMode
+    readonly property int queuedPage: PageRegistry.pages.findIndex(page => page.popout === queuedMode)
+    property int queuedAudioPicker: NexusState.NoPicker
 
     // Dummy object so Tokens attached prop resolves to global config
     // Anim configs are not per-monitor
@@ -45,12 +48,19 @@ Item {
         animCurve = dummy.Tokens.anim[type];
     }
 
-    function detach(mode: string): void {
+    function detach(mode: string, picker: int): void {
         setAnims(true);
         if (mode === "winfo") {
             detachedMode = mode;
         } else {
+            queuedAudioPicker = picker;
             queuedMode = mode;
+            // Navigation and picker clicks replace the initial bindings. The loader
+            // can still own that instance when a request interrupts the exit fade.
+            if (nexus.item) {
+                nexus.item.pageState.currentPageIdx = queuedPage;
+                nexus.item.pageState.audioPicker = picker;
+            }
             detachedMode = "any";
         }
         setAnims(false);
@@ -91,7 +101,8 @@ Item {
     PopoutState {
         id: popoutState
 
-        onDetachRequested: mode => root.detach(mode)
+        onDetachRequested: mode => root.detach(mode, NexusState.NoPicker)
+        onAudioDeviceRequested: input => root.detach("audio", input ? NexusState.InputPicker : NexusState.OutputPicker)
     }
 
     HyprlandFocusGrab {
@@ -138,9 +149,12 @@ Item {
         anchors.centerIn: parent
 
         sourceComponent: ClipRect {
+            readonly property alias pageState: nexusInner.nState
+
             radius: Tokens.rounding.extraLarge
-            implicitWidth: nexusInner.implicitWidth
-            implicitHeight: nexusInner.implicitHeight
+            // Nexus sizes itself from screen height, which can exceed the available width in portrait.
+            implicitWidth: Math.min(nexusInner.implicitWidth, Math.max(0, root.availableWidth - Tokens.padding.extraLarge * 2))
+            implicitHeight: Math.min(nexusInner.implicitHeight, Math.max(Tokens.sizes.nexus.minHeight, Math.round(implicitWidth / Tokens.sizes.nexus.ratio)))
 
             Nexus {
                 id: nexusInner
@@ -148,7 +162,8 @@ Item {
                 anchors.fill: parent
                 nState.screen: root.screen
                 nState.animatingContainer: nexus.opacity < 1
-                nState.currentPageIdx: ["appearance", "network", "bluetooth", "audio"].indexOf(root.queuedMode)
+                nState.currentPageIdx: root.queuedPage
+                nState.audioPicker: root.queuedAudioPicker
                 onClose: root.close()
             }
         }

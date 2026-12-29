@@ -57,6 +57,7 @@ Item {
 
         screen: root.screen
         offsetScale: root.offsetScale
+        availableWidth: root.parent.width
 
         anchors.verticalCenter: parent.verticalCenter
         anchors.left: parent.left

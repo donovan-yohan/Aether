@@ -9,6 +9,7 @@ QtObject {
     readonly property list<var> pages: [
         // Appearance
         {
+            popout: "appearance",
             label: Tr.tr("Wallpaper & style"),
             icon: "palette",
             description: Tr.tr("Wallpaper, fonts, colours"),
@@ -29,12 +30,14 @@ QtObject {
             category: "connectivity"
         },
         {
+            popout: "network",
             label: Tr.tr("Network"),
             icon: "wifi",
             description: Tr.tr("Wi-Fi, ethernet, VPN"),
             category: "connectivity"
         },
         {
+            popout: "bluetooth",
             label: Tr.tr("Connected devices"),
             icon: "devices_other",
             description: Tr.tr("Bluetooth, pairing"),
@@ -42,6 +45,7 @@ QtObject {
             noFill: true
         },
         {
+            popout: "audio",
             label: Tr.tr("Audio"),
             icon: "volume_up",
             description: Tr.tr("App volumes, sound devices"),

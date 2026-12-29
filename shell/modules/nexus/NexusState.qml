@@ -3,12 +3,15 @@ import Quickshell
 import Quickshell.Bluetooth
 
 QtObject {
+    enum AudioPicker { NoPicker, OutputPicker, InputPicker }
+
     property ShellScreen screen
     property bool isWindow
     property bool animatingContainer
     property int currentPageIdx
     property list<int> subPageIdxStack
     property bool searchOpen
+    property int audioPicker: NexusState.NoPicker
 
     property string selectedWallpaperCategory
     property BluetoothDevice selectedBtDevice
