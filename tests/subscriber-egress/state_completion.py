@@ -70,12 +70,13 @@ def main():
         "EVENT_GATE": event_gate,
         "EVENT_TAIL": section(event, "        self.tidy_dynamic_workspaces();\n\n        // Update list of known_hwnds", "\n    }\n\n"),
         "DISPATCH": section(event, "fn dispatch_event(", "// Test-only admission edge"),
-        "LEGACY": section(lib, "pub fn notify_subscribers(", "pub fn load_configuration()"),
-        "CANVAS": section(special, "fn canvas_announce(", "fn canvas_release(").replace("fn canvas_announce(", "pub(super) fn canvas_announce(", 1),
+        "LEGACY": section(lib, "pub fn notify_subscribers(", "#[cfg(test)]\nmod legacy_notification_tests"),
+        "CANVAS": section(special, "fn canvas_announce(", "\n}\n").replace("fn canvas_announce(", "pub(super) fn canvas_announce(", 1) + "\n}\n",
         "HYPR_MODEL": section(ipc, "/// one workspace id block", "// -------------------------------------------------------------------------------------------- sockets"),
         "HYPR_REGISTRY": section(ipc, "static STARTED:", "/// `$XDG_RUNTIME_DIR"),
-        "HYPR_PRODUCER": section(ipc, "fn on_event_client(", "pub fn start("),
-        "HYPR_START": section(ipc, "pub fn start(", "// ------------------------------------------------------------------------------------------- requests"),
+        "HYPR_PRODUCER": section(ipc, "fn on_event_client(", "/// the live state a Lua bind function")
+        + section(ipc, "pub fn current_model(", "pub fn start("),
+        "HYPR_START": section(ipc, "pub fn start(", "    super::extra::watch_urgent();") + "}\n",
         "RELOAD_NOTIFY": section(hypr, "    if changed || numbered {\n        ipc::on_state(", "    if let Some(update) = global_update {"),
     }
     fixture = (HERE / "state_completion.rs.in").read_text()

@@ -748,7 +748,11 @@ bool VirtualDesktops::switchTo(qsizetype index) {
 		}
 
 		auto* last = this->ownLastFocus.value(index, nullptr);
-		if (last != nullptr && IsWindow(last) && this->ownOf.value(last, -2) == index) SetForegroundWindow(last);
+		// a bare SetForegroundWindow is refused while another app owns the input focus, which left the
+		// restored workspace's window behind the one that had it (a fullscreen game) until Task Manager
+		if (last != nullptr && IsWindow(last) && this->ownOf.value(last, -2) == index) {
+			forceForegroundWindow(last);
+		}
 
 		qCDebug(logDesktops) << "Workspace" << index + 1;
 		emit this->currentChanged();
@@ -868,9 +872,11 @@ bool VirtualDesktops::removeDesktop(qsizetype index, qsizetype fallback) {
 
 bool VirtualDesktops::moveWindow(HWND hwnd, qsizetype index) {
 	if (this->ext) {
-		// komorebic moves the focused window
-		if (hwnd != GetForegroundWindow() || index < 0) return false;
-		this->runKomorebic({"move-to-workspace", QString::number(index)});
+		// `komorebic move-to-workspace` only ever moves the focused window, and a panel is never it, so
+		// the move has to be addressed by handle; komorebi leaves a window it does not manage alone
+		if (hwnd == nullptr || index < 0) return false;
+		this->runKomorebic({"move-window-to-workspace", QString::number(reinterpret_cast<quintptr>(hwnd)),
+		                    QString::number(index)});
 		return true;
 	}
 	if (hwnd == nullptr || index < 0 || index >= this->count()) return false;
@@ -1331,6 +1337,21 @@ void VirtualDesktops::applyKomorebi(const QString& dir, const QString& whkd, boo
 		if (!this->ext) return;
 		this->ext = false;
 		this->komorebiRetry.stop();
+		// "Turn off" used to only detach the shell: AetherWM kept running and tiling. Stop it (it restores the windows it
+		// hid) off the UI thread, since komorebic stop waits for the WM.
+		if (!this->komorebiDir.isEmpty() && QFileInfo::exists(wmClient(this->komorebiDir))) {
+			const auto stopLine = L"\"" + QDir::toNativeSeparators(wmClient(this->komorebiDir)).toStdWString() + L"\" stop";
+			std::thread([stopLine] {
+				auto line = stopLine;
+				STARTUPINFOW si {};
+				si.cb = sizeof(si);
+				PROCESS_INFORMATION pi {};
+				if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return;
+				WaitForSingleObject(pi.hProcess, 15000);
+				CloseHandle(pi.hThread);
+				CloseHandle(pi.hProcess);
+			}).detach();
+		}
 		if (this->komorebiServer != nullptr) {
 			this->komorebiServer->close();
 			this->komorebiServer->deleteLater();
@@ -1635,7 +1656,7 @@ bool VirtualDesktops::toggleSpecial(const QString& name) {
 		if (!this->mShownSpecial.isEmpty()) setShown(this->mShownSpecial, false);
 		this->mShownSpecial = special;
 		if (!this->specials.contains(special)) this->specials.append(special);
-		if (auto* first = setShown(special, true)) SetForegroundWindow(first);
+		if (auto* first = setShown(special, true)) forceForegroundWindow(first);
 	}
 
 	emit this->currentChanged();

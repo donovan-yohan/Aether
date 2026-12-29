@@ -221,12 +221,15 @@ RESERVE_PARK
 
 struct Move {
     hwnd: isize,
+    frame: core::Rect,
+    start_rect: core::Rect,
+    target: Option<core::Rect>,
     strip: bool,
     layout: Option<(core::Rect, bool)>,
     placement: Option<Ticket>,
 }
-struct WindowsCommand { windows: Vec<Move> }
-struct Animation { windows: bool, placed: Option<Instant>, thumbnails: Vec<Move> }
+struct WindowsCommand { work_area: core::Rect, windows: Vec<Move> }
+struct Animation { work_area: core::Rect, windows: bool, placed: Option<Instant>, thumbnails: Vec<Move> }
 impl Animation {
 SAME_TARGETS
 PLACE
@@ -284,7 +287,7 @@ mod tests {
         let hwnd = 252;
         let owner = (1, 2);
         preview_after_park(hwnd, owner);
-        let completion = ModifierDragCompletion(hwnd, Resize { owner, delta: (8, 0) });
+        let completion = ModifierDragCompletion(hwnd, Resize { owner, delta: (8, 0), edges: (1, 0) });
         park::recover_visible_preview(hwnd, core::Rect(620, 720), completion).unwrap();
         settled(hwnd);
         assert_eq!(NATIVE.lock()[&hwnd], (620, 720));
@@ -300,7 +303,7 @@ mod tests {
                 assert!(park::repark_if_parked(hwnd, &mut completion).unwrap());
                 assert!(completion.is_none());
             } else {
-                let completion = ModifierDragCompletion(hwnd, Resize { owner, delta: (8, 0) });
+                let completion = ModifierDragCompletion(hwnd, Resize { owner, delta: (8, 0), edges: (1, 0) });
                 park::recover_visible_preview(hwnd, core::Rect(620, 720), completion).unwrap();
             }
             settled(hwnd);
@@ -315,11 +318,21 @@ mod tests {
         let (departing, staying) = (101, 102);
         NATIVE.lock().extend([(departing, (20, 30)), (staying, (60, 70))]);
         let target = (core::Rect(200, 300), false);
-        let mut running = Animation { windows: true, placed: None, thumbnails: [departing, staying].into_iter()
-            .map(|hwnd| Move { hwnd, strip: false, layout: Some(target), placement: Some(placement_lane::animate(hwnd)) }).collect() };
-        let command = WindowsCommand { windows: vec![Move { hwnd: departing, strip: false, layout: None, placement: None },
-            Move { hwnd: staying, strip: false, layout: Some(target), placement: Some(placement_lane::animate(staying)) }] };
+        let work_area = core::Rect(1000, 800);
+        let tile = |hwnd| Move {
+            hwnd, frame: core::Rect(20, 30), start_rect: core::Rect(0, 0), target: Some(target.0),
+            strip: false, layout: Some(target), placement: Some(placement_lane::animate(hwnd)),
+        };
+        let mut running = Animation { work_area, windows: true, placed: None, thumbnails: vec![tile(departing), tile(staying)] };
+        let command = WindowsCommand { work_area, windows: vec![
+            Move { hwnd: departing, frame: core::Rect(20, 30), start_rect: core::Rect(0, 0), target: None,
+                   strip: false, layout: None, placement: None },
+            tile(staying),
+        ] };
         assert!(running.accept_same_targets(&command));
+        assert!(running.thumbnails[0].target.is_none());
+        assert!(running.thumbnails[0].start_rect == command.windows[0].frame);
+        assert!(running.thumbnails[1].target == Some(target.0));
         running.place();
         assert_eq!(NATIVE.lock().get(&staying), Some(&(200, 300)), "same target still places using fresh authority");
         assert_eq!(NATIVE.lock().get(&departing), Some(&(20, 30)), "removed layout must not place the old tile");

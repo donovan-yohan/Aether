@@ -1,6 +1,7 @@
 //@ pragma Env QS_CRASHREPORT_URL=https://github.com/caelestia-dots/shell/issues/new?template=crash.yml
 //@ pragma DefaultEnv QS_NO_RELOAD_POPUP=1
-//@ pragma DefaultEnv QS_DROP_EXPENSIVE_FONTS=1
+// QS_DROP_EXPENSIVE_FONTS=1 removed: quickshell-windows ignores DropExpensiveFonts and warned about it
+// on every launch (launch.cpp). It changed nothing on this port.
 //@ pragma DefaultEnv QSG_RENDER_LOOP=threaded
 //@ pragma DefaultEnv QT_QUICK_FLICKABLE_WHEEL_DECELERATION=10000
 
@@ -10,6 +11,8 @@ import Caelestia.Config
 import qs.services
 import qs.modules.areapicker
 import qs.modules.aetherpicker
+import qs.modules.launcher   // LauncherPicker: Caelestia's launcher wallpaper gallery in a window of its own (whole-distro looks)
+import qs.modules.snip       // SnipTool: region screenshot for Windows (Pictures\Aether Snips + clipboard)
 import qs.modules.background
 import qs.modules.drawers
 import qs.modules.lock
@@ -18,9 +21,11 @@ import qs.modules.waybar
 import qs.modules.splash
 import qs.modules.welcome
 import qs.modules.nexus
+import qs.modules.aethersettings as AS
 import qs.modules.captions
 import qs.modules.userpanel   // your own panels (~/.config/caelestia/user/panels)
 import qs.modules.aetherbar   // the Aether shell's own bar, island dock and dashboard (Mix & match > "Aether")
+import qs.modules.radial      // the radial menu (Ctrl+Alt+Space, opt-in; reads Kando menus too)
 import qs.modules.aether      // Aether style parts (AetherCard, AetherWavy, AetherBlobs, AetherLogo) - your files can use them
 import qs.shims      // Windows stand-ins the ported shells use (IdleMonitor ...)
 import qs.dms        // the same for DMS
@@ -38,10 +43,14 @@ ShellRoot {
         Notifs;
         WinSettings;
         LinuxCompat; // Windows: the ported shells' wl-copy, xdg-open, wpctl... answered here
+        GuestHost; // Windows: runs a rice that lends parts (Mix & match "config:<name>") as a hidden second instance
         RyokuHost; // Windows: runs Ryoku (its own Quickshell instance) while Mix & match picks it
         ConfigParts;
+        RiceFile; // one file for the whole look (rice.conf): read + applied here so a rice is on at startup
         UserExt; // your own widgets, panels and launcher commands (~/.config/caelestia/user)
+        BarLayout; // the one merged bar layout: loaded here so it is authoritative even if Settings is never opened
         HyprConf;
+        Recorder; // Windows: ffmpeg screen recording; loaded here so `qs ipc call recorder` works from a keybind
         Players;
         Brightness;
         Weather.reload();
@@ -65,13 +74,42 @@ ShellRoot {
         active: WinSettings.wallpaperLayer === "caelestia" // off while Wallpaper Engine runs
         Background {}
     }
+    LazyLoader {   // Wallpaper Engine draws on some screens only: keep Aether's wallpaper on the others
+        active: WinSettings.wallpaperLayer === "off" && WinSettings.weRectsKnown
+        WeGapWallpaper {}
+    }
     LazyLoader {   // Caelestia's frame, bar, launcher, notifications, OSD... - not in a whole-distro desktop
         active: !WinSettings.distroMode
         Drawers {}
     }
     LazyLoader {   // the Aether shell's bar (Ryoku-style rail) - while Mix & match > Bar is "aether"
-        active: !WinSettings.distroMode && WinSettings.mixBar === "aether"
+        active: !WinSettings.distroMode && WinSettings.mixBar === "aether" && !AetherBarConfig.barReloading && !AetherBarConfig.barClosed
         AetherBar {}
+    }
+    LazyLoader {   // a whole bar of your own (~/.config/caelestia/user/bars/<Name>.qml) - "mixBar": "user:<Name>"
+        active: !WinSettings.distroMode && UserExt.userName(WinSettings.mixBar) !== ""
+        UserBar {}
+    }
+    // Parts of the Aether bar: the side rail (a second bar), the panels its apps / forecast / stats / today
+    // widgets open, and the island its Notch and Island widgets grow into
+    LazyLoader {
+        active: !WinSettings.distroMode && WinSettings.mixBar === "aether" && !AetherBarConfig.barReloading && !AetherBarConfig.barClosed && AetherBarConfig.rail
+        AetherRail {}
+    }
+    LazyLoader {   // also for the Aether widgets ("aether:today" ...) you put on another bar
+        readonly property bool elsewhere: UserExt.userName(WinSettings.mixBar) !== ""
+            || (WinSettings.mixBar === "ryoku" ? WinSettings.ryokuPieces : WinSettings.mixBar === "caelestia" ? GlobalConfig.bar.entries.values.filter(e => e.enabled).map(e => e.id) : WinSettings.barPieces ?? []).some(p => String(p).startsWith("aether:"))
+        active: !WinSettings.distroMode && (elsewhere || (WinSettings.mixBar === "aether" && !AetherBarConfig.barReloading && !AetherBarConfig.barClosed))
+        AetherPanel {}
+    }
+    LazyLoader {
+        active: !WinSettings.distroMode && WinSettings.mixBar === "aether" && !AetherBarConfig.barReloading && !AetherBarConfig.barClosed && (AetherBarConfig.hasAny("notch") || AetherBarConfig.hasAny("island"))
+        AetherIsland {}
+    }
+    // named desktops: work with whichever bar you use
+    LazyLoader {
+        active: !WinSettings.distroMode && (AetherBarConfig.deskToast || AetherBarConfig.deskWalls.length > 0 || AetherBarConfig.monWalls.length > 0 || AetherBarConfig.has("desktops"))
+        AetherDesks {}
     }
     LazyLoader {   // the Aether shell's island dock on the left edge - while Mix & match > Dock is "aether"
         active: !WinSettings.distroMode && WinSettings.mixDock === "aether"
@@ -86,11 +124,14 @@ ShellRoot {
         AetherDeskMenu {}
     }
     LazyLoader {   // the wallpaper picker (Super+W)
-        active: !WinSettings.distroMode && AetherBarConfig.pickerOpen
+        active: AetherBarConfig.pickerOpen
         AetherWallPicker {}
     }
     AreaPicker {}
     AetherPicker {}
+    LauncherPicker {}
+    SnipTool {}
+    RadialMenu {}   // off until Settings > Panels > Menu > Radial menu; tiny while off (the window is lazy)
     Lock {
         id: lock
     }
@@ -127,6 +168,7 @@ ShellRoot {
     Splash {}
     UserPanels {}
     UserOsd {}       // your own volume / brightness pop-up (mixOsd "user:<Name>")
+    UserLockPreview {} // a safe look at your own lock screen (lockpreview open <Name>) - never locks
     UserDesktop {}   // your own desktop widgets (user/desktop)
     RyokuPieceHost {} // your bar pieces on Ryoku's bar (while Ryoku draws the bar)
     UserMods {}      // your mods: code that runs with Aether (user/mods, like Windhawk mods)
@@ -146,7 +188,7 @@ ShellRoot {
         interval: 2500
         onTriggered: {
             WinSettings.setupPending = false;
-            WindowFactory.create(null, { caelestia: true, startPage: "Setup" });
+            AS.AetherSettings.open("looks");
         }
     }
 
@@ -155,5 +197,8 @@ ShellRoot {
     BatteryMonitor {}
     GameMode {}
     IdleInhibit {}
+    NightLight {}    // night light for every look (Aether Settings > Windows settings > Display)
+    KeySounds {}     // Ryoku's key sounds for every look (Aether Settings > Windows settings > Mouse & keyboard)
+    RyokuPalette {}  // ~/.cache/ryoku/colors.json from Aether's scheme + the palette bridge (Windows settings > Personalisation)
     // IdleMonitors: not on Windows (no IdleMonitor type; Windows handles idle lock/sleep)
 }

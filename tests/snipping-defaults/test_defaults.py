@@ -1,3 +1,4 @@
+import json
 import re
 import unittest
 from pathlib import Path
@@ -20,6 +21,11 @@ def bindings(text, main_override):
 
 
 class SnippingDefaults(unittest.TestCase):
+    def test_shell_leaves_snipping_to_windows(self):
+        defaults = json.loads((ROOT / "shell/defaults/windows/keybinds.json").read_text(encoding="utf-8"))
+        for bind in defaults["binds"]:
+            self.assertNotEqual(set(bind["keys"].upper().split("+")), {"SUPER", "SHIFT", "S"}, bind)
+
     def test_windows_snipping_chord_and_special_workspace_bindings(self):
         shell = (ROOT / "shell/services/HyprConf.qml").read_text(encoding="utf-8")
         default, = re.findall(r"readonly property string defaultConf: `([^`]+)`", shell)

@@ -14,7 +14,7 @@ WorkspaceAppearance {
     reducedMotion: WorkspaceProfiles.reducedMotion
     motionScale: Tokens.anim.durations.scale
     pixelRatio: screen?.devicePixelRatio ?? 1
-    inheritedRenderer: LegacyWallpaper {}
+    inheritedRenderer: LegacyWallpaper { shellScreen: wallpaper.screen }
 
     ShellState.ComponentRef {
         screen: wallpaper.screen

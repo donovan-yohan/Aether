@@ -218,6 +218,14 @@ macro_rules! gen_named_target_subcommand_args {
     };
 }
 
+#[derive(clap::Parser)]
+pub struct MoveWindowToWorkspace {
+    /// Window handle (decimal) of the window to move
+    hwnd: isize,
+    /// Target index (zero-indexed)
+    target: usize,
+}
+
 gen_named_target_subcommand_args! {
     MoveToNamedWorkspace,
     SendToNamedWorkspace,
@@ -1193,6 +1201,9 @@ enum SubCommand {
     /// Move the focused window to the specified workspace
     #[clap(arg_required_else_help = true)]
     MoveToWorkspace(MoveToWorkspace),
+    /// Move a window addressed by its handle to the specified workspace (a bar or panel is never focused)
+    #[clap(arg_required_else_help = true)]
+    MoveWindowToWorkspace(MoveWindowToWorkspace),
     /// Move the focused window to the specified workspace
     #[clap(arg_required_else_help = true)]
     MoveToNamedWorkspace(MoveToNamedWorkspace),
@@ -2223,6 +2234,12 @@ fn run(opts: Opts) -> eyre::Result<()> {
         }
         SubCommand::MoveToWorkspace(args) => {
             send_message(&SocketMessage::MoveContainerToWorkspaceNumber(args.target))?;
+        }
+        SubCommand::MoveWindowToWorkspace(args) => {
+            send_message(&SocketMessage::MoveWindowToWorkspaceNumber(
+                args.hwnd,
+                args.target,
+            ))?;
         }
         SubCommand::MoveToNamedWorkspace(args) => {
             send_message(&SocketMessage::MoveContainerToNamedWorkspace(

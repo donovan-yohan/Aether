@@ -1,4 +1,4 @@
-// Build as a Windows console test with C++17, shell32.lib, user32.lib and advapi32.lib.
+// Build as a Windows console test with C++17 and the launcher libraries from launcher/build.bat.
 // Only setupEnv runs. Never start, stop or connect to the installed shell.
 #include "../../launcher/CaelestiaShell.cpp"
 #include <iostream>

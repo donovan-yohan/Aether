@@ -12,26 +12,34 @@ Singleton {
 
     // ---- state the UI reads ----
     readonly property bool isConnected: Win.Network.hasInternet || Win.Network.ethernetConnected || active !== null
+    // On Wi-Fi even when Windows hides the network list (location access off, Windows 11 24H2+): `active`
+    // needs that list, so also trust the engine's activeSsid (it reports "Wi-Fi" then) and, for an older
+    // engine, internet without ethernet.
+    readonly property bool wifiConnected: active !== null || Win.Network.activeSsid !== "" || (Win.Network.hasInternet && !Win.Network.ethernetConnected)
+    readonly property string wifiSsid: active ? active.ssid : (Win.Network.activeSsid || (wifiConnected ? "Wi-Fi" : ""))
+    readonly property int wifiStrength: active ? (active.strength ?? 0) : (Win.Network.activeSignalQuality > 0 ? Win.Network.activeSignalQuality : (wifiConnected ? 70 : 0))
+    readonly property bool needsLocationPermission: Win.Network.needsLocationPermission
     readonly property bool connecting: Win.Network.wifiConnecting
-    property string activeInterface: active ? "Wi-Fi" : (Win.Network.ethernetConnected ? "Ethernet" : "")
-    property string activeConnection: active ? active.ssid : (Win.Network.ethernetConnected ? "Ethernet" : "")
+    property string activeInterface: wifiConnected ? "Wi-Fi" : (Win.Network.ethernetConnected ? "Ethernet" : "")
+    property string activeConnection: wifiConnected ? wifiSsid : (Win.Network.ethernetConnected ? "Ethernet" : "")
     readonly property bool wifiEnabled: Win.Network.wifiRadioOn
     readonly property bool scanning: Win.Network.wifiScanning
     property list<AccessPoint> networks: []
     readonly property AccessPoint active: networks.find(n => n && n.active) ?? null
     readonly property list<string> savedConnections: savedConnectionSsids
     readonly property list<string> savedConnectionSsids: networks.filter(n => n && n.lastIpcObject && n.lastIpcObject.hasProfile).map(n => n.ssid)
-    property var savedConnectionSecurity: ({})
     property var pendingConnection: null
     property var wirelessDeviceDetails: null
     property var ethernetDeviceDetails: null
     property string ethernetDataUsage: ""
     property string ethernetSpeed: ""
-    property list<EthernetDevice> ethernetDevices: []
-    readonly property EthernetDevice activeEthernet: ethernetDevices.find(d => d.connected) ?? null
+    // A plain array: a typed list<EthernetDevice> refused an object built during a reload ("Cannot append"
+    // across the old/new generation's types), left a null in it and line 31 then threw on .connected.
+    property var ethernetDevices: []
+    readonly property var activeEthernet: ethernetDevices.find(d => d?.connected) ?? null
     readonly property bool hasAvailableEthernet: ethernetDevices.length > 0
     property var deviceStatus: null
-    property var wirelessInterfaces: Win.Network.wifiAdapterPresent ? [{ device: "Wi-Fi", type: "wifi", state: Win.Network.wifiConnecting ? "connecting" : (active ? "connected" : "disconnected"), connection: active ? active.ssid : "" }] : []
+    property var wirelessInterfaces: Win.Network.wifiAdapterPresent ? [{ device: "Wi-Fi", type: "wifi", state: Win.Network.wifiConnecting ? "connecting" : (wifiConnected ? "connected" : "disconnected"), connection: wifiSsid }] : []
     property var ethernetInterfaces: Win.Network.ethernetConnected ? [{ device: "Ethernet", type: "ethernet", state: "connected", connection: "Ethernet" }] : []
 
     readonly property alias connectionCheckTimer: connectionCheckTimer

@@ -22,6 +22,8 @@ use crate::winevent_listener;
 struct Special {
     hwnds: Vec<isize>,
     shown: bool,
+    /// the monitor it was last shown on (Hyprland binds a special workspace to a monitor)
+    monitor: Option<usize>,
 }
 
 #[derive(Default)]
@@ -83,13 +85,68 @@ pub(crate) fn ordinary_focus_requested() {
     ORDINARY_FOCUS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
+static IDS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Hyprland's ids: `special` is -99, named special workspaces -98, -97, ... in order of first use
+pub fn special_id(name: &str) -> i64 {
+    if name == "special" {
+        return -99;
+    }
+    // an id is only handed out to a name that actually holds a window. Asking after a name that has none (a typo,
+    // or a client probing) used to take the next id for good and shift every real special workspace after it.
+    let has_windows = SPECIALS
+        .lock().named
+        .get(name)
+        .is_some_and(|s| s.hwnds.iter().any(|h| WindowsApi::is_window(*h)));
+    let mut ids = IDS.lock();
+    if let Some(i) = ids.iter().position(|n| n == name) {
+        return -98 + i as i64;
+    }
+    if !has_windows {
+        return -98 + ids.len() as i64;
+    }
+    ids.push(name.to_string());
+    -98 + (ids.len() - 1) as i64
+}
+
+/// (id, "special:name", windows, monitor) of the special workspaces that have windows (hyprctl workspaces)
+pub fn workspaces() -> Vec<(i64, String, usize, usize)> {
+    let list: Vec<(String, usize, usize)> = SPECIALS
+        .lock().named
+        .iter()
+        .map(|(n, s)| (n.clone(), s.hwnds.iter().filter(|h| WindowsApi::is_window(**h)).count(), s.monitor.unwrap_or(0)))
+        .filter(|(_, count, _)| *count > 0)
+        .collect();
+    list.into_iter().map(|(n, count, m)| (special_id(&n), format!("special:{n}"), count, m)).collect()
+}
+
+/// the special workspace shown on a monitor (hyprctl monitors' specialWorkspace)
+pub fn shown_on(monitor: usize) -> Option<(i64, String)> {
+    let name = SPECIALS.lock().named.iter().find(|(_, s)| s.shown && s.monitor == Some(monitor)).map(|(n, _)| n.clone())?;
+    Some((special_id(&name), format!("special:{name}")))
+}
+
+/// `activespecial>>special:name,MON` when shown, `activespecial>>,MON` when hidden
+fn announce(name: &str, shown: bool, mon: &str) {
+    let lines = if shown {
+        vec![format!("activespecial>>special:{name},{mon}"), format!("activespecialv2>>{},special:{name},{mon}", special_id(name))]
+    } else {
+        vec![format!("activespecial>>,{mon}"), format!("activespecialv2>>,,{mon}")]
+    };
+    super::ipc::broadcast_events(&lines);
+}
+
 /// komorebi must leave this window alone (it lives in a special workspace)
 pub fn is_special(hwnd: isize) -> bool {
     SPECIAL_HWNDS.lock().contains(&hwnd)
 }
 
 fn name_of(name: &str) -> String {
-    let name = name.trim().trim_start_matches("special").trim_start_matches(':');
+    // strip one prefix: "special:magic" -> "magic", bare "special" -> the unnamed scratchpad. `trim_start_matches`
+    // removed it as a *pattern*, so "specialnotes" came out as "notes" (a workspace that never existed)
+    let name = name.trim();
+    let name = name.strip_prefix("special:").unwrap_or(name);
+    let name = if name == "special" { "" } else { name };
     if name.is_empty() { "special".into() } else { name.to_string() }
 }
 
@@ -159,6 +216,7 @@ pub(super) fn move_window(
     canvas_release(hwnd);
     SPECIAL_HWNDS.lock().insert(hwnd);
     untile(wm, hwnd);
+    let focused_monitor = wm.focused_monitor_idx();
 
     let mut specials = SPECIALS.lock();
     let special = specials.named.entry(name.clone()).or_default();
@@ -166,12 +224,18 @@ pub(super) fn move_window(
     special.hwnds.push(hwnd);
     let apply = if special.shown || !silent {
         // Hyprland shows the special workspace when a window is moved there without `silent`
+        let was_shown = special.shown;
         special.shown = true;
+        let monitor = special.monitor.filter(|_| was_shown).unwrap_or(focused_monitor);
+        special.monitor = Some(monitor);
         let hwnds = special.hwnds.clone();
         let focus = specials.request_focus(&name, hwnd);
         drop(specials);
-        wm.focused_monitor()
-            .and_then(|monitor| place(&hwnds, monitor.work_area_size, focus))
+        let display = wm.monitors().get(monitor)?;
+        if !was_shown {
+            announce(&name, true, &display.name);
+        }
+        place(&hwnds, display.work_area_size, focus)
     } else {
         Window::from(hwnd).hide();
         None
@@ -183,11 +247,15 @@ pub(super) fn move_window(
 /// `togglespecialworkspace name`
 pub fn toggle(wm: &Arc<Mutex<WindowManager>>, name: &str) {
     let name = name_of(name);
+    let focused_monitor = wm.lock().focused_monitor_idx();
     let mut specials = SPECIALS.lock();
     let special = specials.named.entry(name.clone()).or_default();
     prune(special);
     special.shown = !special.shown;
-    let (shown, hwnds) = (special.shown, special.hwnds.clone());
+    if special.shown {
+        special.monitor = Some(focused_monitor);
+    }
+    let (shown, hwnds, monitor) = (special.shown, special.hwnds.clone(), special.monitor);
     let focus = if shown {
         hwnds.last().map(|&hwnd| specials.request_focus(&name, hwnd))
     } else {
@@ -197,9 +265,15 @@ pub fn toggle(wm: &Arc<Mutex<WindowManager>>, name: &str) {
         None
     };
     drop(specials);
+    let (display, area) = {
+        let manager = wm.lock();
+        let target = monitor.and_then(|index| manager.monitors().get(index));
+        (target.map(|m| m.name.clone()).unwrap_or_default(), target.map(|m| m.work_area_size))
+    };
+    announce(&name, shown, &display);
     tracing::info!("hypr: special:{name} {} ({} windows)", if shown { "shown" } else { "hidden" }, hwnds.len());
     if let Some(focus) = focus {
-        if let Some(area) = focused_work_area(wm)
+        if let Some(area) = area
             && let Some(apply) = place(&hwnds, area, focus)
         {
             apply();
@@ -686,6 +760,8 @@ mod tests {
     fn names() {
         assert_eq!(name_of("magic"), "magic");
         assert_eq!(name_of("special:magic"), "magic");
+        assert_eq!(name_of("specialnotes"), "specialnotes");   // a name that merely starts with "special"
+        assert_eq!(name_of("special"), "special");
         assert_eq!(name_of(""), "special");
         assert_eq!(name_of("special"), "special");
     }

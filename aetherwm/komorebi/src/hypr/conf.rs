@@ -28,6 +28,8 @@ pub struct HyprConf {
     pub env: Vec<(String, String)>,
     pub beziers: Vec<Bezier>,
     pub animations: Vec<Animation>,
+    /// `hl.dispatch(...)` calls a Lua config made while loading (hyprctl eval runs them)
+    pub dispatches: Vec<String>,
     /// files read, in order (main file first)
     pub files: Vec<PathBuf>,
     /// "file:line: message" for lines that could not be understood
@@ -444,6 +446,7 @@ fn parse_bind(key: &str, value: &str, submap: Option<String>) -> Option<Bind> {
     Some(Bind { flags, mods, key, dispatcher, arg, submap, description })
 }
 
+/// the matcher names a v2 `field:regex` may use (rules::compile understands exactly these)
 fn known_matcher(name: &str) -> bool {
     matches!(name.trim().to_ascii_lowercase().replace('_', "").as_str(), "class" | "title" | "initialclass" | "initialtitle")
 }
@@ -527,14 +530,16 @@ mod tests {
     #[test]
     fn window_rules_all_syntaxes() {
         let c = parse(
-            "windowrule = float, ^(pavucontrol)$\nwindowrule = float, title:^(Picture-in-Picture)$\nwindowrulev2 = opacity 0.9 0.8, class:^(kitty)$, title:^(.*)$\nwindowrule = workspace 3 silent, class:^(discord)$\n",
+            "windowrule = float, ^(pavucontrol)$\nwindowrule = float, title:^(Picture-in-Picture)$\nwindowrulev2 = opacity 0.9 0.8, class:^(kitty)$, title:^(.*)$\nwindowrule = workspace 3 silent, class:^(discord)$\nwindowrule = float, ^(amule:.+)$\n",
         );
-        assert_eq!(c.window_rules.len(), 4);
+        assert_eq!(c.window_rules.len(), 5);
         assert_eq!(c.window_rules[0].matchers, vec![("class".into(), "^(pavucontrol)$".into())]);
         assert_eq!(c.window_rules[1].matchers, vec![("title".into(), "^(Picture-in-Picture)$".into())]);
         assert_eq!(c.window_rules[2].rule, "opacity 0.9 0.8");
         assert_eq!(c.window_rules[2].matchers.len(), 2);
         assert_eq!(c.window_rules[3].rule, "workspace 3 silent");
+        // a colon inside a v1 class regex is not a field separator
+        assert_eq!(c.window_rules[4].matchers, vec![("class".into(), "^(amule:.+)$".into())]);
     }
 
     #[test]

@@ -91,6 +91,7 @@ class Taskbar: public QObject {
 	// clang-format off
 	Q_PROPERTY(bool hoverOnly READ hoverOnly WRITE setHoverOnly NOTIFY hoverOnlyChanged);
 	Q_PROPERTY(bool revealOnHover READ revealOnHover WRITE setRevealOnHover NOTIFY revealOnHoverChanged);
+	Q_PROPERTY(bool peek READ revealOnHover WRITE setRevealOnHover NOTIFY revealOnHoverChanged);
 	// clang-format on
 
 public:

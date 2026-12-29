@@ -232,6 +232,7 @@ impl Workspace {
 }
 struct Reveal;
 impl Reveal {
+    fn is_active(&self) -> bool { self.visit_id().is_some() }
     fn visit_id(&self) -> Option<std::num::NonZeroU64> { None }
     fn unchanged_input(&self, _: u64) -> bool { false }
 }
@@ -252,7 +253,11 @@ impl Monitor {
     }
     fn update_focused_workspace(&self, _: Option<()>) -> Result<()> { Ok(()) }
 }
+fn record_foreground(_: isize) {}
+fn clicked_monitor_surface(_: Window) -> bool { false }
+fn closed_window_had_focus(_: isize) -> bool { false }
 struct WindowManager {
+    follow_ups: (), has_pending_raise_op: bool,
     monitor: usize, monitors: Vec<Monitor>, desktop_presentation_owners: Option<HashMap<isize, (u32,u32)>>,
     virtual_desktop_id: Option<Vec<u8>>, known_hwnds: HashMap<isize, (usize,usize)>,
     already_moved_window_handles: Mutex<HashSet<isize>>,
@@ -269,6 +274,14 @@ impl StaticConfig {
 }
 impl AsRef<()> for WindowManager { fn as_ref(&self) -> &() { &() } }
 impl WindowManager {
+    fn monitor_idx_from_current_pos(&self) -> Option<usize> { Some(1) }
+    fn focused_workspace_for_monitor_idx_mut(&mut self, idx: usize) -> Result<&mut Workspace> {
+        self.monitors[idx].focused_workspace_mut().ok_or(())
+    }
+    fn update_focused_workspace_by_monitor_idx(&mut self, idx: usize) -> Result<()> {
+        self.monitors[idx].update_focused_workspace(self.work_area_offset)
+    }
+    fn focus_after_close(&mut self, _: usize) -> Result<()> { unreachable!() }
     fn desktop_foreground_app(hwnd: isize) -> bool { hwnd > 0 }
     fn monitor_idx_from_window(&self, window: Window) -> Option<usize> { (window.hwnd != 17).then_some(1) }
     fn focused_monitor_idx(&self) -> usize { self.monitor }
@@ -316,6 +329,7 @@ impl WindowManager {
                 self.unmanages.push(window.hwnd);
             }
             WindowManagerEvent::Show(_, window) | WindowManagerEvent::Uncloak(_, window) | WindowManagerEvent::Manage(window) => {
+                /* CURSOR_PLACEMENT */
                 let mut needs_reconciliation = None;
                 let mut proceed = true;
                 /* RECONCILE */
@@ -368,6 +382,7 @@ fn new_model(armed: bool) -> WindowManager {
         virtual_desktop_id: None, known_hwnds: [(71, (1,2))].into_iter().collect(),
         already_moved_window_handles: Mutex(std::sync::Mutex::new(HashSet::new())),
         mouse_follows_focus: false, work_area_offset: None, admissions: vec![], unmanages: vec![], command_listener: Listener,
+        follow_ups: (), has_pending_raise_op: false,
     }
 }
 fn observed(kind: WinEvent, hwnd: isize, child: i32, tick: u32) -> WindowManagerEvent {
@@ -861,7 +876,7 @@ const CTRL: u8 = 2;
 const ALT: u8 = 4;
 const SUPER: u8 = 8;
 const HC_ACTION: u32 = 0;
-struct KBDLLHOOKSTRUCT { flags: Flag, vkCode: u32, dwExtraInfo: usize }
+struct KBDLLHOOKSTRUCT { flags: Flag, vkCode: u32, dwExtraInfo: usize, time: u32 }
 static MODS: AtomicU8 = AtomicU8::new(0);
 static OTHER_KEY: AtomicBool = AtomicBool::new(false);
 struct Mutex<T>(std::sync::Mutex<T>);
@@ -870,7 +885,6 @@ impl<T> Mutex<T> {
     fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
     fn read(&self) -> MutexGuard<'_, T> { self.lock() }
 }
-static HELD: LazyLock<Mutex<Option<HashSet<u32>>>> = LazyLock::new(|| Mutex::new(None));
 static TABLE: LazyLock<Mutex<Vec<Compiled>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 #[derive(PartialEq, Copy, Clone)]
 enum Trigger { Key(u32) }
@@ -883,16 +897,32 @@ unsafe fn CallNextHookEx(_: Option<()>, _: i32, _: WPARAM, _: LPARAM) -> LRESULT
     DELIVERED.set(DELIVERED.get() + 1);
     LRESULT(0)
 }
-fn modifier_bit(vk: u32) -> u8 { match vk { 0x5b => SUPER, 0x10 => SHIFT, 0x11 => CTRL, 0x12 => ALT, _ => 0 } }
 fn matching(_: Trigger, _: u8, released: bool) -> Vec<Bind> {
     if released { Vec::new() } else { MATCHED.with_borrow(Clone::clone) }
 }
 fn queue(_: &Bind) {}
 fn inject_mask() {}
-/* KEYBOARD */
-fn key(vk: u32, flags: u32) {
-    let data = KBDLLHOOKSTRUCT { flags: Flag(flags), vkCode: vk, dwExtraInfo: 0 };
-    unsafe { keyboard_proc(0, WPARAM(0), LPARAM(&data as *const _ as isize)); }
+mod game_mode { pub fn active() -> bool { false } }
+use hook::key;
+mod hook {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    thread_local! { static DOWN: RefCell<HashSet<u32>> = RefCell::new(HashSet::new()); }
+    #[allow(non_snake_case)]
+    mod windows { pub mod Win32 { pub mod UI { pub mod Input { pub mod KeyboardAndMouse {
+        pub unsafe fn GetAsyncKeyState(vk: i32) -> i16 {
+            if crate::hook::DOWN.with_borrow(|keys| keys.contains(&(vk as u32))) { i16::MIN } else { 0 }
+        }
+    }}}}}
+    /* KEYBOARD */
+    pub(super) fn key(vk: u32, flags: u32) {
+        let data = KBDLLHOOKSTRUCT { flags: Flag(flags), vkCode: vk, dwExtraInfo: 0, time: 100 };
+        unsafe { keyboard_proc(0, WPARAM(0), LPARAM(&data as *const _ as isize)); }
+        // GetAsyncKeyState sees the previous state until this hook returns.
+        DOWN.with_borrow_mut(|keys| {
+            if flags & LLKHF_UP.0 != 0 { keys.remove(&vk); } else { keys.insert(vk); }
+        });
+    }
 }
 
 #[test]
@@ -962,6 +992,21 @@ fn explicit_unmanage_hands_off_inverse_only_after_last_membership_and_matching_o
         wm.consume(event).unwrap();
         let expected = if explicit && !replaced && !peer_member { vec![71] } else { vec![] };
         assert_eq!(DETACH_RELEASES.take(), expected, "explicit Unmanage did not hand off its desktop inverse");
-        assert_eq!(wm.focused_workspace().unwrap().contains_window(71), replaced);
+        assert_eq!(wm.focused_workspace().unwrap().contains_window(71), replaced,
+                   "explicit={explicit} replaced={replaced} peer_member={peer_member}");
+        assert_eq!(wm.monitors[0].workspaces[0].contains_window(71), peer_member);
     }
+}
+
+#[test]
+fn explicit_unmanage_finds_the_only_membership_on_an_unfocused_monitor() {
+    let mut wm = setup(true, true);
+    wm.monitors[1].focus_workspace(2).unwrap();
+    let owner = OWNER.get();
+    DETACH_CUSTODY.with_borrow_mut(|m| m.insert(71, owner));
+    assert!(wm.monitors[1].workspaces[2].contains_window(71));
+    wm.consume(WindowManagerEvent::UnmanageExplicit(Window::from(71), owner)).unwrap();
+    assert!(!wm.monitors[1].workspaces[2].contains_window(71));
+    assert_eq!(wm.focused_monitor_idx(), 0);
+    assert_eq!(DETACH_RELEASES.take(), vec![71]);
 }

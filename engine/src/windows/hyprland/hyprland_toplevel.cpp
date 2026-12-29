@@ -36,7 +36,12 @@ HyprlandToplevel::HyprlandToplevel(HyprlandIpc* ipc, TrackedWindow* window)
 		// the Hyprland window manager knows where every window really is
 		if (this->ipc->wmMode()) {
 			const auto workspace = this->ipc->wmWorkspaceForAddress(this->mAddress);
-			return {workspace.value_or(nullptr), !workspace.has_value()};
+			if (workspace.has_value()) return {*workspace, false};
+			this->ipc->bindableMonitorsVersion().value();
+			if (auto* monitor = this->ipc->monitorForScreen(window->bindableScreen().value())) {
+				return {monitor->bindableActiveWorkspace().value(), true};
+			}
+			return {nullptr, true};
 		}
 		auto desktop = window->bindableDesktop().value();
 		if (desktop < 0) return {nullptr, true};
@@ -44,7 +49,8 @@ HyprlandToplevel::HyprlandToplevel(HyprlandIpc* ipc, TrackedWindow* window)
 	});
 	this->bWorkspace.setBinding([this]() {
 		auto assignment = this->bWorkspaceAssignment.value();
-		return assignment.fallback ? this->ipc->bindableFocusedWorkspace().value() : assignment.workspace;
+		if (!assignment.fallback || assignment.workspace) return assignment.workspace;
+		return this->ipc->bindableFocusedWorkspace().value();
 	});
 
 	this->bMonitor.setBinding([this, window]() -> HyprlandMonitor* {

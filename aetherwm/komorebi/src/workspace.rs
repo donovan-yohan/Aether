@@ -1347,7 +1347,7 @@ impl Workspace {
                                     WindowsApi::restore_window(window.hwnd);
                                 }
                             }
-                            moves.push((*window, *layout, false));
+                            moves.push((*window, crate::hypr::actions::pseudo_rect(window.hwnd, *layout), false));
                         }
                     } else if let Some(projection) = &mut projection {
                         projection.push(None);
@@ -1364,7 +1364,7 @@ impl Workspace {
             for (window, rect, top) in moves {
                 WindowsApi::position_window_without_waiting(window.hwnd, &rect, top)?;
             }
-        } else if !moves.is_empty() {
+        } else if !moves.is_empty() || !crate::animation::PENDING_FLOATS.lock().is_empty() {
             let targets = moves
                 .iter()
                 .map(|(window, rect, top)| (window.hwnd, *rect, *top))

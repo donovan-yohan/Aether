@@ -20,7 +20,7 @@ PageBase {
     title: Tr.tr("Windows")
 
     readonly property string pkg: WinSettings.packageDir
-    readonly property string launcher: pkg ? `${pkg}/Caelestia.exe` : ""
+    readonly property string launcher: pkg ? `${pkg}/Aether.exe` : ""
     readonly property string qsExe: pkg ? `${pkg}/qs/qs.exe` : ""
     readonly property string localAppData: (Quickshell.env("LOCALAPPDATA") || "").replace(/\\/g, "/")
     readonly property list<MenuItem> backdropItems: [
@@ -51,7 +51,7 @@ PageBase {
     }
 
     // (PageBase's children go into its scroll area, which only takes Items - helpers live in properties)
-    // ---- start with Windows: a Run entry that starts Caelestia.exe ----
+    // ---- start with Windows: a Run entry that starts Aether.exe ----
     readonly property Process runQuery: Process {
         running: true
         command: ["reg.exe", "query", root.runKey, "/v", "Caelestia"]
@@ -136,7 +136,7 @@ PageBase {
             first: true
             last: true
             text: Tr.tr("Start Caelestia when you sign in")
-            subtext: root.launcher ? root.win(root.launcher) : Tr.tr("Start Caelestia with Caelestia.exe to use this")
+            subtext: root.launcher ? root.win(root.launcher) : Tr.tr("Start Caelestia with Aether.exe to use this")
             enabled: root.launcher.length > 0
             checked: root.startsWithWindows
             onToggled: root.runSet.exec(checked
@@ -154,23 +154,34 @@ PageBase {
             text: Tr.tr("Use Caelestia's lock screen")
             subtext: WinSettings.useWindowsLock
                 ? Tr.tr("Off: locking shows the Windows lock screen")
-                : Tr.tr("Drawn over the desktop: Ctrl+Alt+Del still reaches Windows, so for the strongest lock turn this off.")
+                : Tr.tr("Drawn over the desktop. If Aether is closed while locked (eg. from Task Manager), Windows locks.")
             checked: !WinSettings.useWindowsLock
             onToggled: WinSettings.lockStyle = checked ? "caelestia" : "windows"
+        }
+
+        ToggleRow {
+            visible: !WinSettings.useWindowsLock
+            text: Tr.tr("Also lock Windows")
+            subtext: WinSettings.lockWindowsToo
+                ? Tr.tr("Locking locks Windows too: sign in to Windows, then unlock Aether. Ctrl+Alt+Del cannot get past.")
+                : Tr.tr("Off: only Aether's lock is shown")
+            checked: WinSettings.lockWindowsToo
+            onToggled: WinSettings.lockWindowsToo = checked
         }
 
         ToggleRow {
             text: Tr.tr("Show your desktop behind the lock")
             subtext: GlobalConfig.lock.useWallpaper
                 ? Tr.tr("Off: your wallpaper is shown behind the lock")
-                : Tr.tr("A blurred picture of the screen as it was when you locked")
+                : Tr.tr("Your live desktop, blurred: what moves behind the lock stays visible")
             checked: !GlobalConfig.lock.useWallpaper
             onToggled: GlobalConfig.lock.useWallpaper = !checked
         }
 
         StepperRow {
             label: Tr.tr("Background blur")
-            subtext: Tr.tr("0 = sharp, 100 = only colours")
+            subtext: GlobalConfig.lock.useWallpaper ? Tr.tr("0 = sharp, 100 = only colours")
+                                                    : Tr.tr("0 = sharp, above 0 = Windows' blur (one strength)")
             value: Math.round(WinSettings.lockBlur * 100)
             from: 0
             to: 100
@@ -200,11 +211,11 @@ PageBase {
         TextFieldRow {
             id: pinRow
 
-            label: WinSettings.hasPin ? Tr.tr("Change lock PIN") : Tr.tr("Set a lock PIN")
+            label: WinSettings.hasPin ? Tr.tr("Change Aether password") : Tr.tr("Set an Aether password")
             subtext: WinSettings.hasPin
-                ? Tr.tr("The lock asks for your Caelestia PIN. Type a new one and press Enter to change it.")
-                : Tr.tr("No PIN: the lock asks for your Windows password (with no Windows password, Enter unlocks).")
-            placeholderText: WinSettings.hasPin ? "••••" : Tr.tr("new PIN")
+                ? Tr.tr("The lock opens with your Aether password or your Windows password. Type a new one and press Enter to change it.")
+                : Tr.tr("The lock opens with your Windows password. With no Windows password, set an Aether password here (until then, Enter unlocks).")
+            placeholderText: WinSettings.hasPin ? "••••" : Tr.tr("new password")
             smallField: true
             Component.onCompleted: field.echoMode = TextInput.Password
             onEditingFinished: v => {
@@ -218,8 +229,8 @@ PageBase {
         RowButton {
             visible: WinSettings.hasPin
             icon: "lock_open"
-            text: Tr.tr("Remove the PIN")
-            subtext: Tr.tr("Go back to unlocking with the Windows password")
+            text: Tr.tr("Remove the Aether password")
+            subtext: Tr.tr("Only the Windows password opens the lock")
             onClicked: WinSettings.clearPin()
         }
 
@@ -405,7 +416,7 @@ PageBase {
             last: true
             icon: "power_settings_new"
             text: Tr.tr("Quit Caelestia")
-            subtext: Tr.tr("Start it again from Caelestia.exe or the Start menu")
+            subtext: Tr.tr("Start it again from Aether.exe or the Start menu")
             disabled: root.launcher.length === 0
             onClicked: Quickshell.execDetached([root.launcher, "--stop"])
         }

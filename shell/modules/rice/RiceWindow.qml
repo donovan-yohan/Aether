@@ -13,6 +13,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Widgets
 import Quickshell.Windows as Win
+import qs.modules.aetherbar
 import Caelestia.Config
 import Caelestia.Multimedia
 import qs.components
@@ -20,10 +21,20 @@ import qs.services
 import qs.utils
 import qs.modules.userpanel
 import qs.modules.aethersettings as AS
+import qs.noctalia.Services.UI as NUi
 import "pieceCatalog.js" as Pieces
 
 FloatingWindow {
     id: win
+
+    // desktop-widget editing happens on the desktop itself: get out of the way the moment edit mode starts
+    Connections {
+        target: NUi.DesktopWidgetRegistry
+        function onEditModeChanged(): void {
+            if (NUi.DesktopWidgetRegistry.editMode)
+                win.close();
+        }
+    }
 
     property string startTab: "overview"
     property string tab: startTab === "setup" ? "overview" : startTab
@@ -42,28 +53,29 @@ FloatingWindow {
         { id: "end4", name: "end-4 illogical-impulse", colour: "#ffb4ab", ported: true, blurb: "Material bar, sidebars, overview" },
         { id: "ryoku", name: "Ryoku", colour: "#e86a6a", ported: true, blurb: "A whole desktop: top bar, Stage, dock" },
         { id: "debian", name: "Debian (GNOME)", colour: "#d70a53", ported: true, blurb: "Debian 13 GNOME: black top bar, calendar, quick settings" },
-        { id: "serp", name: "serpantinum", colour: "#b8a4ff", ported: true, blurb: "Widget bar, floating panels, guide (AGPL-3.0)" }
+        { id: "serp", name: "serpantinum", colour: "#b8a4ff", ported: true, blurb: "Widget bar, floating panels, guide (AGPL-3.0)" },
+        { id: "dss", name: "DarkShadowShell", colour: "#9fb4ff", ported: true, blurb: "Dynamic island bar, menus, widgets, dock (MIT)" }
     ]
 
     // the pieces. mix = the WinSettings choice; from = which shells can draw it; options = config sources
     readonly property var tabs: [
         { id: "overview", name: "Overview", icon: "dashboard", desc: "Your rice at a glance" },
-        { id: "bar", name: "Bar", icon: "toolbar", desc: "The bar along the screen edge", mix: "mixBar", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "debian", "serp"],
+        { id: "bar", name: "Bar", icon: "toolbar", desc: "The bar along the screen edge", mix: "mixBar", user: "bars", from: ["aether", "caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "debian", "serp", "dss"],
           options: [{ shell: "caelestia", file: "windows.json", include: "^barPieces$", title: "Widgets from the other shells (in the end-4, Noctalia, DMS and Zenith bars)", multiChoices: { barPieces: Pieces.barWidgets } },
               { shell: "caelestia", file: "bar.json" }, { shell: "caelestia", file: "taskbar.json", title: "Caelestia · running apps" }, { shell: "noctalia", section: "bar" }] },
-        { id: "notifs", name: "Notifications", icon: "notifications", desc: "Pop-ups and history", mix: "mixNotifs", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "serp"],
+        { id: "notifs", name: "Notifications", icon: "notifications", desc: "Pop-ups and history", mix: "mixNotifs", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "serp", "dss"],
           options: [{ shell: "caelestia", file: "notifs.json" }, { shell: "caelestia", file: "windows.json", include: "^notif", title: "Caelestia · which monitor" }, { shell: "noctalia", section: "notifications" }] },
-        { id: "osd", name: "On-screen display", icon: "tune", desc: "Volume and brightness pop-up", mix: "mixOsd", user: "osd", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "serp"],
+        { id: "osd", name: "On-screen display", icon: "tune", desc: "Volume and brightness pop-up", mix: "mixOsd", user: "osd", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "serp", "dss"],
           options: [{ shell: "caelestia", file: "osd.json" }, { shell: "noctalia", section: "osd" }] },
-        { id: "launcher", name: "Launcher", icon: "apps", desc: "What the launcher key opens", mix: "mixLauncher", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "serp"],
+        { id: "launcher", name: "Launcher", icon: "apps", desc: "What the launcher key opens", mix: "mixLauncher", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "serp", "dss"],
           options: [{ shell: "caelestia", file: "launcher.json" }, { shell: "noctalia", section: "appLauncher" }] },
         { id: "lock", name: "Lock screen", icon: "lock", desc: "What locking shows - and its features", mix: "mixLock", user: "lock", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku"],
-          options: [{ shell: "caelestia", file: "lock.json" }, { shell: "caelestia", file: "windows.json", include: "^lock", title: "Caelestia · pieces from other shells, live monitors, blur, style", choices: { lockClock: Pieces.lockPieces, lockMedia: Pieces.lockPieces, lockWallpaper: Pieces.lockWallpaper } }, { shell: "noctalia", section: "general", include: "lock", title: "Noctalia · lock screen" }] },
+          options: [{ shell: "caelestia", file: "lock.json" }, { shell: "caelestia", file: "windows.json", include: "^lock", title: "Caelestia · pieces from other shells, live monitors, blur, style", choices: { lockClock: Pieces.lockPieces, lockFace: Pieces.lockFaces, lockFacePlace: Pieces.lockFacePlaces, lockMedia: Pieces.lockPieces, lockWallpaper: Pieces.lockWallpaper } }, { shell: "noctalia", section: "general", include: "lock", title: "Noctalia · lock screen" }] },
         { id: "wallpaper", name: "Wallpaper & desktop", icon: "wallpaper", desc: "Wallpaper, desktop clock", mix: "mixWallpaper", from: ["caelestia", "noctalia", "dms", "end4", "ryoku", "serp"],
           options: [{ shell: "caelestia", file: "background.json" }, { shell: "noctalia", section: "wallpaper" }] },
-        { id: "dock", name: "Dock", icon: "dock_to_bottom", desc: "A dock of your apps", mix: "mixDock", from: ["noctalia", "dms", "end4", "ryoku", "serp"],
+        { id: "dock", name: "Dock", icon: "dock_to_bottom", desc: "A dock of your apps", mix: "mixDock", from: ["noctalia", "dms", "end4", "ryoku", "serp", "dss"],
           options: [{ shell: "noctalia", section: "dock" }] },
-        { id: "widgets", name: "Desktop widgets", icon: "widgets", desc: "Clocks, media and more on the desktop", mix: "mixDesktopWidgets", from: ["noctalia", "dms", "ryoku", "serp"],
+        { id: "widgets", name: "Desktop widgets", icon: "widgets", desc: "Clocks, media and more on the desktop", mix: "mixDesktopWidgets", from: ["noctalia", "dms", "ryoku", "serp", "dss"],
           options: [{ shell: "noctalia", section: "desktopWidgets" }] },
         { id: "titlebars", name: "Title bars", icon: "web_asset", desc: "The title bar Windows draws on apps - theme it Linux-style or strip it for a Hyprland look", mix: "titleBars",
           choices: [{ id: "system", name: "Windows", colour: "#8a8f98", ported: true, blurb: "As Windows draws them" }, { id: "themed", name: "Themed", colour: "#9ecbff", ported: true, blurb: "Linux-style, in your colours" }, { id: "strip", name: "Stripped", colour: "#ffb4ab", ported: true, blurb: "Gone; Super+drag moves windows" }],
@@ -99,6 +111,7 @@ FloatingWindow {
         { kind: "mods", title: "Mods", icon: "extension", how: "toggle" },
         { kind: "panels", title: "Panels", icon: "web_asset", how: "open" },
         { kind: "lock", title: "Lock screens", icon: "lock", how: "use", key: "mixLock" },
+        { kind: "bars", title: "Whole bars", icon: "toolbar", how: "use", key: "mixBar" },
         { kind: "osd", title: "Volume / brightness pop-ups", icon: "tune", how: "use", key: "mixOsd" },
         { kind: "skins", title: "Skins (themes for this window)", icon: "palette", how: "skin" }
     ]
@@ -130,7 +143,7 @@ FloatingWindow {
     }
     // which bar takes your widgets: Caelestia's (bar.json entries), Ryoku's (the strip Aether lays over it) or the
     // end-4 / Noctalia / DMS / Zenith bars (barPieces)
-    readonly property string pieceBar: WinSettings.mixBar === "caelestia" ? "caelestia" : WinSettings.mixBar === "ryoku" ? "ryoku" : "other"
+    readonly property string pieceBar: WinSettings.mixBar === "aether" ? "aether" : WinSettings.mixBar === "caelestia" ? "caelestia" : WinSettings.mixBar === "ryoku" ? "ryoku" : "other"
     function barEntryIndex(id: string): int {
         const v = GlobalConfig.bar.entries.values;
         for (let i = 0; i < v.length; i++)
@@ -141,6 +154,8 @@ FloatingWindow {
     function onBar(name: string): bool {
         piecesTick;
         const id = `user:${name}`;
+        if (pieceBar === "aether")
+            return AetherBarConfig.hasAny(id);
         if (pieceBar === "caelestia") {
             const i = barEntryIndex(id);
             return i >= 0 && GlobalConfig.bar.entries.values[i].enabled;
@@ -149,7 +164,13 @@ FloatingWindow {
     }
     function setOnBar(name: string, on: bool): void {
         const id = `user:${name}`;
-        if (pieceBar === "caelestia") {
+        if (pieceBar === "aether") {
+            for (const z of ["start", "center", "end", "railStart", "railItems", "railEnd"])
+                if (!on && AetherBarConfig.zone(z).indexOf(id) >= 0)
+                    AetherBarConfig.setZone(z, AetherBarConfig.zone(z).filter(x => x !== id));
+            if (on && !AetherBarConfig.hasAny(id))
+                AetherBarConfig.addWidget(id, "end");
+        } else if (pieceBar === "caelestia") {
             const i = barEntryIndex(id);
             if (i >= 0)
                 GlobalConfig.bar.entries.at(i).enabled = on;
@@ -163,7 +184,7 @@ FloatingWindow {
         piecesTick++;
     }
     readonly property var ryokuEdges: ["top-left", "top", "top-right", "right", "bottom-right", "bottom", "bottom-left", "left"]
-    // ---- Quickshell configs: ~/.config/quickshell/<name>/shell.qml, like Linux (Caelestia.exe makes aether + ryoku)
+    // ---- Quickshell configs: ~/.config/quickshell/<name>/shell.qml, like Linux (Aether.exe makes aether + ryoku)
     readonly property string qsConfigDir: `${Paths.home}/.config/quickshell`
     property int configsTick: 0   // bump to list the folder again
     readonly property var qsConfigs: {
@@ -409,6 +430,68 @@ FloatingWindow {
             UserExt.scanConfigs();
         }
     }
+    // port a Linux shell (assets/port-shell.ps1): get it like installConfig, apply the Windows fixes every shell needs,
+    // compile every QML file and list what still fails. A config already here (name, no source) is fixed + checked again.
+    property string portStatus: ""
+    property var portFails: []       // ["file :: error", ...] from the last port's check
+    property string portDone: ""     // the config the last port made ("" = none / failed)
+    function portShell(source: string, name: string): void {
+        source = String(source ?? "").trim();
+        name = String(name ?? "").trim();
+        if ((!source && !name) || portProc.running)
+            return;
+        const args = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", Quickshell.shellPath("assets/port-shell.ps1")];
+        if (launcher)
+            args.push("-Launcher", launcher);
+        if (/^https?:\/\//.test(source))
+            args.push("-Url", source);
+        else if (source)
+            args.push("-Folder", source);
+        if (name)
+            args.push("-Name", name);
+        portStatus = "Porting…";
+        portFails = [];
+        portDone = "";
+        portProc.last = "";
+        portProc.fails = [];
+        portProc.target = source ? "" : name;
+        portProc.command = args;
+        portProc.running = true;
+    }
+    Process {
+        id: portProc
+
+        property string last: ""
+        property string check: ""
+        property string target: ""   // the config being ported again ("" = a new one)
+        property var fails: []
+        stdout: SplitParser {
+            onRead: raw => {
+                const line = raw.replace(/\r$/, "");   // PowerShell ends lines with \r\n
+                if (!line.trim())
+                    return;
+                if (line.startsWith("PORT FAIL "))
+                    portProc.fails = portProc.fails.concat([line.slice(10)]);
+                else if (line.startsWith("PORT CHECK "))
+                    portProc.check = line.slice(11);
+                else if (/^(OK|ERROR) /.test(line))
+                    portProc.last = line;
+                else
+                    win.portStatus = line;
+            }
+        }
+        onExited: {
+            const ok = /^OK (.+)$/.exec(last);
+            win.portFails = fails;
+            win.portDone = ok ? ok[1] : "";
+            win.portStatus = ok ? (fails.length ? `Ported "${ok[1]}" - ${check}: the files below need a hand (the rest is fixed). Run it from the list above`
+                    : `Ported "${ok[1]}" - ${check || "not checked"}. Press Run on it above (Super+Escape comes back to Aether)`)
+                : (last.replace(/^ERROR /, "Didn't work: ") || "Didn't work");
+            check = "";
+            win.configsTick++;
+            UserExt.scanConfigs();
+        }
+    }
     readonly property var current: tabs.find(t => t.id === tab) ?? tabs[0]
 
     // ---- looks: one click sets every piece (the "what should Aether look like" cards)
@@ -428,7 +511,9 @@ FloatingWindow {
         { id: "ryoku", name: "Ryoku", colour: "#e86a6a", icon: "landscape", blurb: "A whole desktop: top bar, Stage, dock, sidebar",
           mix: { mixBar: "ryoku", mixLauncher: "ryoku", mixNotifs: "ryoku", mixOsd: "ryoku", mixLock: "ryoku", mixWallpaper: "ryoku", mixDock: "ryoku", mixDesktopWidgets: "ryoku" } },
         { id: "serp", name: "serpantinum", colour: "#b8a4ff", icon: "widgets", blurb: "A widget bar with floating panels and serp's guide",
-          mix: { mixBar: "serp", mixLauncher: "serp", mixNotifs: "serp", mixOsd: "serp", mixLock: "caelestia", mixWallpaper: "caelestia", mixDock: "off", mixDesktopWidgets: "off" } }
+          mix: { mixBar: "serp", mixLauncher: "serp", mixNotifs: "serp", mixOsd: "serp", mixLock: "caelestia", mixWallpaper: "caelestia", mixDock: "off", mixDesktopWidgets: "off" } },
+        { id: "dss", name: "DarkShadowShell", colour: "#9fb4ff", icon: "dark_mode", blurb: "A dynamic island bar with DarkShadowShell's menus, desktop widgets and dock",
+          mix: { mixBar: "dss", mixLauncher: "dss", mixNotifs: "dss", mixOsd: "dss", mixLock: "caelestia", mixWallpaper: "caelestia", mixDock: "dss", mixDesktopWidgets: "dss" } }
     ]
     function presetActive(p: var): bool {
         return Object.keys(p.mix).every(k => WinSettings[k] === p.mix[k]);
@@ -453,7 +538,7 @@ FloatingWindow {
     }
 
     // ---- start with Windows (the same Run entry as Settings > Windows)
-    readonly property string launcher: WinSettings.packageDir ? `${WinSettings.packageDir}/Caelestia.exe` : ""
+    readonly property string launcher: WinSettings.packageDir ? `${WinSettings.packageDir}/Aether.exe` : ""
     readonly property string runKey: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
     property bool startsWithWindows: false
     Process {
@@ -473,8 +558,8 @@ FloatingWindow {
                        : ["reg.exe", "delete", win.runKey, "/v", "Caelestia", "/f"]);
     }
 
-    // ---- Aether tiling (the komorebi fork). Komorebi's license only allows sharing its source, so the installer
-    // carries the source and it is built here, on this PC, after the user agrees to the license (personal use).
+    // ---- Aether tiling (the komorebi fork). It ships ready-built (LGUG2Z's permission, PERMISSION.md) and
+    // build-aether-tiling.ps1 puts it in place after the user agrees to the license (personal use).
     readonly property string tilingDir: WinSettings.packageDir ? `${WinSettings.packageDir}/extras/aether-tiling` : ""
     readonly property bool tilingShipped: !!tilingDir && Win.FsUtils.classify(`${tilingDir}/LICENSE.md`) === "file"
     property bool tilingAgreed: false
@@ -523,6 +608,10 @@ FloatingWindow {
     }
     function close(): void {
         win.visible = false;
+    }
+    // a page inside this window can ask it to get out of the way (Noctalia's desktop-widget edit button does)
+    function closeRequested(): void {
+        close();
     }
 
     title: "Aether Settings"
@@ -1369,7 +1458,7 @@ FloatingWindow {
                                 }
                                 property bool confirmReset: false
 
-                                FileView {   // the last update's report (Caelestia.exe merge)
+                                FileView {   // the last update's report (Aether.exe merge)
                                     // git clones have none (git pull is their update); configsTick re-checks
                                     path: { win.configsTick; const p = `${win.qsConfigDir}/${cfgRow.modelData}/.aether/last-update.txt`; return Win.FsUtils.classify(p) === "file" ? p : ""; }
                                     watchChanges: true
@@ -1401,6 +1490,12 @@ FloatingWindow {
                                         icon: installProc.running && installProc.updating === cfgRow.modelData ? "hourglass_top" : "update"
                                         text: "Update"
                                         onClicked: win.updateConfig(cfgRow.modelData)
+                                    }
+                                    GlassButton {   // Windows fixes + a compile check again (a Linux shell, or after editing)
+                                        visible: !cfgRow.ours && !cfgRow.isRunning
+                                        icon: portProc.running && portProc.target === cfgRow.modelData ? "hourglass_top" : "build"
+                                        text: "Port"
+                                        onClicked: win.portShell("", cfgRow.modelData)
                                     }
                                     GlassButton {
                                         visible: cfgRow.modelData !== "ryoku" && !cfgRow.isRunning && !!win.launcher
@@ -1451,6 +1546,42 @@ FloatingWindow {
                             }
                         }
                         PanelRow {
+                            label: "Port a Linux shell"
+                            hint: win.portStatus || "Like Get, then Aether makes it Windows-ready: the fixes every Quickshell shell needs (home and temp folders, file links, Linux-only layer and mkdir calls, Qt name clashes), then it compiles every QML file and lists what still needs a hand. A GitHub link, a git or .zip link, or a folder on this PC"
+                            RowLayout {
+                                spacing: 6
+                                GlassField {
+                                    id: portField
+                                    implicitWidth: Math.min(360, page.width * 0.3)
+                                    placeholder: "https://github.com/someone/their-shell or C:\\path"
+                                    onCommitted: v => win.portShell(v, portNameField.text)
+                                }
+                                GlassField {
+                                    id: portNameField
+                                    implicitWidth: 120
+                                    placeholder: "name (optional)"
+                                    onCommitted: v => win.portShell(portField.text, v)
+                                }
+                                GlassButton {
+                                    highlighted: true
+                                    icon: portProc.running ? "hourglass_top" : "build"
+                                    text: portProc.running ? "Porting…" : "Port"
+                                    onClicked: win.portShell(portField.text, portNameField.text)
+                                }
+                            }
+                        }
+                        PanelRow {
+                            visible: win.portFails.length > 0
+                            label: `Still failing in ${win.portDone || "the port"}`
+                            hint: win.portFails.slice(0, 12).join("\n") + (win.portFails.length > 12 ? `\n… and ${win.portFails.length - 12} more in the report` : "")
+                            GlassButton {
+                                visible: !!win.portDone
+                                icon: "description"
+                                text: "Report"
+                                onClicked: Qt.openUrlExternally("file:///" + `${win.qsConfigDir}/${win.portDone}/.aether/port-check.txt`)
+                            }
+                        }
+                        PanelRow {
                             last: true
                             label: "Add a config"
                             hint: "Any Quickshell config works here, like `qs -c <name>` on Linux: put its folder (with a shell.qml) in ~/.config/quickshell, then press Run. Copy aether to a new name to make your own Aether"
@@ -1473,7 +1604,7 @@ FloatingWindow {
                         visible: win.tab === "configs"
                         Layout.fillWidth: true
                         Layout.topMargin: 8
-                        text: "Edits reload live. Updates never overwrite them: files you didn't touch get the new version, files you changed stay yours, and when both changed, the new version lands next to yours as <file>.aether-new. Running another config stops Aether; run Caelestia.exe to come back."
+                        text: "Edits reload live. Updates never overwrite them: files you didn't touch get the new version, files you changed stay yours, and when both changed, the new version lands next to yours as <file>.aether-new. Running another config stops Aether; run Aether.exe to come back."
                         color: win.fgSub
                         font: Tokens.font.label.medium
                         wrapMode: Text.WordWrap
@@ -1936,7 +2067,7 @@ FloatingWindow {
                             PanelRow {
                                 first: true
                                 label: "Start with Windows"
-                                hint: win.launcher ? "Aether starts when you sign in" : "Start Aether from Caelestia.exe to use this"
+                                hint: win.launcher ? "Aether starts when you sign in" : "Start Aether from Aether.exe to use this"
                                 GlassSwitch {
                                     checked: win.startsWithWindows
                                     onToggled: v => win.setStartup(v)
@@ -2001,7 +2132,7 @@ FloatingWindow {
                                             StyledText {
                                                 Layout.fillWidth: true
                                                 wrapMode: Text.WordWrap
-                                                text: "Tiling with Hyprland's config, keybinds and animations. AetherWM is based on komorebi by LGUG2Z, whose license allows personal use only and sharing as source - so it is built here on your PC. No Visual Studio needed: the build window gets Rust for you if it's missing (a few minutes, once)."
+                                                text: "Tiling with Hyprland's config, keybinds and animations. AetherWM is based on komorebi by LGUG2Z, whose license allows personal use only. It comes ready to run (shipped with his permission): nothing to install or build."
                                                 color: win.fgSub
                                                 font: Tokens.font.body.small
                                             }
@@ -2053,8 +2184,8 @@ FloatingWindow {
                                             onClicked: Qt.openUrlExternally("file:///" + win.tilingDir + "/LICENSE.md")
                                         }
                                         GlassButton {
-                                            icon: "build"
-                                            text: WinSettings.komorebi ? "Built - rebuild" : "Build and turn on"
+                                            icon: "play_arrow"
+                                            text: WinSettings.komorebi ? "Set up again" : "Turn on"
                                             highlighted: win.tilingAgreed
                                             opacity: win.tilingAgreed ? 1 : 0.4
                                             onClicked: if (win.tilingAgreed) win.buildTiling()
@@ -2374,7 +2505,7 @@ FloatingWindow {
         Repeater {
             // the shells, Off, then your own files for this piece (user/lock, user/osd)
             model: sp.tabData?.mix ? (sp.tabData.choices ?? win.shells.concat([{ id: "off", name: "Off", colour: "#8a8f98", ported: true, blurb: "Not shown" }])
-                .concat((sp.tabData.user === "lock" ? UserExt.lockNames : sp.tabData.user === "osd" ? UserExt.osdNames : [])
+                .concat((sp.tabData.user === "lock" ? UserExt.lockNames : sp.tabData.user === "osd" ? UserExt.osdNames : sp.tabData.user === "bars" ? UserExt.barNames : [])
                     .map(n => ({ id: `user:${n}`, name: n, colour: "#D0BCFF", ported: true, yours: true, blurb: `Yours · user/${sp.tabData.user}/${n}.qml` })))) : []
 
             Rectangle {
@@ -2481,7 +2612,7 @@ FloatingWindow {
         }
         PanelRow {
             label: "Start with Windows"
-            hint: win.launcher ? "Aether starts when you sign in" : "Start Aether from Caelestia.exe to use this"
+            hint: win.launcher ? "Aether starts when you sign in" : "Start Aether from Aether.exe to use this"
             GlassSwitch {
                 checked: win.startsWithWindows
                 onToggled: v => win.setStartup(v)

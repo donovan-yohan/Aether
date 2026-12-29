@@ -17,15 +17,20 @@ Singleton {
 
     readonly property string path: `${Paths.config}/windows.json`
     readonly property string packageDir: (Quickshell.env("CAELESTIA_PACKAGE_DIR") || "").replace(/\\/g, "/")
-    // Ryoku's shell: your own copy ~/.config/quickshell/ryoku (Caelestia.exe makes and updates it), else the package's
+    // Ryoku's shell: your own copy ~/.config/quickshell/ryoku (Aether.exe makes and updates it), else the package's
     readonly property string ryokuUserShell: `${String(Quickshell.env("USERPROFILE") || "").replace(/\\/g, "/")}/.config/quickshell/ryoku/shell.qml`
     readonly property string ryokuShell: Win.FsUtils.classify(ryokuUserShell) === "file" ? ryokuUserShell : packageDir ? `${packageDir}/ryoku/shell/shell.qml` : ""
 
+    property alias titlebarMode: adapter.titlebarMode        // aether-titlebar: "off" | "list" (~/.config/caelestia/titlebar.json) | "all"
+    property alias titlebarStyle: adapter.titlebarStyle      // "shell" (scheme colours) | "adwaita"
     property alias hideTaskbar: adapter.hideTaskbar
     property alias taskbarRevealOnHover: adapter.taskbarRevealOnHover
-    readonly property bool taskbarRevealSupported: typeof Win.Taskbar.revealOnHover === "boolean"
+    readonly property bool taskbarRevealSupported: typeof Win.Taskbar.revealOnHover === "boolean" || typeof Win.Taskbar.peek === "boolean"
+    property alias taskbarPeek: adapter.taskbarRevealOnHover
     property alias lockStyle: adapter.lockStyle              // "caelestia" (this shell's lock screen) or "windows"
-    property alias lockOnStart: adapter.lockOnStart          // (reserved)
+    property alias lockWindowsToo: adapter.lockWindowsToo    // locking also locks Windows (Ctrl+Alt+Del cannot get past)
+    property alias lockReplaceWinL: adapter.lockReplaceWinL  // Win+L opens this lock, Windows' lock never shows (modules/lock/Lock.qml)
+    property alias lockOnStart: adapter.lockOnStart         // lock once when the shell starts (modules/lock/Lock.qml)
     property alias lockBlur: adapter.lockBlur                // 0..1 blur of the desktop/wallpaper behind the lock
     property alias lockLiveOthers: adapter.lockLiveOthers    // lock box on one monitor; the others stay locked but show the live desktop
     property alias lockLiveDim: adapter.lockLiveDim          // 0..1 darkening over those live monitors
@@ -36,6 +41,12 @@ Singleton {
     property alias lockWallpaper: adapter.lockWallpaper
     // Mix & match pieces on Caelestia's lock: whose clock it shows - "caelestia" | "dms" | "end4" | "noctalia"
     property alias lockClock: adapter.lockClock
+    // the clock on AetherLock (modules/lock/faces): its style, where it sits, size 0.5..1.6, seconds, the date
+    property alias lockFace: adapter.lockFace                // plain flip vintage vertical mac tall pixel cyber terminal
+    property alias lockFacePlace: adapter.lockFacePlace      // top | center | left | right
+    property alias lockFaceSize: adapter.lockFaceSize
+    property alias lockFaceSeconds: adapter.lockFaceSeconds
+    property alias lockFaceDate: adapter.lockFaceDate
     property alias lockMedia: adapter.lockMedia              // whose media card: "caelestia" | "dms" | "end4" | "noctalia"
     // Mix & match bar pieces in the end-4, Noctalia and Zenith bars (at the start of their right side): ids like
     // "dms:CpuMonitor", "noctalia:Tray", "zenith:Resources" (Caelestia's own bar takes them in bar.json entries)
@@ -62,6 +73,9 @@ Singleton {
     property alias syncWindowsDesktop: adapter.syncWindowsDesktop
     property alias windowsDesktopStills: adapter.windowsDesktopStills
 
+    // Caelestia's screen frame goes with its own bar, the Aether bar (made to sit inside it) or no bar - not with
+    // another shell's bar
+    readonly property bool screenFrame: ["caelestia", "aether", "off"].includes(mixBar)
     // Wallpaper Engine draws into the same desktop layer as Aether's wallpaper (WorkerW). While it runs, Aether's
     // wallpaper steps aside so Wallpaper Engine shows ("wallpaperEngine": "auto"); "ignore" keeps Aether's on top.
     property alias wallpaperEngine: adapter.wallpaperEngine
@@ -72,6 +86,15 @@ Singleton {
     property alias distro: adapter.distro
     property alias distroAccent: adapter.distroAccent        // the distro's accent colour ("" = its own)
     property alias distroWallpaper: adapter.distroWallpaper  // a picture instead of the distro's wallpaper ("" = its own)
+    // which wallpaper picker Super+W opens: "aether" = Aether's own picker | "caelestia" = the shell's own one
+    // (Caelestia's launcher wallpaper list; in a whole-distro desktop, that desktop's wallpaper settings)
+    property alias pickerStyle: adapter.pickerStyle
+    property alias pickerEdge: adapter.pickerEdge                 // bottom | left | right | top
+    property alias pickerDepth: adapter.pickerDepth               // flat | subtle | deep
+    property alias pickerSize: adapter.pickerSize                 // small | medium | large
+    property alias pickerShape: adapter.pickerShape               // square | soft | round
+    property alias pickerSkin: adapter.pickerSkin                 // surface | outline | glass
+    property alias pickerScrim: adapter.pickerScrim               // none | light | dark
     property alias distroClock: adapter.distroClock          // "24h" | "12h"
     property alias distroSearchSettings: adapter.distroSearchSettings  // Settings panels in overview search
     property alias distroReduceMotion: adapter.distroReduceMotion      // Accessibility > Reduce Animation
@@ -83,9 +106,27 @@ Singleton {
     property alias distroLockNotifs: adapter.distroLockNotifs          // Notifications > Lock Screen Notifications
     property alias distroNightLight: adapter.distroNightLight          // Displays > Night Light
     property alias distroNightTemp: adapter.distroNightTemp            // its colour temperature (K)
+    // Key sounds (Ryoku's, every look): a switch sound on every key press, played by ryoku/bin/ryoku-keysounds.exe
+    property alias keySounds: adapter.keySounds
+    property alias keySoundProfile: adapter.keySoundProfile    // a folder under ryoku/share/keysounds or %LOCALAPPDATA%/Aether/ryoku/keysounds
+    property alias keySoundVolume: adapter.keySoundVolume      // 0..1
+    property alias keySoundRelease: adapter.keySoundRelease    // also a sound when the key comes up
+    property alias paletteBridge: adapter.paletteBridge        // Ryoku palette bridge: Zen, Spotify, Vesktop follow the colours (daemons/RyokuPalette.qml)
     // "off" | "liquid": Apple-style Liquid Glass (lens edges, rim light, light blur) on Aether's own panels,
     // drawn by Aether from the wallpaper behind them (components/LiquidGlass.qml). Other apps can't get it.
     property alias glass: adapter.glass
+    // radial menu (modules/radial, Ctrl+Alt+Space): a pie menu at the cursor that reads Kando menus.
+    //   radialMenu    on/off (off by default)
+    //   radialEffect  "shatter" (the screen breaks into shards around a rift) | "calm" (fade + zoom) | "off"
+    //   radialSource  "aether" (~/.config/caelestia/radial.json) | "kando" (%APPDATA%/kando/menus.json)
+    property alias radialMenu: adapter.radialMenu
+    property alias radialEffect: adapter.radialEffect
+    property alias radialSource: adapter.radialSource
+    //   radialTheme   "aether" (glass orbs) | a Kando theme: "default" "clean-circle" "neon-lights" "purity" "rainbow-labels"
+    //                 | "kando" (whatever %APPDATA%/kando/config.json picks, its colours and settings too)
+    //   radialThemePreset  a preset of the theme ("" its own colours)
+    property alias radialTheme: adapter.radialTheme
+    property alias radialThemePreset: adapter.radialThemePreset
     readonly property bool distroMode: !!DistroCatalog.get(adapter.distro)
     signal distroCommand(string cmd)   // launcher key -> "overview", session key -> "power"
     Timer {
@@ -97,6 +138,8 @@ Singleton {
         // AetherWM gives Wallpaper Engine a desktop window to draw on when Explorer is not running (progman.rs)
         onTriggered: {
             root.wallpaperEngineRunning = Win.FsUtils.processRunning(["wallpaper32.exe", "wallpaper64.exe"]);
+            if (root.wallpaperEngineRunning && !root.weDirFound)
+                root.findWeDir();
             if (root.wallpaperEngineRunning)
                 root.weCheckPick();
         }
@@ -104,6 +147,22 @@ Singleton {
     // Wallpaper Engine shows only when your last pick was made in it: its selected wallpaper changed after Aether's
     // wallpaper/path.txt. Pick a normal wallpaper in Aether and WE is stopped, so it holds no memory or GPU.
     property bool weWanted: false
+    // WE can live in any Steam library (D:/SteamLibrary...): read its folder from the running process
+    property string weDir: "C:/Program Files (x86)/Steam/steamapps/common/wallpaper_engine"
+    property bool weDirFound: false
+    function findWeDir() {
+        if (typeof Win.FsUtils.processes !== "function")
+            return;
+        for (const p of Win.FsUtils.processes()) {
+            const n = String(p.name || "").toLowerCase();
+            if ((n === "wallpaper64.exe" || n === "wallpaper32.exe") && p.path) {
+                const f = String(p.path).split(String.fromCharCode(92)).join("/");
+                root.weDir = f.substring(0, f.lastIndexOf("/"));
+                root.weDirFound = true;
+                return;
+            }
+        }
+    }
     readonly property bool weShown: wallpaperEngineRunning && weWanted
     // a still of the live wallpaper (its workshop preview), so Liquid Glass reflects WE instead of the static picture
     readonly property string wePreview: wePreviewFor(adapter.weLastFile)
@@ -121,7 +180,7 @@ Singleton {
         return /\.(jpg|jpeg|png|bmp|webp)$/i.test(f) ? f : "";
     }
     FileView {
-        path: "C:/Program Files (x86)/Steam/steamapps/common/wallpaper_engine/config.json"
+        path: root.weDir + "/config.json"
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -151,13 +210,16 @@ Singleton {
         }
         // the first time we see WE (or after windows.json was reset), date its pick by WE's config file, not 0:
         // a 0 put Aether's wallpaper over the WE one you picked last (the "wallpaper glitch")
-        const wc = Win.FsUtils.statPath("C:/Program Files (x86)/Steam/steamapps/common/wallpaper_engine/config.json");
+        const wc = Win.FsUtils.statPath(root.weDir + "/config.json");
         adapter.weLastPickAt = adapter.weLastFile === "" ? (wc && wc.mtimeMs ? wc.mtimeMs : 0) : Date.now();
         adapter.weLastFile = cur;
         weCheckPick();
+        weRescan();
     }
     function weCheckPick() {
-        const aw = Win.FsUtils.statPath(Quickshell.env("USERPROFILE") + "/.local/state/caelestia/wallpaper/path.txt");
+        // forward slashes throughout: the env var comes with backslashes on Windows
+        const home = String(Quickshell.env("USERPROFILE") || "").replace(/\\/g, "/");
+        const aw = Win.FsUtils.statPath(home + "/.local/state/caelestia/wallpaper/path.txt");
         weWanted = adapter.weLastPickAt > (aw && aw.mtimeMs ? aw.mtimeMs : 0);
     }
     // Without Explorer, Wallpaper Engine starts but never loads its wallpaper (black desktop): load it for it,
@@ -165,12 +227,47 @@ Singleton {
     onWallpaperEngineRunningChanged: if (wallpaperEngineRunning) weOpenT.restart()
     onWeWantedChanged: if (wallpaperEngineRunning) weOpenT.restart()
     // AetherWM's stand-in desktop (for WE) is black when WE isn't drawing: hide it then, or it covers every wallpaper
-    onWeShownChanged: deskT.restart()
+    onWeShownChanged: {
+        deskT.restart();
+        weRects = [];
+        weRectsKnown = false;
+        weRescan();
+    }
     Timer {
         id: deskT
         interval: 600
         running: true   // once at start too
         onTriggered: root.weControl(root.weShown ? "desktop-show" : "desktop-hide")
+    }
+    // Explorer quitting (or coming back) mid-session swaps the desktop window under Wallpaper Engine: AetherWM makes
+    // or removes its stand-in within ~2 s (progman.rs), WE loses its drawing window and won't reload by itself. So
+    // once the stand-in is there: hide/show it again, reload WE's wallpaper and look again at where it draws.
+    property bool explorerRunning: false
+    property bool explorerKnown: false
+    Timer {
+        interval: 4000
+        repeat: true
+        triggeredOnStart: true
+        running: typeof Win.FsUtils.processRunning === "function"
+        onTriggered: {
+            const now = Win.FsUtils.processRunning(["explorer.exe"]);
+            if (root.explorerKnown && now !== root.explorerRunning)
+                explorerT.restart();
+            root.explorerRunning = now;
+            root.explorerKnown = true;
+        }
+    }
+    Timer {
+        id: explorerT
+        interval: 3500
+        onTriggered: {
+            deskT.restart();
+            if (root.wallpaperEngineRunning)
+                weOpenT.restart();
+            root.weRects = [];
+            root.weRectsKnown = false;
+            root.weRescan();
+        }
     }
     onGamePauseWallpaperChanged: if (weShown) weControl(gamePauseWallpaper ? "pause" : "play")
     function weControl(action) {
@@ -182,9 +279,102 @@ Singleton {
         interval: 3000    // give it time to make its tray and event windows
         onTriggered: root.weControl(!root.weWanted ? "stop" : root.gamePauseWallpaper ? "pause" : "open")
     }
+    // Which screens Wallpaper Engine really draws on ("x,y,w,h" of its desktop windows). WE often has a wallpaper on
+    // one monitor only: the others went black because every shell's wallpaper turns off while WE shows.
+    // components/WeGapWallpaper.qml keeps Aether's wallpaper on the screens WE leaves empty.
+    property var weRects: []
+    property bool weRectsKnown: false
+    function weCovers(screen) {
+        if (!screen)
+            return false;
+        for (const r of weRects) {
+            const cx = r[0] + r[2] / 2, cy = r[1] + r[3] / 2;
+            if (cx >= screen.x && cx < screen.x + screen.width && cy >= screen.y && cy < screen.y + screen.height)
+                return true;
+        }
+        return false;
+    }
+    function weRescan() {   // after "open" loads the wallpapers, or you pick another one in WE
+        if (!weShown)
+            return;
+        weRectsT.tries = 0;
+        weRectsT.restart();
+    }
+    Timer {
+        id: weRectsT
+        property int tries: 0
+        interval: tries === 0 ? 5000 : 15000   // first look, then twice more in case WE was slow
+        onTriggered: if (root.weShown && !weRectsProc.running) weRectsProc.running = true
+    }
+    Process {
+        id: weRectsProc
+        command: ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+            "-File", Quickshell.shellPath("assets/we-control.ps1"), "rects"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const rects = [];
+                for (const line of text.split(/\r?\n/)) {
+                    const n = line.trim().split(",").map(Number);
+                    if (n.length === 4 && n.every(v => !isNaN(v)))
+                        rects.push(n);
+                }
+                if (!root.weShown)
+                    return;
+                if (JSON.stringify(rects) !== JSON.stringify(root.weRects))
+                    root.weRects = rects;
+                root.weRectsKnown = rects.length > 0;   // nothing found yet: leave every screen to WE for now
+                if (++weRectsT.tries < 3)
+                    weRectsT.restart();
+            }
+        }
+    }
+    // Wallpaper Engine's own wallpapers for Aether's picker (Super+W): [{file, preview, title, type}], read on demand
+    property var weLibrary: []
+    function weLoadLibrary() {
+        if (!weLibProc.running)
+            weLibProc.running = true;
+    }
+    function wePick(file) {   // show one of them: WE writes its config.json, weSelection() then makes it the pick
+        Quickshell.execDetached(["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+            "-File", Quickshell.shellPath("assets/we-control.ps1"), "pick", file]);
+    }
+    Process {
+        id: weLibProc
+        command: ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+            "-File", Quickshell.shellPath("assets/we-control.ps1"), "library"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const out = [];
+                for (const line of text.split(/\r?\n/)) {
+                    try {
+                        const o = JSON.parse(line);
+                        if (o && o.file)
+                            out.push(o);
+                    } catch (e) {}
+                }
+                out.sort((a, b) => String(a.title).localeCompare(String(b.title)));
+                root.weLibrary = out;
+            }
+        }
+    }
     property alias mixLauncher: adapter.mixLauncher
     property alias mixDock: adapter.mixDock                  // "noctalia" | "dms" | "end4" | "off"
-    property alias mixDesktopWidgets: adapter.mixDesktopWidgets  // "noctalia" | "dms" | "end4" | "off"
+    property alias mixDesktopWidgets: adapter.mixDesktopWidgets  // "noctalia" | "dms" | "dss" | "serp" | "ryoku",
+                                                     // comma separated for several at once
+
+    // Desktop widgets can come from more than one shell at a time: "noctalia,dms" shows both layers,
+    // each with its own widgets and its own editor. Every gate below asks this, not the raw string.
+    readonly property var widgetSets: String(mixDesktopWidgets || "").split(",").map(x => x.trim().toLowerCase()).filter(x => x.length > 0 && x !== "off")
+    function widgetsOn(shell: string): bool { return widgetSets.includes(shell); }
+    function toggleWidgetSet(shell: string): void {
+        const set = widgetSets.slice();
+        const at = set.indexOf(shell);
+        if (at >= 0)
+            set.splice(at, 1);
+        else
+            set.push(shell);
+        mixDesktopWidgets = set.length > 0 ? set.join(",") : "off";
+    }
     // title bars of other apps: "system" (as Windows draws them), "themed" (kept, but flat in your Caelestia
     // colours - a Linux-style header that follows the wallpaper) or "strip" (removed, like Hyprland; apps that
     // draw their own title bar - browsers, Discord, VS Code, Terminal - are left alone). Move windows with
@@ -218,13 +408,15 @@ Singleton {
     readonly property bool noctaliaPanels: mixBar === "noctalia" || mixLauncher === "noctalia"
     // Noctalia is loaded at all only when some part uses it
     readonly property bool noctaliaAny: !distroMode && (noctaliaPanels || mixNotifs === "noctalia" || mixOsd === "noctalia" || mixLock === "noctalia"
-        || mixWallpaper === "noctalia" || mixDock === "noctalia" || mixDesktopWidgets === "noctalia" || settingsStyle === "noctalia")
+        || mixWallpaper === "noctalia" || mixDock === "noctalia" || widgetsOn("noctalia") || settingsStyle === "noctalia")
 
     // the other ported shells: loaded only while a part uses them
+    // (the mix fields are comma lists - "noctalia,dms" - so each one is split before the membership test)
     function uses(shell: string): bool {
         if (distroMode)
             return false;
-        return [mixBar, mixNotifs, mixOsd, mixLock, mixWallpaper, mixLauncher, mixDock, mixDesktopWidgets, settingsStyle].includes(shell);
+        return [mixBar, mixNotifs, mixOsd, mixLock, mixWallpaper, mixLauncher, mixDock, mixDesktopWidgets, settingsStyle]
+            .some(v => String(v ?? "").split(",").some(s => s.trim() === shell));
     }
     readonly property bool zenithAny: uses("zenith")
     readonly property bool serpAny: uses("serp")
@@ -244,6 +436,8 @@ Singleton {
     function callPart(part: string, shell: string): bool {
         if (part === "lock" && shell === "ryoku")   // Ryoku's qylock is its own Quickshell instance
             return RyokuHost.lock();
+        if (String(shell).indexOf("config:") === 0)   // a part borrowed from another rice (services/GuestHost.qml)
+            return GuestHost.call(part, String(shell).slice(7));
         const c = partIpc[part]?.[shell];
         if (!c)
             return false;
@@ -263,6 +457,21 @@ Singleton {
     }
     function alertsOn(screen: var): bool {
         return osdAllMonitors || isMainScreen(screen);
+    }
+
+    // The schema rows (modules/aethersettings/SchemaRows.qml) read and write through these: same keys, same
+    // coercion as `qs ipc call windows set <key> <value>`, so a row, the file and IPC can never disagree.
+    function keyValue(key: string): var {
+        if (key === "taskbarPeek") key = "taskbarRevealOnHover";
+        return adapter[key];
+    }
+    function setKey(key: string, value: var): void {
+        if (key === "taskbarPeek") key = "taskbarRevealOnHover";
+        if (adapter[key] === undefined || key === "pinHash" || key === "pinSalt")
+            return;
+        const cur = adapter[key];
+        adapter[key] = typeof cur === "boolean" ? value === true || value === "true" || value === "1"
+            : typeof cur === "number" ? Number(value) : typeof cur === "object" ? (typeof value === "string" ? value.split(",").map(s => s.trim()).filter(s => s.length) : value) : value;
     }
 
     function ipc(target: string, fn: string, args: var, instance: string): void {
@@ -292,7 +501,7 @@ Singleton {
     property alias modsOff: adapter.modsOff
     // the wallpaper picker: "" = Aether's strip; "user:<Name>" = your panels/<Name>.qml (example: AetherCoverflow)
     property alias wallpaperPicker: adapter.wallpaperPicker
-    // which Quickshell config Caelestia.exe runs: ~/.config/quickshell/<name>/shell.qml ("aether" = Aether's own,
+    // which Quickshell config Aether.exe runs: ~/.config/quickshell/<name>/shell.qml ("aether" = Aether's own,
     // copied there on first start and yours to edit; any other folder there = another Quickshell config). Restart to apply.
     property alias shellConfig: adapter.shellConfig
     property alias splashMs: adapter.splashMs
@@ -308,7 +517,7 @@ Singleton {
     property alias randomTransition: adapter.randomTransition   // a different transition every time
     // Hyprland mode: run Windows from ~/.config/hypr/hyprland.conf (tiling, borders, binds) - see HyprConf.qml
     property alias hyprland: adapter.hyprland
-    // run the shell as administrator (read by Caelestia.exe at start) so it can control admin windows
+    // run the shell as administrator (read by Aether.exe at start) so it can control admin windows
     property alias runAsAdmin: adapter.runAsAdmin
     // the name every shell shows for you ($USER for the Linux shells); empty = the Windows account. Read by
     // quickshell-windows at start (launch.cpp), so it applies after Aether restarts
@@ -330,12 +539,29 @@ Singleton {
     property alias gmBorders: adapter.gmBorders
     property alias gmVisualizer: adapter.gmVisualizer
     property alias gmWallpaper: adapter.gmWallpaper
+    // Aether's own shells go plain while game mode is on: no glass, no shadows, no dimming behind the picker
+    property alias gmShells: adapter.gmShells
+    property alias gmDnd: adapter.gmDnd
+    property alias gmGaps: adapter.gmGaps
+    property alias gmRounding: adapter.gmRounding
+    property alias gmToast: adapter.gmToast
+    property alias gmManualSame: adapter.gmManualSame
+    property alias gmCmdOn: adapter.gmCmdOn
+    property alias gmCmdOff: adapter.gmCmdOff
+    // games that turn game mode on while they run (focused or not), one per line: "Game.exe" or "Game.exe = shell"
+    property alias gmGames: adapter.gmGames
+    // the shell every part switches to while game mode is on: "" keeps them, "off" turns them off (wallpaper/lock stay)
+    property alias gmShell: adapter.gmShell
+    // what each part was before game mode switched it (JSON) - put back when it ends, also after a crash
+    property alias gmSavedMix: adapter.gmSavedMix
+    property alias gmAutoOn: adapter.gmAutoOn
+    readonly property bool gameLiteShells: CaeState.RuntimeState.gameMode && adapter.gmShells
     readonly property bool gameStopVisualizer: CaeState.RuntimeState.gameMode && adapter.gmVisualizer
     readonly property bool gamePauseWallpaper: CaeState.RuntimeState.gameMode && adapter.gmWallpaper
 
     readonly property bool useWindowsLock: adapter.lockStyle === "windows"
     // lock PIN of this shell, stored only as PBKDF2-SHA256 (see Quickshell.Windows.PasswordCheck);
-    // empty = the lock asks for the Windows password instead
+    // the lock accepts it or the Windows password; empty = only the Windows password
     readonly property bool hasPin: adapter.pinHash.length > 0
 
     function setPin(pin: string): void {
@@ -352,8 +578,10 @@ Singleton {
     }
 
     function apply(): void {
-        if (taskbarRevealSupported)
+        if (typeof Win.Taskbar.revealOnHover === "boolean")
             Win.Taskbar.revealOnHover = adapter.taskbarRevealOnHover;
+        if (typeof Win.Taskbar.peek === "boolean")
+            Win.Taskbar.peek = adapter.taskbarRevealOnHover;
         Win.Taskbar.hoverOnly = adapter.hideTaskbar;
         Win.PasswordCheck.pinSalt = adapter.pinSalt;
         Win.PasswordCheck.pinHash = adapter.pinHash;
@@ -385,15 +613,21 @@ Singleton {
         target: "windows"
 
         function get(key: string): string {
+            if (key === "taskbarPeek") key = "taskbarRevealOnHover";
             const v = adapter[key];
             return v === undefined || key === "pinHash" || key === "pinSalt" ? "" : String(v);
         }
 
         function set(key: string, value: string): string {
+            if (key === "taskbarPeek") key = "taskbarRevealOnHover";
             if (adapter[key] === undefined || key === "pinHash" || key === "pinSalt")
                 return `unknown option: ${key}`;
             const cur = adapter[key];
-            adapter[key] = typeof cur === "boolean" ? value === "true" || value === "1" : typeof cur === "number" ? Number(value)
+            // a shell that mangles an empty argument hands over the two characters "" (stopping AetherWM once
+            // stored a literal "" as the komorebi folder): treat quotes-only as empty
+            if (value === "\"\"" || value === "''") value = "";
+            // PowerShell turns $true into "True": compare case-insensitively (the AetherWM build script sent that)
+            adapter[key] = typeof cur === "boolean" ? value.toLowerCase() === "true" || value === "1" : typeof cur === "number" ? Number(value)
                 : typeof cur === "object" ? value.split(",").map(s => s.trim()).filter(s => s.length) : value;   // lists: a,b,c
             return `${key} = ${adapter[key]}`;
         }
@@ -448,10 +682,15 @@ Singleton {
                     return;
                 }
                 retryLoad.tries = 0;
-                if (root.restoreGood()) return;
+                if (!root.restoreGood() && !root.loaded)
+                    Win.WindowManager.komorebi = "";
+                return;
             } else {
                 retryLoad.tries = 0;
                 goodFile.setText(t);
+                const settings = JSON.parse(t);
+                if (!("taskbarRevealOnHover" in settings) && typeof settings.taskbarPeek === "boolean")
+                    adapter.taskbarRevealOnHover = settings.taskbarPeek;
             }
             root.loaded = true;   // loaded first: apply() starts tiling only with the whole file read
             root.apply();
@@ -467,8 +706,8 @@ Singleton {
             if (root.restoreGood()) return;
             if (err === FileViewError.FileNotFound) writeAdapter();   // first run: write the defaults once
             if (!root.loaded) Win.WindowManager.komorebi = ""; // no authoritative startup settings: retire an early child
+            if (err === FileViewError.FileNotFound) root.loaded = true;
             root.apply();
-            root.loaded = true;
         }
         // only save once the real file was read, so the defaults can never overwrite your settings
         onAdapterUpdated: if (root.loaded) writeAdapter()
@@ -476,16 +715,25 @@ Singleton {
         JsonAdapter {
             id: adapter
 
+            property string titlebarMode: "list"
+            property string titlebarStyle: "shell"
             property bool hideTaskbar: false
             property bool taskbarRevealOnHover: true
             property string lockStyle: "caelestia"
             property bool lockOnStart: false
+            property bool lockWindowsToo: false
+            property bool lockReplaceWinL: false
             property real lockBlur: 0.3
             property bool lockLiveOthers: true
             property real lockLiveDim: 0.2
             property string lockScreen: ""
             property string lockWallpaper: "auto"
             property string lockClock: "caelestia"
+            property string lockFace: "plain"
+            property string lockFacePlace: "top"
+            property real lockFaceSize: 1
+            property bool lockFaceSeconds: false
+            property bool lockFaceDate: true
             property string lockMedia: "caelestia"
             property var barPieces: []
             property bool nexusTopmost: true
@@ -505,6 +753,13 @@ Singleton {
             property string mixWallpaper: "caelestia"
             property bool syncWindowsDesktop: false
             property var windowsDesktopStills: ({})
+            property string pickerStyle: "aether"
+            property string pickerEdge: "bottom"
+            property string pickerDepth: "subtle"
+            property string pickerSize: "medium"
+            property string pickerShape: "soft"
+            property string pickerSkin: "surface"
+            property string pickerScrim: "light"
             property string distro: ""
             property string distroAccent: ""
             property string distroWallpaper: ""
@@ -519,7 +774,17 @@ Singleton {
             property bool distroLockNotifs: true
             property bool distroNightLight: false
             property int distroNightTemp: 4000
+            property bool keySounds: false
+            property string keySoundProfile: "cherry-mx-brown"
+            property real keySoundVolume: 0.6
+            property bool keySoundRelease: true
+            property bool paletteBridge: false
             property string glass: "off"
+            property bool radialMenu: false
+            property string radialEffect: "shatter"
+            property string radialSource: "aether"
+            property string radialTheme: "aether"
+            property string radialThemePreset: ""
             property string wallpaperEngine: "auto"
             property string weLastFile: ""      // the wallpaper(s) last selected in Wallpaper Engine
             property real weLastPickAt: 0       // when that selection changed (0: never seen it change)
@@ -573,7 +838,20 @@ Singleton {
             property bool gmWmEffects: true
             property bool gmBorders: false
             property bool gmVisualizer: true
+            property bool gmShells: true
             property bool gmWallpaper: true
+            // more game-mode choices (all off by default: same behaviour as before)
+            property bool gmDnd: false          // silence notifications while it is on
+            property bool gmGaps: false         // no gaps between windows
+            property bool gmRounding: false     // square window corners
+            property bool gmToast: true         // the "Game mode on/off" pop-up
+            property bool gmManualSame: true    // the manual toggle follows these choices too
+            property string gmCmdOn: ""         // runs (PowerShell, hidden) when game mode turns on
+            property string gmCmdOff: ""        // runs when it turns off
+            property string gmGames: ""         // one per line: "FortniteClient-Win64-Shipping.exe" or "x.exe = dms"
+            property string gmShell: ""         // "" = keep the shells, "off" = no bar/popups, or a shell id
+            property string gmSavedMix: ""      // filled only while game mode has switched the shells
+            property bool gmAutoOn: false       // game mode is on because of a game, not by hand (kept over a reload)
             onHyprlandAltChanged: root.apply()
             property bool hyprlandWm: false
             onHyprlandWmChanged: {

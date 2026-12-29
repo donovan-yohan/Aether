@@ -102,6 +102,8 @@ module('qs.services', {
     'Hypr': s + '''QtObject {
         property var workspaces: ({values: []}); property int activeWsId: 14
         function monitorFor(screen) { return screen?.monitor ?? null; }
+        function panelWorkspace(screen) { return null; }
+        function panelWorkspaceGroup(panel, count) { return null; }
     }''',
     'AetherStyle': s + '''QtObject { property color primary: '#bbccd3'; property color primaryContainer: '#424a51'
         property color textMain: 'white'; property color textSub: '#acadb3'; property color outlineVar: '#333d51'
@@ -112,7 +114,7 @@ module('qs.services', {
 module('qs.modules.aetherbar', {'Chip': '', 'WorkspaceChip': '',
     'AetherBarConfig': s + 'QtObject { property bool wsNumbers: true; property int workspaces: 5 }'})
 module('qs.modules.background', {'Wallpaper': '', 'WorkspaceAppearance': '',
-    'LegacyWallpaper': q + "Rectangle { property bool ready: true; color: '#363a45' }"})
+    'LegacyWallpaper': q + "Rectangle { required property var shellScreen; property bool ready: true; color: '#363a45' }"})
 sources = ['modules/background/Wallpaper.qml', 'modules/background/WorkspaceAppearance.qml', 'services/workspaceAppearancePolicy.js',
     'services/WorkspaceProfiles.qml', 'services/ShellState.qml', 'components/ScreenState.qml', 'modules/aetherbar/Chip.qml',
     'modules/aetherbar/WorkspaceChip.qml', 'components/controls/SearchBar.qml', 'components/controls/TextFieldBase.qml']

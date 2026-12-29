@@ -3,7 +3,7 @@ r"""Generate a Windows Qt 6 test. Run on a disposable desktop, never the live sh
 
 python stack-native.py <fresh-dir> [--source-ref <git-ref>]
 From that directory, with a matching Qt SDK and MSVC environment:
-cl /std:c++20 /EHsc /Zc:__cplusplus /permissive- /MD /I"%QTDIR%\include" stack.cpp /link /LIBPATH:"%QTDIR%\lib" Qt6Gui.lib Qt6Core.lib user32.lib
+cl /std:c++20 /EHsc /Zc:__cplusplus /permissive- /MD /I"%QTDIR%\include" stack.cpp /link /LIBPATH:"%QTDIR%\lib" Qt6Gui.lib Qt6Core.lib user32.lib dwmapi.lib
 stack.exe --isolated-desktop
 """
 import argparse

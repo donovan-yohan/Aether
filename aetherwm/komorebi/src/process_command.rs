@@ -275,6 +275,7 @@ impl WindowManager {
         if crate::quit::requested() {
             return Ok(None);
         }
+        self.rebind_lost_virtual_desktop();
         if let Some(virtual_desktop_id) = &self.virtual_desktop_id
             && let Some(id) = current_virtual_desktop()
             && id != *virtual_desktop_id
@@ -289,6 +290,29 @@ impl WindowManager {
         #[allow(clippy::useless_asref)]
         // We don't have From implemented for &mut WindowManager
         let initial_state = State::from(self.as_ref());
+
+        // Aether: a layout change the user asked for animates even inside the 400 ms after a workspace switch
+        if matches!(
+            message,
+            SocketMessage::ToggleFloat
+                | SocketMessage::ToggleFloatOverride
+                | SocketMessage::ToggleMonocle
+                | SocketMessage::ToggleMaximize
+                | SocketMessage::ToggleTiling
+                | SocketMessage::MoveWindow(_)
+                | SocketMessage::CycleMoveWindow(_)
+                | SocketMessage::Promote
+                | SocketMessage::PromoteSwap
+                | SocketMessage::ResizeWindowEdge(..)
+                | SocketMessage::ResizeWindowAxis(..)
+                | SocketMessage::FlipLayout(_)
+                | SocketMessage::ChangeLayout(_)
+                | SocketMessage::CycleLayout(_)
+                | SocketMessage::StackWindow(_)
+                | SocketMessage::UnstackWindow
+        ) {
+            crate::animation::end_movement_suppression();
+        }
 
         let mut force_update_borders = false;
         match message {
@@ -452,17 +476,23 @@ impl WindowManager {
                 self.focus_container_window(idx)?;
             }
             SocketMessage::ForceFocus => {
-                let focused_window = self.focused_window()?;
-                let focused_window_rect = WindowsApi::window_rect(focused_window.hwnd)?;
-                WindowsApi::center_cursor_in_rect(&focused_window_rect)?;
-                WindowsApi::left_click();
+                // Aether: force-focus moves the pointer into the window and clicks there, so under a game
+                // it read as a shot fired at the middle of the screen
+                if crate::window_manager::may_warp_cursor() {
+                    let focused_window = self.focused_window()?;
+                    let focused_window_rect = WindowsApi::window_rect(focused_window.hwnd)?;
+                    WindowsApi::center_cursor_in_rect(&focused_window_rect)?;
+                    WindowsApi::left_click();
+                }
             }
             SocketMessage::Close => {
                 self.follow_ups.check_capacity()?;
                 let target = LifecycleTarget::resolve(target)?;
-                Window::from(target.hwnd).close_with_unmanage(|window| {
-                    self.follow_ups.submit(&winevent_listener::event_tx(), WindowManagerEvent::Unmanage(window))
-                })?;
+                if crate::hypr::binds::app_window(target.hwnd) {
+                    Window::from(target.hwnd).close_with_unmanage(|window| {
+                        self.follow_ups.submit(&winevent_listener::event_tx(), WindowManagerEvent::Unmanage(window))
+                    })?;
+                }
             }
             SocketMessage::Minimize => {
                 Window::from(WindowsApi::foreground_window()?).minimize();
@@ -871,6 +901,9 @@ impl WindowManager {
                     None,
                     selected_rule_hwnd,
                 )?;
+            }
+            SocketMessage::MoveWindowToWorkspaceNumber(hwnd, workspace_idx) => {
+                self.move_window_to_workspace(hwnd, workspace_idx)?;
             }
             SocketMessage::CycleMoveContainerToWorkspace(direction) => {
                 let focused_monitor = self.focused_monitor().ok_or_eyre("there is no monitor")?;

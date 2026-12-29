@@ -50,7 +50,12 @@ using quint64 = unsigned long long;
 template <typename K, typename V> struct QHash : std::map<K, V> {
     void insert(K key, V value) { this->emplace(key, value); }
 };
+template <typename T> struct QList : std::vector<T> {
+    using std::vector<T>::vector;
+    bool contains(const T& v) const { return std::find(this->begin(), this->end(), v) != this->end(); }
+};
 struct QByteArray : std::string {
+    bool startsWith(const char* prefix) const { return starts_with(prefix); }
     using std::string::string;
     bool isEmpty() const { return empty(); }
     QByteArray left(size_t n) const { return {data(), n}; }
@@ -68,6 +73,12 @@ struct QVariantList : std::vector<QVariantMap> {
 #define QStringLiteral(s) s
 struct QChar { char c; QChar(char ch): c(ch) {} unsigned char unicode() const { return c; } };
 struct QString : std::string {
+    static QString fromUtf8(const QByteArray& bytes) { return {bytes}; }
+    QString trimmed() const {
+        auto start = find_first_not_of(" \t\r\n");
+        if (start == npos) return {};
+        return {substr(start, find_last_not_of(" \t\r\n") - start + 1)};
+    }
     bool isEmpty() const { return empty(); }
     bool startsWith(const char* prefix) const { return starts_with(prefix); }
     QString mid(size_t offset) const { return {substr(offset)}; }
@@ -223,7 +234,10 @@ struct HyprlandIpc {
     void publishAppearance(QVariantList rows);
     void invalidateWmAppearance();
     void appearanceMonitorsChanged() { ++notices; }
-    void emitEvent(const QByteArray&, const QByteArray&) {}
+    QString global;
+    QByteArray raw;
+    void dispatchGlobal(const QString& name) { global = name; }
+    void emitEvent(const QByteArray& name, const QByteArray&) { raw = name; }
     int cursorMonitor() const { return 0; }
     void syncMonitors(bool) {}
     void updateFocusedMonitor(int) {}
@@ -367,6 +381,9 @@ int main(int argc, char** argv) {
         answer = "valid"; ipc.wmRefresh(); drain(2);
         clientAnswer = "[]";
         ipc.wmRefresh(); drain(1);
+        ipc.socket.incoming = "aether>>global  fixture:launcher \ncustom>>payload\n";
+        ipc.wmReadEvents();
+        assert(ipc.global == "fixture:launcher" && ipc.raw == "custom" && ipc.wmPendingEvents.empty());
         ipc.socket.incoming = "movewindowv2>>fixture\n";
         ipc.wmReadEvents(); drain(1);
         assert(ipc.applyAttempts == 1 && ipc.appliedClients == 1 && ipc.wmPendingEvents.size() == 1);

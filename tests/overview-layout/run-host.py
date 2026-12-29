@@ -39,8 +39,9 @@ parts = {
     + cut(ov, 'fn accepts_drop(', 'fn select_workspace(')
     + cut(ov, 'fn snapshot(', '/// frame (no invisible resize borders)'),
     'KEY_ADMISSION': cut(binds, 'fn route_overview_layout(', 'fn inject_mask('),
-    'KEY_HOOK': cut(binds, 'fn modifier_bit(', '/// Hyprland key name')
-    + cut(binds, 'fn matching(', '/// a window bindm may drag'),
+    'KEY_HOOK': cut(binds, 'static HELD:', '/// mouse hook calls')
+    + cut(binds, 'fn held_mods(', '/// Hyprland key name')
+    + cut(binds, 'fn matching(', '/// not a tool/no-activate window'),
     'LAYOUTS': cut(ws, '    pub(crate) fn layout_area(', '    fn animate_scroll(')
     + item(ws, '    fn decorate_tile(')
     + cut(ws, '    pub(crate) fn layout_rule(', '    fn update_inner(')

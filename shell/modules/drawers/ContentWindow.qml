@@ -29,15 +29,26 @@ StyledWindow {
     readonly property bool hasFullscreenOnNormalWs: Hypr.hasFullscreenOn(monitor?.activeWorkspace ?? null, monitor)
     readonly property bool hasFullscreen: Hypr.hasFullscreenOnSelectedWorkspace(monitor)
 
+    // Super with another shell's launcher picked sets screenState.launcher for an instant (launcher/Wrapper.qml hands it
+    // over): this window must not take the keyboard then, or that launcher loses focus, hides, and the toggle reopens it
+    readonly property bool launcherHere: screenState.launcher && WinSettings.mixLauncher === "caelestia" && !ShellState.launcherInPicker
+
+    // a drawer opened with its key while a game or video is fullscreen: shown over it, and clickable
+    readonly property bool overFullscreen: (hasFullscreen || Hypr.fullscreenUp) && (launcherHere || screenState.session || screenState.dashboard || screenState.sidebar || screenState.utilities)
+
     property real fsTransitionProg: hasFullscreen ? 1 : 0
-    readonly property real sdfBorderOffset: 2 * fsTransitionProg // SDFs joins are not exact, so offset by 2px to ensure nothing shows
-    readonly property real borderThickness: contentItem.Config.border.thickness * (1 - fsTransitionProg)
-    readonly property real borderRounding: (GameMode.enabled && GlobalConfig.utilities.gameMode.options["decoration:rounding"] === 0 ? 0 : contentItem.Config.border.rounding) * (1 - fsTransitionProg)
+    readonly property bool framed: WinSettings.screenFrame
+    readonly property real sdfBorderOffset: framed ? 2 * fsTransitionProg : 2 // SDFs joins are not exact, so offset by 2px to ensure nothing shows
+    readonly property real borderThickness: framed ? contentItem.Config.border.thickness * (1 - fsTransitionProg) : 0
+    readonly property real borderRounding: !framed ? 0 : (GameMode.enabled && GlobalConfig.utilities.gameMode.options["decoration:rounding"] === 0 ? 0 : contentItem.Config.border.rounding) * (1 - fsTransitionProg)
     readonly property real shadowOpacity: 0.7 * (1 - fsTransitionProg)
-    readonly property real borderLayoutThickness: hasFullscreen ? 0 : contentItem.Config.border.thickness
+    readonly property real borderLayoutThickness: hasFullscreen || !framed ? 0 : contentItem.Config.border.thickness
 
     // Aether: Settings > Mix & match "Caelestia bar colour" (WinSettings.barColour), with the scheme's transparency
-    property color surfaceColour: WinSettings.barColour ? Qt.alpha(WinSettings.barColour, Colours.tPalette.m3surface.a) : Colours.tPalette.m3surface
+    // Aether game mode (Settings > System > Windows): shells go plain - opaque surface, no shadow. The frame, gaps
+    // and rounding stay, so no window moves.
+    property color surfaceColour: WinSettings.gameLiteShells ? Colours.palette.m3surface
+        : WinSettings.barColour ? Qt.alpha(WinSettings.barColour, Colours.tPalette.m3surface.a) : Colours.tPalette.m3surface
 
     readonly property int dragMaskPadding: {
         if (focusGrab.active || panels.popouts.isDetached)
@@ -58,22 +69,27 @@ StyledWindow {
     }
 
     onHasFullscreenChanged: {
+        // only on the way in: a game that minimizes when the launcher opens over it must not close the launcher
+        if (!hasFullscreen)
+            return;
         screenState.launcher = false;
         screenState.session = false;
         screenState.dashboard = false;
+        screenState.sidebar = false;
+        screenState.utilities = false;
         panels.popouts.close();
     }
 
     name: "drawers"
     exclusionMode: ExclusionMode.Ignore
-    WlrLayershell.layer: (fsTransitionProg > 0 && contentItem.Config.general.showOverFullscreen) || (hasSpecialWorkspace && hasFullscreenOnNormalWs) ? WlrLayer.Overlay : WlrLayer.Top
+    WlrLayershell.layer: overFullscreen || (fsTransitionProg > 0 && contentItem.Config.general.showOverFullscreen) || (hasSpecialWorkspace && hasFullscreenOnNormalWs) ? WlrLayer.Overlay : WlrLayer.Top
     WlrLayershell.keyboardFocus: {
-        if (screenState.launcher && contentItem.Config.launcher.enabled && !hasFullscreen)
+        if (launcherHere && contentItem.Config.launcher.enabled)
             return WlrKeyboardFocus.Exclusive;
         return screenState.session ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None;
     }
 
-    mask: hasFullscreen ? emptyRegion : regions
+    mask: hasFullscreen && !overFullscreen ? emptyRegion : regions
 
     anchors.top: true
     anchors.bottom: true
@@ -118,7 +134,7 @@ StyledWindow {
         active: {
             const s = root.screenState;
             const conf = root.contentItem.Config;
-            if ((s.launcher && conf.launcher.enabled) || (s.session && conf.session.enabled) || (s.sidebar && conf.sidebar.enabled))
+            if ((root.launcherHere && conf.launcher.enabled) || (s.session && conf.session.enabled) || (s.sidebar && conf.sidebar.enabled))
                 return true;
             if (!conf.dashboard.showOnHover && s.dashboard && conf.dashboard.enabled)
                 return true;
@@ -154,7 +170,7 @@ StyledWindow {
         opacity: root.surfaceColour.a
         layer.enabled: true
         layer.effect: MultiEffect {
-            shadowEnabled: true
+            shadowEnabled: !WinSettings.gameLiteShells
             blurMax: 15
             shadowColor: Qt.alpha(Colours.palette.m3shadow, Math.max(0, root.shadowOpacity))
         }
@@ -267,7 +283,7 @@ StyledWindow {
         panels: panels
         bar: bar
         borderThickness: root.borderLayoutThickness
-        fullscreen: root.hasFullscreen
+        fullscreen: root.hasFullscreen && !root.overFullscreen
 
         Panels {
             id: panels

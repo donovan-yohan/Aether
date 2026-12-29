@@ -21,6 +21,8 @@ pub enum ModifierDragKind {
     Resize {
         owner: (u32, u32),
         delta: (i32, i32),
+        /// Press-time edges: -1 left/top, 1 right/bottom, 0 untouched.
+        edges: (i8, i8),
     },
 }
 

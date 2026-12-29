@@ -19,9 +19,12 @@ var shells = [
 ];
 
 var pieces = {
-    bar: { name: "Bar", icon: "toolbar", desc: "The bar along the screen edge", mix: "mixBar", from: ["aether", "caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "debian", "serp", "dss"],
+    bar: { name: "Bar", icon: "toolbar", desc: "The bar along the screen edge", mix: "mixBar", user: "bars", from: ["aether", "caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "debian", "serp", "dss"],
         options: [{ shell: "caelestia", file: "windows.json", include: "^barPieces$", title: "Widgets from the other shells", multiChoices: { barPieces: Pieces.barWidgets } },
             { shell: "caelestia", file: "bar.json" }, { shell: "caelestia", file: "taskbar.json", title: "Caelestia · running apps" }, { shell: "noctalia", section: "bar" }] },
+    // every option the bar files hold, generated: its own tab so it is one click away instead of 7000 px down
+    barall: { name: "All bar options", icon: "tune", desc: "Every option in the bar files, one row each, merged by name. Switches and bounded sliders only.",
+        options: [] },
     titlebars: { name: "Title bars", icon: "web_asset", desc: "The title bar Windows draws on apps: theme it Linux-style or strip it", mix: "titleBars",
         choices: [{ id: "system", name: "Windows", colour: "#8a8f98", ported: true, blurb: "As Windows draws them" }, { id: "themed", name: "Themed", colour: "#9ecbff", ported: true, blurb: "Linux-style, in your colours" }, { id: "strip", name: "Stripped", colour: "#ffb4ab", ported: true, blurb: "Gone; Super+drag moves windows" }],
         options: [{ shell: "caelestia", file: "windows.json", include: "^titleBar", title: "Title bars and apps that keep theirs" }] },
@@ -36,7 +39,7 @@ var pieces = {
     osd: { name: "OSD", icon: "tune", desc: "The volume and brightness pop-up", mix: "mixOsd", user: "osd", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "serp", "dss"],
         options: [{ shell: "caelestia", file: "osd.json" }, { shell: "noctalia", section: "osd" }] },
     lock: { name: "Lock screen", icon: "lock", desc: "What locking shows, and its features", mix: "mixLock", user: "lock", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku"],
-        options: [{ shell: "caelestia", file: "lock.json" }, { shell: "caelestia", file: "windows.json", include: "^lock", title: "Pieces from other shells, live monitors, blur, style", choices: { lockClock: Pieces.lockPieces, lockMedia: Pieces.lockPieces, lockWallpaper: Pieces.lockWallpaper } }, { shell: "noctalia", section: "general", include: "lock", title: "Noctalia · lock screen" }] },
+        options: [{ shell: "caelestia", file: "lock.json" }, { shell: "caelestia", file: "windows.json", include: "^lock", title: "Pieces from other shells, live monitors, blur, style", choices: { lockClock: Pieces.lockPieces, lockFace: Pieces.lockFaces, lockFacePlace: Pieces.lockFacePlaces, lockMedia: Pieces.lockPieces, lockWallpaper: Pieces.lockWallpaper } }, { shell: "noctalia", section: "general", include: "lock", title: "Noctalia · lock screen" }] },
     launcher: { name: "Launcher", icon: "apps", desc: "What the launcher key opens", mix: "mixLauncher", from: ["caelestia", "noctalia", "zenith", "dms", "end4", "ryoku", "serp", "dss"],
         options: [{ shell: "caelestia", file: "launcher.json" }, { shell: "noctalia", section: "appLauncher" }] },
     control: { name: "Control centre", icon: "toggle_on", desc: "Quick toggles and sliders",
@@ -48,7 +51,7 @@ var pieces = {
     session: { name: "Session", icon: "power_settings_new", desc: "Lock, log out, restart",
         options: [{ shell: "caelestia", file: "session.json" }, { shell: "noctalia", section: "sessionMenu" }] },
     look: { name: "Look & colours", icon: "palette", desc: "Fonts, roundness, transparency, colours",
-        options: [{ shell: "caelestia", file: "appearance.json" }, { shell: "caelestia", file: "border.json" }, { shell: "noctalia", section: "ui" }, { shell: "noctalia", section: "colorSchemes" }] },
+        options: [{ shell: "caelestia", file: "appearance.json", title: "Caelestia · fonts, roundness, see-through" }, { shell: "caelestia", file: "border.json", title: "Caelestia · screen border" }, { shell: "noctalia", section: "ui", title: "Noctalia · fonts and sizes" }, { shell: "noctalia", section: "colorSchemes", title: "Noctalia · colour schemes" }] },
     audio: { name: "Audio", icon: "volume_up", desc: "Volume steps, visualiser",
         options: [{ shell: "noctalia", section: "audio" }, { shell: "caelestia", file: "services.json" }] },
     general: { name: "General", icon: "settings", desc: "Everything else",
@@ -58,23 +61,33 @@ var pieces = {
 };
 
 // the rail. page: a page of its own (HomePage, LooksPage ...), piece: drawn by PiecePage
+// every tab carries a Material Symbols icon; the window draws it before the label when Prefs.tabIcons is on
 var groups = [
-    { id: "home", name: "Home", icon: "home", tabs: [{ id: "home", name: "Home", page: "home" }] },
-    { id: "shells", name: "Shells", icon: "auto_awesome", tabs: [{ id: "looks", name: "Looks", page: "looks" }, { id: "mix", name: "Mix & match", page: "mix" }] },
-    { id: "bar", name: "Bar", icon: "toolbar", tabs: [{ id: "bar", name: "Bar", piece: "bar" }, { id: "titlebars", name: "Title bars", piece: "titlebars" }] },
-    { id: "desktop", name: "Desktop", icon: "wallpaper", tabs: [{ id: "wallpaper", name: "Wallpaper", piece: "wallpaper" }, { id: "dock", name: "Dock", piece: "dock" }, { id: "widgets", name: "Widgets", piece: "widgets" }] },
-    { id: "alerts", name: "Alerts", icon: "notifications", tabs: [{ id: "notifs", name: "Notifications", piece: "notifs" }, { id: "osd", name: "OSD", piece: "osd" }, { id: "lock", name: "Lock screen", piece: "lock" }] },
-    { id: "panels", name: "Panels", icon: "space_dashboard", tabs: [{ id: "launcher", name: "Launcher", piece: "launcher" }, { id: "control", name: "Control centre", piece: "control" }, { id: "dashboard", name: "Dashboard", piece: "dashboard" }, { id: "sidebar", name: "Sidebar", piece: "sidebar" }, { id: "session", name: "Session", piece: "session" }] },
-    { id: "look", name: "Look", icon: "palette", tabs: [{ id: "look", name: "Colours & fonts", piece: "look" }, { id: "panel", name: "This panel", page: "panel" }] },
-    { id: "system", name: "System", icon: "settings", tabs: [{ id: "general", name: "General", piece: "general" }, { id: "windows", name: "Windows", piece: "windows" }, { id: "audio", name: "Audio", piece: "audio" }] },
+    { id: "home", name: "Home", icon: "home", tabs: [{ id: "home", name: "Home", icon: "home", page: "home" }] },
+    // one plain-text file for the whole look, the way a Hyprland conf or a YASB config works: edit, save, live
+    { id: "rice", name: "Rice", icon: "palette", tabs: [{ id: "rice", name: "Rice file", icon: "description", page: "rice", words: "save restore backup saved rices look" }] },
+    // type what you want (or >aether <words> in a launcher): live preview, undo, export for an AI, import packs
+    { id: "helper", name: "Helper", icon: "support_agent", tabs: [{ id: "helper", name: "Helper", icon: "support_agent", page: "helper" }] },
+    { id: "shells", name: "Shells", icon: "auto_awesome", tabs: [{ id: "looks", name: "Looks", icon: "palette", page: "looks" }, { id: "mix", name: "Mix & match", icon: "join_inner", page: "mix" }] },
+    { id: "bar", name: "Bar", icon: "toolbar", tabs: [{ id: "bar", name: "Bar", icon: "toolbar", piece: "bar" }, { id: "barall", name: "All options", icon: "tune", piece: "barall" }, { id: "titlebars", name: "Title bars", icon: "web_asset", piece: "titlebars" }] },
+    { id: "desktop", name: "Desktop", icon: "wallpaper", tabs: [{ id: "wallpaper", name: "Wallpaper", icon: "wallpaper", piece: "wallpaper" }, { id: "dock", name: "Dock", icon: "dock_to_bottom", piece: "dock" }, { id: "widgets", name: "Widgets", icon: "widgets", piece: "widgets" }] },
+    { id: "alerts", name: "Alerts", icon: "notifications", tabs: [{ id: "notifs", name: "Notifications", icon: "notifications", piece: "notifs" }, { id: "osd", name: "OSD", icon: "brand_awareness", piece: "osd" }, { id: "lock", name: "Lock screen", icon: "lock", piece: "lock" }] },
+    { id: "panels", name: "Panels", icon: "space_dashboard", tabs: [{ id: "launcher", name: "Launcher", icon: "apps", piece: "launcher" }, { id: "menu", name: "Menu", icon: "menu", page: "menu" }, { id: "control", name: "Control centre", icon: "toggle_on", piece: "control" }, { id: "dashboard", name: "Dashboard", icon: "space_dashboard", piece: "dashboard" }, { id: "sidebar", name: "Sidebar", icon: "view_sidebar", piece: "sidebar" }, { id: "session", name: "Session", icon: "power_settings_new", piece: "session" }] },
+    { id: "perf", name: "Performance", icon: "speed", tabs: [{ id: "perf", name: "Performance", icon: "monitor_heart", page: "performance" }, { id: "gamemode", name: "Game mode", icon: "sports_esports", page: "gamemode" }] },
+    { id: "look", name: "Look", icon: "palette", tabs: [{ id: "look", name: "Colours & fonts", icon: "palette", piece: "look" }, { id: "panel", name: "This panel", icon: "tune", page: "panel" }] },
+    { id: "system", name: "System", icon: "settings", tabs: [{ id: "general", name: "General", icon: "settings", piece: "general" }, { id: "windows", name: "Windows", icon: "desktop_windows", piece: "windows" }, { id: "audio", name: "Audio", icon: "volume_up", piece: "audio" }] },
+    // what you'd open Windows' Settings app for (WinSysPage.qml; winsys.ps1 for the parts only Windows can change)
+    { id: "winset", name: "Windows settings", icon: "computer", tabs: [{ id: "wsound", name: "Sound", icon: "volume_up", page: "winsys", section: "sound", words: "audio volume speakers headphones microphone mixer mute" }, { id: "wdisplay", name: "Display", icon: "monitor", page: "winsys", section: "display", words: "screen monitor resolution refresh rate hz scale hdr brightness night light" }, { id: "wmotion", name: "Animations", icon: "animation", page: "winsys", section: "motion", words: "animation effects motion transparency speed" }, { id: "wpersonal", name: "Personalisation", icon: "palette", page: "winsys", section: "personal", words: "dark mode light mode theme colours accent title bars" }, { id: "wpower", name: "Power", icon: "power_settings_new", page: "winsys", section: "power", words: "sleep screen off power plan battery" }, { id: "winput", name: "Mouse & keyboard", icon: "mouse", page: "winsys", section: "input", words: "mouse pointer speed acceleration scroll keyboard repeat" }, { id: "wmore", name: "More", icon: "apps", page: "winsys", section: "more", words: "bluetooth network wifi apps update accounts time language privacy storage" }] },
     // the Aether shell (AGPL-3.0): its bar, island dock and dashboard (~/.config/caelestia/aether-bar.json)
-    { id: "aether", name: "Aether shell", icon: "auto_awesome", tabs: [{ id: "aetherbar", name: "Bar", page: "aetherbar" }, { id: "aetherdock", name: "Dock", page: "aetherdock" }, { id: "aetherdash", name: "Dashboard", page: "aetherdash" }] },
+    { id: "aether", name: "Aether shell", icon: "auto_awesome", tabs: [{ id: "aetherbar", name: "Bar", icon: "toolbar", page: "aetherbar" }, { id: "aetherdock", name: "Dock", icon: "dock_to_bottom", page: "aetherdock" }, { id: "aetherdash", name: "Dashboard", icon: "space_dashboard", page: "aetherdash" }] },
     // serpantinum (AGPL-3.0): its own settings window, whole, inside this one
-    { id: "serp", name: "serpantinum", icon: "widgets", tabs: [{ id: "serp", name: "serpantinum", page: "serp" }] },
+    { id: "serp", name: "serpantinum", icon: "widgets", tabs: [{ id: "serp", name: "serpantinum", icon: "widgets", page: "serp" }] },
     // DarkShadowShell (MIT): its bar, desktop widgets and dock settings (~/.config/rice/bar.json, desktop.json)
-    { id: "dss", name: "DarkShadowShell", icon: "dark_mode", tabs: [{ id: "dss", name: "Bar & island", page: "dss" }, { id: "dsswidgets", name: "Desktop widgets", page: "dsswidgets" }, { id: "dssdock", name: "Dock", page: "dssdock" }, { id: "dsswm", name: "Windows & tiling", page: "dsswm" }, { id: "dsskeys", name: "Keybinds", page: "dsskeys" }, { id: "dssmon", name: "Monitors", page: "dssmon" }] },
-    { id: "more", name: "More", icon: "apps", tabs: [{ id: "more", name: "More", page: "more" }] },
-    { id: "about", name: "About", icon: "info", tabs: [{ id: "about", name: "About", page: "about" }] }
+    { id: "dss", name: "DarkShadowShell", icon: "dark_mode", tabs: [{ id: "dss", name: "Bar & island", icon: "dark_mode", page: "dss" }, { id: "dsswidgets", name: "Desktop widgets", icon: "widgets", page: "dsswidgets" }, { id: "dssdock", name: "Dock", icon: "dock_to_bottom", page: "dssdock" }, { id: "dsswm", name: "Windows & tiling", icon: "desktop_windows", page: "dsswm" }, { id: "dsskeys", name: "Keybinds", icon: "keyboard", page: "dsskeys" }, { id: "dssmon", name: "Monitors", icon: "monitor", page: "dssmon" }] },
+    // AetherStore and your own code (moved in from the classic window): rices from anywhere, your QML pieces, Quickshell configs
+    { id: "store", name: "Store", icon: "storefront", tabs: [{ id: "store", name: "AetherStore", icon: "storefront", page: "store" }, { id: "yours", name: "Your pieces", icon: "extension", page: "yours" }, { id: "configs", name: "Quickshell configs", icon: "folder_code", page: "configs" }] },
+    { id: "more", name: "More", icon: "apps", tabs: [{ id: "more", name: "More", icon: "apps", page: "more" }] },
+    { id: "about", name: "About", icon: "info", tabs: [{ id: "about", name: "About", icon: "info", page: "about" }] }
 ];
 
 var presets = [
@@ -122,6 +135,8 @@ var mixParts = ["bar", "launcher", "notifs", "osd", "lock", "wallpaper", "dock",
 
 function shell(id) {
     id = String(id);
+    if (id.indexOf("config:") === 0)
+        return { id: id, name: id.slice(7), colour: "#9ECAFF", ported: true, blurb: "Borrowed from the rice " + id.slice(7) };
     if (id.indexOf("user:") === 0)
         return { id: id, name: id.slice(5) + " (yours)", colour: "#D0BCFF", ported: true, blurb: "Your own file" };
     if (id === "off")
@@ -139,7 +154,9 @@ function shell(id) {
 }
 
 // the choices for one part: its own list, or every shell + Off + your files
-function pickerModel(piece, userNames) {
+// rices: other Quickshell rices that can lend this part (services/GuestHost.qml; only pop-up parts)
+var borrowable = { launcher: true, notifs: true, osd: true, lock: true };
+function pickerModel(piece, userNames, rices) {
     if (!piece || !piece.mix)
         return [];
     if (piece.choices)
@@ -151,6 +168,10 @@ function pickerModel(piece, userNames) {
     (userNames || []).forEach(function (n) {
         out.push({ id: "user:" + n, name: n, colour: "#D0BCFF", blurb: "Yours · user/" + piece.user + "/" + n + ".qml", offered: true });
     });
+    if (borrowable[mixPartOf(piece)])
+        (rices || []).forEach(function (n) {
+            out.push({ id: "config:" + n, name: n, colour: "#9ECAFF", blurb: "Borrowed · runs the rice " + n + " hidden and shows only its " + piece.name.toLowerCase(), offered: true });
+        });
     return out;
 }
 
@@ -190,4 +211,12 @@ var headers = { aether: "aether.jpg", caelestia: "caelestia.jpg", noctalia: "noc
 
 function headerFile(id) {
     return headers[String(id)] || "";
+}
+
+// "mixLauncher" -> "launcher" (the pieces key of a piece)
+function mixPartOf(piece) {
+    for (var k in pieces)
+        if (pieces[k] === piece)
+            return k;
+    return "";
 }

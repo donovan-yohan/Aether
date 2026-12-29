@@ -38,6 +38,13 @@ mod niri {
     pub fn set_config(_: NiriConfig) {}
 }
 mod progman { pub fn ensure() {} }
+mod game_mode { pub fn active() -> bool { false } }
+mod actions { pub fn configure(_: &super::HyprConf) {} }
+mod monitors { pub fn apply(_: &super::HyprConf) {} }
+mod window_manager {
+    use std::sync::atomic::AtomicBool;
+    pub static WARP_ON_WORKSPACE_CHANGE: AtomicBool = AtomicBool::new(false);
+}
 mod looks {
     use std::sync::mpsc::{Receiver, Sender};
     pub static ANIM_OVERRIDE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
@@ -65,7 +72,10 @@ mod monitor_reconciliator {
     pub(super) static MONITOR_CACHE: std::sync::OnceLock<Mutex<MonitorCache>> = std::sync::OnceLock::new();
     CACHED_CAPACITY_BODY
 }
-mod binds { pub(crate) use super::{alt_variants, current_binds, set_binds}; }
+mod binds {
+    pub(crate) use super::{alt_variants, current_binds, set_binds};
+    pub fn exec(_: &str) { unreachable!() }
+}
 mod conf { pub(crate) use super::{Bind, HyprConf}; }
 mod rules {
     use super::{HyprConf, SocketMessage};
@@ -698,6 +708,32 @@ fn layout_keywords_merge_last_accepted_config_for_existing_and_alt_zero() {
     let slots = manager.monitors()[0].workspaces();
     assert_eq!(slots[0].layout, core::Layout::Default(DefaultLayout::Scrolling));
     assert_eq!(slots[9].layout, core::Layout::Default(DefaultLayout::Scrolling));
+}
+
+#[cfg(config_fragment)]
+#[test]
+fn mixed_keyword_and_lua_options_preserve_only_accepted_workspace_defaults() {
+    let wm = config_ipc_manager("general:dynamic_numbered_workspaces = true\ngeneral:layout = scrolling");
+    assert_eq!(config_ipc::request("keyword", "general:layout master"), "ok");
+    let mut lua = HyprConf::default();
+    lua.options.insert("master:mfact".into(), "0.67".into());
+    assert_eq!(config_ipc::eval_options(lua.clone()), "ok");
+    let accepted = accepted_config().options;
+    assert_eq!(accepted["general:layout"], "master");
+    assert_eq!(accepted["master:mfact"], "0.67");
+
+    lua.options.insert("master:mfact".into(), "0.81".into());
+    lua.options.insert("general:dynamic_numbered_workspaces".into(), "false".into());
+    lua.exec.push("must not run".into());
+    assert_eq!(config_ipc::eval_options(lua), "error: edit general:dynamic_numbered_workspaces in hyprland.conf and reload");
+    assert_eq!(accepted_config().options, accepted);
+    assert_eq!(config_ipc::request("keyword", "general:gaps_in 7"), "ok");
+    let mut manager = wm.lock();
+    focus(&mut manager, 0x30).unwrap();
+    let slots = manager.monitors()[0].workspaces();
+    let expected = (core::Layout::Default(DefaultLayout::VerticalStack), Some(7), Some(4), Some(0.67));
+    assert_eq!(settings(&slots[0]), expected);
+    assert_eq!(settings(&slots[9]), expected);
 }
 
 #[test]

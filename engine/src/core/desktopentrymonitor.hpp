@@ -34,4 +34,6 @@ private:
 	// their shortcuts after creating the folder: scan again a little later, twice, after any change
 	QTimer followupTimer;
 	int followups = 0;
+	// and every few minutes, for apps whose shortcuts land somewhere not watched
+	QTimer periodicTimer;
 };

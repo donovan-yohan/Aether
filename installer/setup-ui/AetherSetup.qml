@@ -30,6 +30,40 @@ ShellRoot {
     readonly property var ui: win
     readonly property string localApp: (Quickshell.env("LOCALAPPDATA") || "").replace(/\\/g, "/")
 
+    // the setup always wears Atlas' colours (the splash card's), whatever scheme the user's Aether has
+    function applyAtlas(): void {
+        Colours.load(JSON.stringify({
+            name: "atlas", flavour: "", mode: "dark",
+            colours: {
+                primary: "58a0ff", onPrimary: "0b1a33", primaryContainer: "1f3a66", onPrimaryContainer: "d6e4ff",
+                secondary: "9fb4d9", onSecondary: "15233a", secondaryContainer: "2b3548", onSecondaryContainer: "dbe4f5",
+                tertiary: "c3a6ff", onTertiary: "2a1a4a", tertiaryContainer: "3b2e5a", onTertiaryContainer: "eadcff",
+                background: "111214", onBackground: "f2f3f5", surface: "111214", onSurface: "f2f3f5",
+                surfaceVariant: "2b2d31", onSurfaceVariant: "949ba4",
+                surfaceDim: "0c0d0f", surfaceBright: "383a40", surfaceContainerLowest: "0c0d0f",
+                surfaceContainerLow: "1e1f22", surfaceContainer: "232428", surfaceContainerHigh: "2b2d31",
+                surfaceContainerHighest: "313338",
+                outline: "4e5058", outlineVariant: "3a3c42", inverseSurface: "f2f3f5", inverseOnSurface: "1e1f22",
+                inversePrimary: "1f5fbf", shadow: "000000", scrim: "000000", surfaceTint: "58a0ff",
+                error: "f28b82", onError: "3c0b07", errorContainer: "5c1d18", onErrorContainer: "ffdad5",
+                success: "6fd08c", onSuccess: "0b2e17", successContainer: "1c4a2b", onSuccessContainer: "c9f5d4",
+                primaryFixed: "d6e4ff", primaryFixedDim: "58a0ff", onPrimaryFixed: "0b1a33", onPrimaryFixedVariant: "1f3a66"
+            }
+        }), false);
+    }
+
+    Component.onCompleted: applyAtlas()
+
+    Connections {
+        target: Colours
+
+        // the scheme file loading later would put the user's colours back
+        function onSchemeChanged(): void {
+            if (Colours.scheme !== "atlas")
+                Qt.callLater(shellRoot.applyAtlas);
+        }
+    }
+
     FontLoader {
         source: Quickshell.shellPath("assets/google-sans-flex/GoogleSansFlex-VariableFont_GRAD,ROND,opsz,slnt,wdth,wght.ttf")
     }
@@ -58,6 +92,8 @@ ShellRoot {
         property bool desktopLink: false
         property bool autostart: true
         property bool batterySaver: true
+        property bool fullDesktop: false
+        property bool signInLock: true
         property bool tilingAgreed: false
         property bool bigPreview: false
 
@@ -68,19 +104,39 @@ ShellRoot {
         property string lastFile: ""
         property string error: ""
 
+        // every look the app has (keep in step with modules/aethersettings/catalog.js "presets" + distros)
         readonly property var shells: [
+            { id: "aether", name: "Aether", by: "Aether", sub: "A piece of every shell, coloured by your wallpaper, Aether's own lock and pop-up" },
             { id: "caelestia", name: "Caelestia", by: "caelestia-dots", sub: "Side bar, drawers that grow out of it, dashboard" },
             { id: "end4", name: "end-4 · illogical-impulse", by: "end-4", sub: "Top bar, sidebars, overview" },
-            { id: "dms", name: "DankMaterialShell", by: "AvengeMedia / duxlabs", sub: "Top bar, dock, control centre, desktop widgets" },
+            { id: "dms", name: "DankMaterialShell", by: "AvengeMedia", sub: "Top bar, dock, control centre, desktop widgets" },
             { id: "noctalia", name: "Noctalia", by: "noctalia-dev", sub: "Top bar, dock, lots of widgets" },
-            { id: "zenith", name: "Zenith", by: "zaeemali272", sub: "Dynamic island bar, focus tools" }
+            { id: "zenith", name: "Zenith", by: "zaeemali272", sub: "Dynamic island bar, focus tools" },
+            { id: "ryoku", name: "Ryoku", by: "Ryoku-dev", sub: "A whole desktop: top bar, Stage, dock, sidebar" },
+            { id: "serp", name: "serpantinum", by: "ilyamiro", sub: "Widget bar, floating panels, its own guide" },
+            { id: "dss", name: "DarkShadowShell", by: "shadowww-dev", sub: "Dynamic island bar, desktop widgets, dock" },
+            { id: "debian", name: "Debian (GNOME)", by: "Aether", sub: "A whole Linux desktop: black top bar, calendar, quick settings" }
         ]
         function shellName(id: string): string {
-            return ({ caelestia: "Caelestia", end4: "end-4", dms: "DankMaterialShell", noctalia: "Noctalia", zenith: "Zenith", off: "Off" })[id] ?? id;
+            if (id && id.indexOf("user:Aether") === 0)
+                return "Aether";
+            return ({ aether: "Aether", caelestia: "Caelestia", end4: "end-4", dms: "DankMaterialShell", noctalia: "Noctalia", zenith: "Zenith",
+                      ryoku: "Ryoku", serp: "serpantinum", dss: "DarkShadowShell", debian: "Debian", off: "Off" })[id] ?? id;
+        }
+        // extra settings a look brings (the same as the app's Looks page)
+        function alsoFor(id: string): var {
+            if (id === "aether")
+                return { aetherColours: "scheme", splashStyle: "aether", splashEnabled: true };
+            return {};
+        }
+        function distroFor(id: string): string {
+            return id === "debian" ? "debian" : "";
         }
         function mixFor(id: string): var {
             const all = k => ({ mixBar: k, mixLauncher: k, mixNotifs: k, mixOsd: k });
             switch (id) {
+            case "aether":
+                return { mixBar: "aether", mixLauncher: "dms", mixNotifs: "end4", mixOsd: "user:AetherPill", mixLock: "user:AetherLock", mixWallpaper: "caelestia", mixDock: "aether", mixDesktopWidgets: "off" };
             case "dms":
                 return Object.assign(all("dms"), { mixLock: "caelestia", mixWallpaper: "dms", mixDock: "dms", mixDesktopWidgets: "dms" });
             case "noctalia":
@@ -89,7 +145,13 @@ ShellRoot {
                 return Object.assign(all("end4"), { mixLock: "caelestia", mixWallpaper: "caelestia", mixDock: "off", mixDesktopWidgets: "off" });
             case "zenith":
                 return Object.assign(all("zenith"), { mixLock: "caelestia", mixWallpaper: "caelestia", mixDock: "off", mixDesktopWidgets: "off" });
-            default:
+            case "ryoku":
+                return Object.assign(all("ryoku"), { mixLock: "ryoku", mixWallpaper: "ryoku", mixDock: "ryoku", mixDesktopWidgets: "ryoku" });
+            case "serp":
+                return Object.assign(all("serp"), { mixLock: "caelestia", mixWallpaper: "caelestia", mixDock: "off", mixDesktopWidgets: "off" });
+            case "dss":
+                return Object.assign(all("dss"), { mixLock: "caelestia", mixWallpaper: "caelestia", mixDock: "dss", mixDesktopWidgets: "dss" });
+            default: // caelestia, and debian (a distro look draws the whole desktop; these parts come back if you leave it)
                 return Object.assign(all("caelestia"), { mixLock: "caelestia", mixWallpaper: "caelestia", mixDock: "off", mixDesktopWidgets: "off" });
             }
         }
@@ -123,16 +185,19 @@ ShellRoot {
                 startMenu: startMenu,
                 desktop: desktopLink,
                 autostart: autostart,
+                fullDesktop: fullDesktop,
+                signInLock: fullDesktop && signInLock,
                 tiling: tilingAgreed
             }, null, 2));
             quitTimer.start();
         }
         function settingsJson(): string {
-            return JSON.stringify(Object.assign({}, mix, {
+            return JSON.stringify(Object.assign({}, mix, alsoFor(look), {
+                distro: distroFor(look),
                 titleBars: titleBars,
                 hideTaskbar: hideTaskbar,
                 batterySaver: batterySaver ? "auto" : "off",
-                settingsStyle: "caelestia",
+                settingsStyle: "aether",
                 nexusFx: "video",
                 riceBackground: `${target}/media/aether-background.mp4`,
                 setupPending: false
@@ -218,9 +283,15 @@ ShellRoot {
                     Layout.bottomMargin: Tokens.spacing.large
                     spacing: Tokens.spacing.medium
 
-                    Logo {
-                        implicitWidth: 44
-                        implicitHeight: 44 * 90.38 / 128
+                    Image {
+                        // the Atlas mark, like the splash card
+                        source: Quickshell.shellPath("assets/aether-mark.png")
+                        sourceSize.width: 96
+                        Layout.preferredWidth: 48
+                        Layout.preferredHeight: 48
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        mipmap: true
                     }
                     ColumnLayout {
                         spacing: 0
@@ -502,11 +573,11 @@ ShellRoot {
                                 }
                                 Repeater {
                                     model: [
-                                        { key: "mixBar", label: "Bar", items: win.allItems },
+                                        { key: "mixBar", label: "Bar", items: win.barItems },
                                         { key: "mixLauncher", label: "Launcher", items: win.allItems },
                                         { key: "mixNotifs", label: "Notifications", items: win.allItems },
-                                        { key: "mixOsd", label: "Volume pop-up", items: win.allItems },
-                                        { key: "mixLock", label: "Lock screen", items: win.allItems },
+                                        { key: "mixOsd", label: "Volume pop-up", items: win.osdItems },
+                                        { key: "mixLock", label: "Lock screen", items: win.lockItems },
                                         { key: "mixWallpaper", label: "Wallpaper", items: win.wallItems },
                                         { key: "mixDock", label: "Dock", items: win.dockItems },
                                         { key: "mixDesktopWidgets", label: "Desktop widgets", items: win.widgetItems }
@@ -621,6 +692,26 @@ ShellRoot {
                             }
 
                             SectionHeader {
+                                text: "Your whole desktop"
+                            }
+                            ToggleRow {
+                                first: true
+                                last: !win.fullDesktop
+                                text: "Use Aether as my whole desktop"
+                                subtext: "Like Hyprland on Linux: no Explorer from your next sign-in - Aether starts your startup apps, and Explorer comes back by itself if Aether ever fails to start. Removing Aether puts Explorer back. Open Settings any time with Super+Comma, or by running Aether.exe again"
+                                checked: win.fullDesktop
+                                onToggled: win.fullDesktop = checked
+                            }
+                            ToggleRow {
+                                visible: win.fullDesktop
+                                last: true
+                                text: "Sign in on Aether's lock screen"
+                                subtext: "No Windows sign-in page: Windows signs you in by itself and Aether's lock screen comes up a moment later. Needs administrator once: your Windows password is checked by Windows and kept as Windows' own protected secret (not in a file)"
+                                checked: win.signInLock
+                                onToggled: win.signInLock = checked
+                            }
+
+                            SectionHeader {
                                 visible: tilingShipped
                                 readonly property bool tilingShipped: Win.FsUtils.classify(`${shellRoot.src}/extras/aether-tiling/LICENSE.md`) === "file"
                                 text: "AetherWM - Aether's window manager (tiling + Hyprland config)"
@@ -630,15 +721,15 @@ ShellRoot {
                                 first: true
                                 icon: "description"
                                 text: "Read AetherWM's license"
-                                subtext: "AetherWM is based on komorebi (Komorebi License 2.0): personal use only, shared as source - so it is built on your PC. No Visual Studio needed"
+                                subtext: "AetherWM is based on komorebi by LGUG2Z (Komorebi License 2.0): personal use only. It comes ready to run, shipped with his permission"
                                 trailingIcon: "open_in_new"
                                 onClicked: Qt.openUrlExternally(`file:///${shellRoot.src}/extras/aether-tiling/LICENSE.md`)
                             }
                             ToggleRow {
                                 visible: Win.FsUtils.classify(`${shellRoot.src}/extras/aether-tiling/LICENSE.md`) === "file"
                                 last: true
-                                text: "I agree to the license (personal use only) - build AetherWM after installing"
-                                subtext: "A window builds it on your PC right after Aether installs (a few minutes; it installs Rust by itself if you have none - no Visual Studio). Then Aether runs it: tiling, Hyprland keys from hyprland.conf (a starter one if you have none), Alt+H/J/K/L"
+                                text: "I agree to the license (personal use only) - turn AetherWM on after installing"
+                                subtext: "Nothing to install or build: it is set up right after Aether installs. Then Aether runs it: tiling, Hyprland keys from hyprland.conf (a starter one if you have none), Alt+H/J/K/L"
                                 checked: win.tilingAgreed
                                 onToggled: win.tilingAgreed = checked
                             }
@@ -727,7 +818,7 @@ ShellRoot {
                         text: win.phase === "done" ? "Open Aether" : win.phase === "failed" ? "Try again" : win.step === win.steps.length - 1 ? "Install" : "Next"
                         onClicked: {
                             if (win.phase === "done") {
-                                Quickshell.execDetached([`${win.target}/Caelestia.exe`]);
+                                Quickshell.execDetached([`${win.target}/Aether.exe`]);
                                 Qt.quit();
                             } else if (win.phase === "failed" || win.step === win.steps.length - 1) {
                                 win.startInstall();
@@ -762,29 +853,73 @@ ShellRoot {
         }
 
         // menus for the rice builder (Caelestia's split-button menus)
-        readonly property list<MenuItem> allItems: [
+        // which shell can draw each part (the "from" lists in modules/aethersettings/catalog.js)
+        readonly property list<MenuItem> barItems: [
+            MenuItem { text: "Aether"; value: "aether" },
             MenuItem { text: "Caelestia"; value: "caelestia" },
             MenuItem { text: "end-4"; value: "end4" },
             MenuItem { text: "DankMaterialShell"; value: "dms" },
             MenuItem { text: "Noctalia"; value: "noctalia" },
-            MenuItem { text: "Zenith"; value: "zenith" }
+            MenuItem { text: "Zenith"; value: "zenith" },
+            MenuItem { text: "Ryoku"; value: "ryoku" },
+            MenuItem { text: "serpantinum"; value: "serp" },
+            MenuItem { text: "DarkShadowShell"; value: "dss" }
+        ]
+        readonly property list<MenuItem> allItems: [ // launcher, notifications
+            MenuItem { text: "Caelestia"; value: "caelestia" },
+            MenuItem { text: "end-4"; value: "end4" },
+            MenuItem { text: "DankMaterialShell"; value: "dms" },
+            MenuItem { text: "Noctalia"; value: "noctalia" },
+            MenuItem { text: "Zenith"; value: "zenith" },
+            MenuItem { text: "Ryoku"; value: "ryoku" },
+            MenuItem { text: "serpantinum"; value: "serp" },
+            MenuItem { text: "DarkShadowShell"; value: "dss" }
+        ]
+        readonly property list<MenuItem> osdItems: [
+            MenuItem { text: "Aether pill"; value: "user:AetherPill" },
+            MenuItem { text: "Caelestia"; value: "caelestia" },
+            MenuItem { text: "end-4"; value: "end4" },
+            MenuItem { text: "DankMaterialShell"; value: "dms" },
+            MenuItem { text: "Noctalia"; value: "noctalia" },
+            MenuItem { text: "Zenith"; value: "zenith" },
+            MenuItem { text: "Ryoku"; value: "ryoku" },
+            MenuItem { text: "serpantinum"; value: "serp" },
+            MenuItem { text: "DarkShadowShell"; value: "dss" }
+        ]
+        readonly property list<MenuItem> lockItems: [
+            MenuItem { text: "Aether lock"; value: "user:AetherLock" },
+            MenuItem { text: "Caelestia"; value: "caelestia" },
+            MenuItem { text: "end-4"; value: "end4" },
+            MenuItem { text: "DankMaterialShell"; value: "dms" },
+            MenuItem { text: "Noctalia"; value: "noctalia" },
+            MenuItem { text: "Zenith"; value: "zenith" },
+            MenuItem { text: "Ryoku"; value: "ryoku" }
         ]
         readonly property list<MenuItem> wallItems: [
             MenuItem { text: "Caelestia"; value: "caelestia" },
             MenuItem { text: "end-4"; value: "end4" },
             MenuItem { text: "DankMaterialShell"; value: "dms" },
-            MenuItem { text: "Noctalia"; value: "noctalia" }
+            MenuItem { text: "Noctalia"; value: "noctalia" },
+            MenuItem { text: "Ryoku"; value: "ryoku" },
+            MenuItem { text: "serpantinum"; value: "serp" }
         ]
         readonly property list<MenuItem> dockItems: [
             MenuItem { text: "Off"; value: "off" },
+            MenuItem { text: "Aether island"; value: "aether" },
             MenuItem { text: "end-4"; value: "end4" },
             MenuItem { text: "DankMaterialShell"; value: "dms" },
-            MenuItem { text: "Noctalia"; value: "noctalia" }
+            MenuItem { text: "Noctalia"; value: "noctalia" },
+            MenuItem { text: "Ryoku"; value: "ryoku" },
+            MenuItem { text: "serpantinum"; value: "serp" },
+            MenuItem { text: "DarkShadowShell"; value: "dss" }
         ]
         readonly property list<MenuItem> widgetItems: [
             MenuItem { text: "Off"; value: "off" },
             MenuItem { text: "DankMaterialShell"; value: "dms" },
-            MenuItem { text: "Noctalia"; value: "noctalia" }
+            MenuItem { text: "Noctalia"; value: "noctalia" },
+            MenuItem { text: "Ryoku"; value: "ryoku" },
+            MenuItem { text: "serpantinum"; value: "serp" },
+            MenuItem { text: "DarkShadowShell"; value: "dss" }
         ]
         readonly property list<MenuItem> titleItems: [
             MenuItem { text: "As Windows draws them"; value: "system" },

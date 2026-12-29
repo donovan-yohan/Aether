@@ -28,9 +28,9 @@ inline std::wstring aeRuntimeDir() {
         const DWORD n = GetTempPathW(MAX_PATH + 1, tmp);
         if (!n || n > MAX_PATH) return {};
         runtime.assign(tmp, n);
-        while (!runtime.empty() && (runtime.back() == L'\\' || runtime.back() == L'/')) runtime.pop_back();
     }
     for (auto& c : runtime) if (c == L'\\') c = L'/';
+    while (!runtime.empty() && runtime.back() == L'/') runtime.pop_back();
     return runtime;
 }
 

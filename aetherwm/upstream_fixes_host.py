@@ -17,7 +17,7 @@ dispatch = (src / 'hypr/dispatch.rs').read_text()
 conf = (src / 'hypr/conf.rs').read_text()
 animation = (src / 'animation/workspace.rs').read_text()
 mouse = (src / 'hypr/binds.rs').read_text()
-press = cut(mouse, '            let binds = matching(Trigger::Button', '                EATEN_BUTTONS.fetch_or')
+press = cut(mouse, '            let binds = matching(Trigger::Button', '                if !applied {')
 prefix = cut((src / 'hypr/display_layout.rs').read_text(), 'pub(super) const PREFIX:', '\n')
 program = r'''
 #![allow(dead_code, non_snake_case)]
@@ -108,14 +108,25 @@ fn retarget(job: Job, age_ms: u64) -> (u64, u128) {
 
 #[test] fn ordinary_button_actions_keep_config_order_and_do_not_start_drags() {
     struct Flags { mouse: bool }
-    struct Bind { flags: Flags, action: u8 }
+    struct Bind { flags: Flags, action: u8, dispatcher: &'static str }
+    enum MouseDrag { Move, Resize }
+    struct Drag;
+    impl Drag {
+        fn begin(_: MouseDrag, _: u32, _: isize, _: ()) -> Result<Option<Self>, ()> { unreachable!() }
+    }
+    static DRAG: Lock<Option<Drag>> = Lock(Mutex::new(None));
+    struct Info { pt: () }
+    let info = Info { pt: () };
+    let button = 1;
+    let root_window_at = |_: ()| 0;
+    let draggable = |_: isize| false;
     let binds = [false, true, false].into_iter().enumerate()
-        .map(|(action, mouse)| Bind { flags: Flags { mouse }, action: action as u8 }).collect::<Vec<_>>();
+        .map(|(action, mouse)| Bind { flags: Flags { mouse }, action: action as u8, dispatcher: "movewindow" }).collect::<Vec<_>>();
     let mut calls = Vec::new();
     let mut queue = |bind: &Bind| calls.push(bind.action);
-    if let Some(bind) = binds.first() {
-        if bind.flags.mouse { unreachable!() } else { /*click*/ }
-    }
+    /*click*/
+    assert!(applied);
+    assert!(DRAG.lock().is_none());
     assert_eq!(calls, [0,2]);
 }
 struct Lock<T>(Mutex<T>);
@@ -149,8 +160,16 @@ fn run_dispatch(wm: &u32, d: &str, arg: &str) -> Result<(), &'static str> {
     STEPS.lock().unwrap().push(format!("resize {arg}"));
     Err("refused")
 }
-fn client(args: &str) -> String {
-    match "dispatch" { /*dispatch*/ _ => unreachable!() }
+mod lua {
+    pub fn merge(_: &std::path::Path, _: &mut super::conf::HyprConf) { unreachable!() }
+    pub fn translate_call(_: &str) -> (String, String) { unreachable!() }
+}
+use ipc::client;
+mod ipc {
+    use super::*;
+    pub fn client(args: &str) -> String {
+        match "dispatch" { /*dispatch*/ _ => unreachable!() }
+    }
 }
 #[test] fn dispatch_releases_registry_but_serializes_complete_requests() {
     let first = std::thread::spawn(|| client("resizeactive 40"));
@@ -162,7 +181,6 @@ fn client(args: &str) -> String {
 }
 
 mod display_layout { /*prefix*/ }
-mod lua { pub fn merge(_: &std::path::Path, _: &mut super::conf::HyprConf) { unreachable!() } }
 mod conf { /*conf*/ }
 #[test] fn colon_in_class_preserves_v2_and_display_layout_admission() {
     let c = conf::HyprConf::parse_str("windowrule = float, ^(amule:.+)$\nwindowrule = center, initial_title:^a:b$\nwindowrulev2 = center, floating:1, class:.*", std::path::Path::new("."));
@@ -183,6 +201,7 @@ mod rules {
     /*shown*/
 }
 mod binds {
+    thread_local! { pub static INVALID_DISPATCHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     pub static CALLS: super::Lock<Vec<String>> = super::Lock(super::Mutex::new(vec![]));
     pub fn exec(command: &str) { CALLS.lock().push(command.to_string()); }
 }
@@ -208,11 +227,11 @@ fn fullscreen(arg: &str) -> Action {
 '''
 pieces = {
     'aliases': cut(ipc, 'fn runtime_aliases(', 'fn create_pipe('),
-    'listen': cut(ipc, '    let dir = socket_dir();', '\n}').replace('#[cfg(windows)]', ''),
+    'listen': cut(ipc, '    let dir = socket_dir();', '    super::extra::watch_urgent();').replace('#[cfg(windows)]', ''),
     'gesture': cut(animation, 'const SAME_GESTURE:', '\n'),
     'hurried': cut(animation, '            let ordinary_move =', '            let overlay = match overlays'),
-    'clock': cut(animation, '            if let Some(mut animation) = animation {', '                animations.insert(hmonitor, animation);').split('{',1)[1],
-    'click': press.split('\n                } else {\n')[1].rsplit('}', 1)[0],
+    'clock': cut(animation, '            if let Some(mut animation) = animation {', '                if let Some(old) = stats.remove(&hmonitor)').split('{',1)[1],
+    'click': press[press.index('let mut applied ='):],
     'dispatch': cut(ipc, '        "dispatch" => {', '        "getoption" =>').replace('Mutex<()> = Mutex::new(())', 'DispatchLock = DispatchLock::new(())'),
     'prefix': prefix,
     'conf': cut(conf, 'use std::collections::BTreeMap;', '#[cfg(test)]\nmod real_config'),

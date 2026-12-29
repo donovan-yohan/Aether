@@ -199,7 +199,7 @@ struct WindowManager {
 impl WindowManager {
     /* PUBLIC_COMMAND */
     fn process_command_from(&mut self, message: SocketMessage, _: impl std::io::Write,
-                            _: Option<isize>, desktop_input_revision: Option<u64>) -> eyre::Result<()> {
+                            _: Option<isize>, desktop_input_revision: Option<u64>, _: Option<()>) -> eyre::Result<()> {
         match message {
             /* RAW_TOGGLE_ARM */
         }

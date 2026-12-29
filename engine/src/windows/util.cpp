@@ -2,9 +2,11 @@
 
 #include <atomic>
 #include <cmath>
+#include <utility>
 
 #include <qbytearray.h>
 #include <qguiapplication.h>
+#include <qhash.h>
 #include <qpointer.h>
 #include <qpoint.h>
 #include <qrect.h>
@@ -73,6 +75,25 @@ QPointer<QScreen> gFocusedScreen; // NOLINT
 
 QScreen* focusedScreen() { return gFocusedScreen.data(); }
 void setFocusedScreen(QScreen* screen) { gFocusedScreen = screen; }
+
+namespace {
+QHash<const void*, QPointer<QWindow>> gFocusHolds; // NOLINT
+}
+
+void setFocusHold(const void* owner, QWindow* window) {
+	if (window == nullptr) gFocusHolds.remove(owner);
+	else gFocusHolds.insert(owner, window);
+}
+
+bool focusHeld() {
+	if (gFocusHolds.isEmpty()) return false;
+	auto* foreground = GetForegroundWindow();
+	for (const auto& window: std::as_const(gFocusHolds)) {
+		if (window == nullptr || window->handle() == nullptr || !window->isVisible()) continue;
+		if (reinterpret_cast<HWND>(window->winId()) == foreground) return true; // NOLINT(performance-no-int-to-ptr)
+	}
+	return false;
+}
 
 MonitorRects monitorRects(HMONITOR monitor) {
 	MonitorRects rects;
@@ -201,6 +222,49 @@ bool forceForegroundWindow(HWND hwnd) {
 	return ok;
 }
 
+bool isOnScreen(HWND hwnd) {
+	if (hwnd == nullptr || !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd) || IsIconic(hwnd)) return false;
+
+	BOOL cloaked = FALSE;
+	if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != FALSE) {
+		return false;
+	}
+
+	RECT rect {};
+	if (!GetWindowRect(hwnd, &rect) || IsRectEmpty(&rect)) return false;
+	return MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != nullptr;
+}
+
+bool isActivatable(HWND hwnd) {
+	auto exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+	if ((exStyle & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) return false;
+	return (exStyle & WS_EX_TOOLWINDOW) == 0 || (exStyle & WS_EX_APPWINDOW) != 0;
+}
+
+namespace {
+HWND gRememberedForeground = nullptr; // NOLINT
+}
+
+void rememberForeground() {
+	auto* foreground = GetForegroundWindow();
+
+	if (foreground != nullptr && isOwnProcessWindow(foreground) && !isActivatable(foreground)) {
+		// one panel taking over from another (launcher to session menu): still the window under both. A panel that
+		// does not take focus only ends up with it when nothing else had it (an empty workspace).
+		if ((GetWindowLongPtrW(foreground, GWL_EXSTYLE) & WS_EX_NOACTIVATE) == 0) return;
+		foreground = nullptr;
+	}
+
+	gRememberedForeground = foreground;
+}
+
+HWND rememberedForeground() {
+	auto* hwnd = gRememberedForeground;
+	if (!isOnScreen(hwnd)) return nullptr;
+	// a window of ours may have become a panel again since; another app's window had the focus, so it may have it back
+	return isOwnProcessWindow(hwnd) && !isActivatable(hwnd) ? nullptr : hwnd;
+}
+
 bool isOwnProcessWindow(HWND hwnd) {
 	if (hwnd == nullptr) return false;
 	DWORD pid = 0;
@@ -275,10 +339,17 @@ TrayHookYield::TrayHookYield() {
 	auto* first = FindWindowW(L"Shell_TrayWnd", nullptr);
 	if (!isTrayHookWindow(first)) return;
 
-	auto* explorer = explorerTaskbarWindow();
-	if (explorer == nullptr) return;
+	if (explorerTaskbarWindow() == nullptr) return;
 
-	SetWindowPos(first, explorer, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+	SetWindowPos(
+	    first,
+	    HWND_BOTTOM,
+	    0,
+	    0,
+	    0,
+	    0,
+	    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS
+	);
 }
 
 TrayHookYield::~TrayHookYield() { gTrayHookYields.fetch_sub(1); }

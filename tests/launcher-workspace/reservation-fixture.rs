@@ -37,6 +37,7 @@ mod quit { pub fn requested() -> bool { false } }
 #[cfg(retirement_probe)]
 mod quit {
     use std::sync::{Condvar, Mutex, atomic::{AtomicBool, Ordering}};
+    use std::time::Duration;
     QUIT_INGRESS
 }
 RETIREMENT_FIXTURE
@@ -52,6 +53,7 @@ mod special {
     pub fn with_canvas_selection<T>(f: impl FnOnce(Option<(usize, usize)>) -> T) -> T { f(crate::CANVAS.get()) }
 }
 mod hypr {
+    pub mod game_mode { pub fn follow_workspace(_: &mut crate::WindowManager, _: (usize, usize)) {} }
     // This predates numbered mode; the launcher custody traces are off-mode controls.
     pub fn numbered_workspaces() -> bool { false }
     pub fn check_numbered_workspace_slot(_: usize) -> crate::Result<()> { Ok(()) }
@@ -170,7 +172,22 @@ impl Monitor {
     MONITOR_LOAD
     MONITOR_FOCUS
 }
-struct WindowManager { monitors: Ring<Monitor>, is_paused: bool, mouse_follows_focus: bool, known_hwnds: HashMap<isize,(usize,usize)> }
+#[derive(Default)]
+struct NativeOnly {
+    #[cfg(retirement_probe)]
+    after_drain: Option<std::sync::mpsc::Sender<()>>,
+}
+#[cfg(retirement_probe)]
+impl NativeOnly {
+    fn next<T>(&mut self, receiver: &crossbeam_channel::Receiver<T>) -> std::result::Result<T, crossbeam_channel::TryRecvError> {
+        let event = receiver.try_recv();
+        if matches!(event, Err(crossbeam_channel::TryRecvError::Empty)) && let Some(done) = self.after_drain.take() {
+            done.send(()).unwrap();
+        }
+        event
+    }
+}
+struct WindowManager { follow_ups: NativeOnly, monitors: Ring<Monitor>, is_paused: bool, mouse_follows_focus: bool, known_hwnds: HashMap<isize,(usize,usize)> }
 impl WindowManager {
     fn tidy_dynamic_workspaces(&mut self) { unreachable!("numbered workspaces disabled in this fixture") }
     fn focused_monitor_idx(&self) -> usize { self.monitors.focused_idx() }
@@ -268,7 +285,7 @@ mod schedule {
             Monitor { id, workspaces: Ring([origin].into(), 0), desktop_reveal: Reveal, wallpaper: None, scoped_layout: None,
                       work_area_size: (), last_focused_workspace: None, workspace_names: HashMap::new() }
         }
-        WindowManager { monitors: Ring([monitor(1), monitor(2)].into(), 0), is_paused: false, mouse_follows_focus: false, known_hwnds: HashMap::new() }
+        WindowManager { follow_ups: NativeOnly::default(), monitors: Ring([monitor(1), monitor(2)].into(), 0), is_paused: false, mouse_follows_focus: false, known_hwnds: HashMap::new() }
     }
     #[test] fn clean_release_keeps_exact_prepared_route() {
         let mut wm = setup();

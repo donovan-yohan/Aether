@@ -25,7 +25,7 @@ The build scripts assume a local development setup. **Check the paths before run
 
 - **Windows Quickshell engine:** [Set up the cross-compiler](engine/windows/toolchain.sh), then [build the engine](engine/windows/build.sh). The scripts use a Linux host, Qt 6, Clang, CMake, Ninja, and xwin.
 - **Launcher and shell ports:** The [launcher](launcher/build.bat) and [Caelestia plugin](ports/build-caelestia-win.bat) scripts expect Visual Studio 2022 with C++ and Qt 6.11.2. The [Ryoku tools](ports/ryoku-go-build.sh) use Go.
-- **AetherWM:** The [Windows build script](installer/build-aether-tiling.ps1) uses Rust’s GNU toolchain. It expects `gnu-as` beside the script, along with either the unpacked [AetherWM source](aetherwm/) or `source.zip`. See the [Komorebi licence](aetherwm/LICENSE.md) before building or distributing it.
+- **AetherWM:** In a Windows development shell with Rust and the MSVC C++ tools, run `cargo build --locked -p komorebi -p komorebic` from [aetherwm/](aetherwm/). The [installer script](installer/build-aether-tiling.ps1) copies packaged binaries if available. Its `-FromSource` path uses Rust’s GNU toolchain and expects `gnu-as` and the source beside the script. See the [Komorebi licence](aetherwm/LICENSE.md) and [permission granted to upstream](aetherwm/PERMISSION.md) before distributing binaries.
 
 ## Install upstream Aether
 
@@ -33,7 +33,7 @@ The build scripts assume a local development setup. **Check the paths before run
 2. Run the installer or extract the portable archive and start Aether.
 3. Press **Super** and type `>aether` to open Aether Settings.
 
-See the [upstream project](https://github.com/crszy/Aether) for its Discord and release support.
+See the [getting started guide](docs/GETTING-STARTED.md) and the [upstream project](https://github.com/crszy/Aether) for setup and release support.
 
 ## Configure this fork
 
@@ -162,6 +162,7 @@ The original [Aether project by crszy](https://github.com/crszy/Aether) builds o
 [Ryoku](https://github.com/Ryoku-dev/ryoku) ·
 [Zenith](https://github.com/zaeemali272/zenith-shell) ·
 [Hyprland](https://github.com/hyprwm/Hyprland) ·
+[Kando](https://github.com/kando-menu/kando) (radial menu design and format) ·
 [komorebi](https://github.com/LGUG2Z/komorebi) by LGUG2Z. AetherWM began as a fork of [cipheroute’s komorebi fork](https://github.com/cipheroute/komorebi).
 
 Licences: see [THIRD-PARTY.md](THIRD-PARTY.md).

@@ -30,7 +30,10 @@ if not has_display_layouts:
     print('Pre-display-layout source: running common numbered-workspace cases only.', flush=True)
 source = '\n'.join([
     'use std::path::{Path, PathBuf}; use std::collections::BTreeMap;',
-    'mod lua { pub fn merge(_: &std::path::Path, _: &mut super::HyprConf) { unreachable!() } }',
+    '''mod lua {
+        pub fn merge(_: &std::path::Path, _: &mut super::HyprConf) { unreachable!() }
+        pub fn translate_call(_: &str) -> (String, String) { unreachable!() }
+    }''',
     'mod glob { pub fn glob(_: &str) -> Result<Vec<Result<std::path::PathBuf, ()>>, ()> { unreachable!() } }',
     'mod tracing { macro_rules! log { ($($t:tt)*) => {} } pub(crate) use log as warn; pub(crate) use log as info; pub(crate) use log as debug; pub(crate) use log as error; }',
     'use hypr::ipc;',
@@ -38,7 +41,8 @@ source = '\n'.join([
      if has_display_layouts else ''),
     cut(conf, '#[derive(Debug, Clone, Default, PartialEq)]', '#[cfg(test)]'),
     cut(binds, 'const SHIFT:', 'enum Job'),
-    cut(binds, 'fn mod_bits(', '/// Replaces the bind table'),
+    cut(binds, 'fn mod_bits(', '\n}') + '\n}',
+    cut(binds, 'fn modifier_bit(' if 'fn modifier_bit(' in (src / binds).read_text() else 'pub fn vk_for(', '/// Replaces the bind table'),
     'const MAPVK_VSC_TO_VK: u32 = 1; #[allow(non_snake_case)] unsafe fn MapVirtualKeyW(scan: u32, _: u32) -> u32 { match scan { 2..=10 => scan + 47, 11 => 48, _ => 0 } }',
     'const IDS_PER_MONITOR: usize = 10;',
     'mod color_eyre { pub type Result<T> = std::result::Result<T, String>; }',
@@ -169,6 +173,8 @@ for token, body in {
 source += '\n' + cut('modifier_drag_route.rs', '#[derive(Debug, Default)]', '#[derive(Debug, Copy, Clone, Eq, PartialEq)]')
 source += '\n' + cut('modifier_drag_route.rs', 'pub(crate) fn unique_monitor_index(', '#[cfg(test)]')
 source += '\n' + fixture
+if 'prune_closed_windows(workspace)' in source:
+    source += '\n' + cut('window_manager.rs', 'fn prune_closed_windows(', '\n}') + '\n}'
 hypr_mod = 'hypr/mod.rs'
 main_text = (src / hypr_mod).read_text()
 new_defaults = cut(hypr_mod, 'fn workspace_gaps(', '// Preserve the last applied explicit bindings') if 'fn workspace_gaps(' in main_text else ''
@@ -206,8 +212,17 @@ source += '\nfn load_fixture(wm: &Arc<Mutex<WindowManager>>, conf: &HyprConf) ->
 source += '\n' + cut(hypr_mod, 'fn append_binds(', 'pub(crate) fn numbered_workspaces()')
 source += '\nmod config_ipc { use super::*; pub(super) static WM: Mutex<Option<Arc<Mutex<WindowManager>>>> = Mutex::new(None);\n'
 source += 'pub(super) fn request(cmd: &str, args: &str) -> String { match cmd {\n'
-source += cut(ipc, '        "reload" =>', '        "descriptions" =>')
-source += '_ => unreachable!() } } }\n'
+for command in ('reload', 'keyword'):
+    source += cut(ipc, f'        "{command}" =>', '\n        }') + '\n        }\n'
+source += '_ => unreachable!() } }\n'
+has_fragment = 'fn apply_fragment(' in main_text
+if has_fragment:
+    # Enter eval_lua with the decoded hyprlua options, before WM lookup and admission.
+    eval_body = cut(ipc, 'fn eval_lua(', '\n}')
+    source += 'fn run_dispatch(_: &Arc<Mutex<WindowManager>>, _: &str, _: &str) -> Result<()> { unreachable!() }\n'
+    source += 'pub(super) fn eval_options(conf: HyprConf) -> String {\n'
+    source += eval_body[eval_body.index('    let Some(wm) = WM.lock()'):] + '\n}\n'
+source += '}\n'
 source = source.replace('RUN_COMMAND_BODY', cut('process_command.rs', 'pub fn run_command(', 'pub fn read_commands_tcp('))
 source += '\n' + cut(hypr_mod, 'fn empty_layout_options()', '/// `togglesplit` / `resizeactive`')
 source += '\n' + cut(hypr_mod, 'fn master_layout(', 'pub(crate) fn master_variant('
@@ -251,6 +266,7 @@ fn reconcile_fixture(wm_arc: &Mutex<WindowManager>, display_provider: impl Fn() 
 }
 '''.replace('PUBLISH_MONITOR', publication).replace('CONNECTION_BODY', connection.replace("continue 'receiver;", "break 'receiver;").replace('std::thread::sleep(std::time::Duration::from_secs(3));', ''))
 for original, adapter in {
+    'super::game_mode::active': 'game_mode::active',
     'super::lua::merge': 'lua::merge', 'super::ipc::IDS_PER_MONITOR': 'IDS_PER_MONITOR',
     'pub(super)': 'pub(crate)', 'super::numbered_workspaces': 'numbered_workspaces',
     'super::check_numbered_workspace_slot': 'check_numbered_workspace_slot', 'step > ipc::IDS_PER_MONITOR': 'step > IDS_PER_MONITOR',
@@ -297,6 +313,11 @@ with tempfile.TemporaryDirectory(prefix='aether-numbered-') as tmp:
     cfg = (['--cfg', 'launcher_placement'] if combined else []) + (['--cfg', 'display_layouts'] if has_display_layouts else []) + (['--cfg', 'appearance'] if has_appearance else []) + (['--cfg', 'reconcile_cache'] if has_cache else [])
     if 'device_id: String,' in cut(ipc, 'pub struct Monitor {', '\n}'):
         cfg += ['--cfg', 'ipc_device_id']
+    if has_fragment:
+        cfg += ['--cfg', 'config_fragment']
+    # Historical source controls used the global ID as the default name as well.
+    if 'assert_eq!(m.ws_name(1, 1), "12")' in (src / ipc).read_text():
+        cfg += ['--cfg', 'legacy_global_names']
     if has_display_layouts and 'display_scrolling_columns:' in (src / monitor).read_text():
         cfg += ['--cfg', 'display_columns']
     subprocess.run(['rustc', '--edition=2024', '-Awarnings', *cfg, '--test', str(path), '-o', str(binary)], check=True)

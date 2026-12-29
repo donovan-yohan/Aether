@@ -116,6 +116,15 @@ Singleton {
         return t;
     }
 
+    // write one of the files this service watches through its own view (Helper: keybinds.json); false if it is not one
+    function writeOwn(p: string, text: string): bool {
+        const own = p === path ? confFile : p === keybindsPath ? keybindsFile : p === luaPath ? luaFile : null;
+        if (!own)
+            return false;
+        own.setText(text);
+        return true;
+    }
+
     function expandPath(p: string, base: string): string {
         p = p.trim().replace(/^["']|["']$/g, "").replace(/\\/g, "/");
         if (p.startsWith("~")) p = home + p.slice(1);
@@ -133,12 +142,26 @@ Singleton {
 
     function stripComment(line: string): string {
         let out = "";
+        let quote = "";
         for (let i = 0; i < line.length; i++) {
-            if (line[i] === "#") {
+            const ch = line[i];
+            // a # inside quotes is part of the value (`exec = echo "#hi"`), not the start of a comment
+            if (quote !== "") {
+                out += ch;
+                if (ch === quote)
+                    quote = "";
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                quote = ch;
+                out += ch;
+                continue;
+            }
+            if (ch === "#") {
                 if (line[i + 1] === "#") { out += "#"; i++; continue; }
                 break;
             }
-            out += line[i];
+            out += ch;
         }
         return out;
     }
@@ -166,6 +189,11 @@ Singleton {
             }
             root.apply();
             root.reloaded();
+            // a save that arrived while this run was still going: re-read now that the process is free
+            if (root.luaPending) {
+                root.luaPending = false;
+                root.parse();
+            }
         }
     }
 
@@ -297,9 +325,15 @@ Singleton {
     }
 
     // returns false while hyprland.lua is still being read (apply() then runs when hyprlua.exe is done)
+    // a hyprland.lua re-read is in flight: `running = true` on a busy Process is ignored, so queue it instead
+    property bool luaPending: false
+
     function parse(): bool {
         if (readFile(luaPath) !== null) {
-            luaProc.running = false;
+            if (luaProc.running) {
+                root.luaPending = true;
+                return false;
+            }
             luaProc.command = [hyprluaExe.replace(/\//g, "\\"), luaPath.replace(/\//g, "\\")];
             luaProc.running = true;
             return false;
@@ -834,7 +868,8 @@ Singleton {
             ranOnce = true;
             for (const c of execOnce) run(c);
         }
-        for (const c of execAlways) run(c);
+        // execAlways runs from reload() only: Hyprland re-runs `exec` on a config reload, not when a
+        // keyword changes (every Settings write and `hyprctl keyword` calls apply())
     }
 
     function run(cmd: string): void {
@@ -844,6 +879,7 @@ Singleton {
     function reload(): void {
         if (parse()) {
             apply();
+            for (const c of execAlways) run(c);
             reloaded();
         }
     }
@@ -894,6 +930,33 @@ Singleton {
         }
         let text = readFile(path);
         if (text === null) text = defaultConf;
+        // "animations:animation:windowsIn" / "animations:bezier:snappy": the line is "animation = windowsIn, 1, 4, ..."
+        // (the name is the value's first field, as parse() stores it), so match on that name
+        const named = full.match(/^(animations):(animation|bezier):([\w.\-]+)$/);
+        if (named) {
+            const nlines = text.split(/\r?\n/), nstack = [];
+            let nEnd = -1, ndone = false;
+            const nline = `${named[2]} = ${value}`;
+            for (let i = 0; i < nlines.length && !ndone; i++) {
+                const s = stripComment(nlines[i]).trim();
+                const open = s.match(/^([A-Za-z0-9_.:\-]+)\s*\{/);
+                if (open) { nstack.push(open[1]); continue; }
+                if (s.startsWith("}")) {
+                    if (nstack.join(":") === "animations") nEnd = i;
+                    nstack.pop();
+                    continue;
+                }
+                const m = s.match(/^([A-Za-z0-9_.:\-]+)\s*=\s*([^,]*)/);
+                if (m && nstack.concat([m[1]]).join(":") === `animations:${named[2]}` && m[2].trim() === named[3]) {
+                    nlines[i] = nlines[i].match(/^\s*/)[0] + nline;
+                    ndone = true;
+                }
+            }
+            if (!ndone && nEnd >= 0) nlines.splice(nEnd, 0, `    ${nline}`);
+            else if (!ndone) nlines.push("", "animations {", `    ${nline}`, "}");
+            confFile.setText(nlines.join("\n").replace(/\n*$/, "\n"));
+            return;
+        }
         const parts = full.split(":");
         const leaf = parts.pop();
         const lines = text.split(/\r?\n/);
@@ -925,8 +988,18 @@ Singleton {
             done = true;
         }
         if (!done) {
-            if (parts.length) lines.push("", `${parts.join(":")} {`, `    ${leaf} = ${value}`, "}");
-            else lines.push(`${leaf} = ${value}`);
+            // one nested block per segment: "general:col { ... }" is not valid Hyprland syntax (the reload reports
+            // the line as a note and the setting is lost)
+            if (parts.length) {
+                lines.push("");
+                for (let i = 0; i < parts.length; i++)
+                    lines.push(`${"    ".repeat(i)}${parts[i]} {`);
+                lines.push(`${"    ".repeat(parts.length)}${leaf} = ${value}`);
+                for (let i = parts.length - 1; i >= 0; i--)
+                    lines.push(`${"    ".repeat(i)}}`);
+            } else {
+                lines.push(`${leaf} = ${value}`);
+            }
         }
         confFile.setText(lines.join("\n").replace(/\n*$/, "\n"));
     }
@@ -952,7 +1025,7 @@ Singleton {
 
 $mainMod = ALT
 $terminal = wt.exe
-$fileManager = explorer.exe
+$fileManager = "%LOCALAPPDATA%\\AetherShell\\aether-files\\aether-files.exe"
 $browser = explorer.exe https://
 
 # exec-once = runs once when Caelestia starts       exec = runs on every reload
@@ -1019,6 +1092,11 @@ binde = $mainMod CTRL, down, resizeactive, 0 40
 # hold the mod and drag: left button moves a window (drop it on another one to swap them), right button resizes
 bindm = $mainMod, mouse:272, movewindow
 bindm = $mainMod, mouse:273, resizewindow
+# AltSnap: Alt + left drag moves, Alt + right drag resizes from the nearest edge or corner (not in games)
+bindm = ALT, mouse:272, movewindow
+bindm = ALT, mouse:273, resizewindow
+# BSP on this workspace and back to the layout it had (works in games too)
+bind = $mainMod, B, togglebsp
 
 bind = $mainMod, 1, workspace, 1
 bind = $mainMod, 2, workspace, 2
@@ -1164,3 +1242,4 @@ aether {
         }
     }
 }
+// helper write support 2026-11-29

@@ -42,7 +42,7 @@ fn start_exit(wm: Arc<Lock<WindowManager>>, request: quit::Request) -> Receiver<
 }
 
 fn held_final_restore(hwnd: isize, effect: i32, request: quit::Request) {
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![(
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::new(vec![(
         Window { hwnd },
         false,
     )]))));
@@ -289,7 +289,7 @@ fn workspace_uncloak_rechecks_owner_after_explorer_view_lookup() {
 
 #[test]
 fn main_exit_waits_for_launcher_creation_after_releasing_the_wm_lock() {
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::default())));
     let (entered, entry) = channel();
     let (resume, hold) = channel();
     assert!(LAUNCH_DRAIN.lock().replace((entered, hold)).is_none());
@@ -334,7 +334,7 @@ fn quit_waits_for_desktop_show_already_admitted() {
     let (admitted, admission) = channel();
     assert!(ADMITTED.lock().unwrap().replace((hwnd, admitted)).is_none());
     // Treat this as a monocle member: normally skipped by ordinary quit restore.
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![(app, true)]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::new(vec![(app, true)]))));
     let exit = start_exit(wm, quit::Request::CtrlC);
     admission.recv_timeout(WATCHDOG).unwrap();
     let early = exit.recv_timeout(Duration::from_millis(100));
@@ -358,7 +358,7 @@ fn quit_restores_a_desktop_hidden_window_outside_current_membership() {
     // Membership can disappear before the visibility inverse (for example,
     // during monitor reconciliation). Quit still owns this exact hide.
     let (entry, release) = hold_native(hwnd, 0x40);
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::default())));
     let exit = start_exit(wm.clone(), quit::Request::CtrlC);
     let entered = entry.recv_timeout(Duration::from_millis(250));
     if entered.is_err() {
@@ -393,7 +393,7 @@ fn orphan_quit_restore_cannot_adopt_replacement_at_reservation() {
     Window { hwnd }.hide_for_desktop(None, None);
     placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap();
     script_owners(hwnd, &[(1, 1), (2, 2)]);
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::default())));
     let exit = start_exit(wm, quit::Request::CtrlC);
     assert_eq!(exit.recv_timeout(WATCHDOG).unwrap(), 130);
     assert_eq!(writes(hwnd).iter().map(|w| w.0).collect::<Vec<_>>(), [0x80], "quit showed the replacement owner");
@@ -407,7 +407,7 @@ fn quit_refuses_to_exit_after_same_owner_desktop_show_failure() {
     app.hide_for_desktop(None, None);
     placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap();
     *FAIL_WRITE.lock().unwrap() = Some((hwnd, 0x40));
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::default())));
     let before = LAUNCH_DRAIN_CALLS.load(Ordering::SeqCst);
     let refused = start_exit(wm.clone(), quit::Request::CtrlC);
     assert_eq!(refused.recv_timeout(WATCHDOG).unwrap(), -1, "failed native show was reported as a completed exit");
@@ -428,7 +428,7 @@ fn rejected_provisional_quit_keeps_ownership_until_a_successful_restore() {
     app.hide_for_desktop(None, None);
     placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap();
     *FAIL_WRITE.lock().unwrap() = Some((hwnd, 0x40));
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::default())));
     let provisional = quit::Request::EarlyShellCancelled;
     quit::request(provisional);
     let refused = start_exit(wm.clone(), quit::wait());
@@ -449,7 +449,7 @@ fn parent_loss_during_a_refused_ordinary_stop_is_not_discarded() {
     app.hide_for_desktop(None, None);
     placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap();
     *FAIL_WRITE.lock().unwrap() = Some((hwnd, 0x40));
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::default())));
     let stop = quit::Request::Stop { ignore_restore: false };
     quit::request(stop);
     assert_eq!(quit::wait(), stop);
@@ -476,7 +476,7 @@ fn quit_native_success_without_show_readback_is_not_restoration() {
     placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap();
     assert!(!WindowsApi::is_window_visible(hwnd));
     *MISS_EFFECT.lock().unwrap() = Some(hwnd);
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::default())));
     assert_eq!(start_exit(wm.clone(), quit::Request::CtrlC).recv_timeout(WATCHDOG).unwrap(), -1);
     assert!(!WindowsApi::is_window_visible(hwnd));
     assert!(app.has_desktop_visibility());
@@ -492,7 +492,7 @@ fn quit_retired_desktop_owner_is_not_treated_as_failed_show() {
     app.hide_for_desktop(None, None);
     placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap();
     script_owners(hwnd, &[(1, 1), (0, 0)]);
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::default())));
     let exit = start_exit(wm, quit::Request::CtrlC);
     assert_eq!(exit.recv_timeout(WATCHDOG).unwrap(), 130);
     assert_eq!(writes(hwnd).iter().map(|w| w.0).collect::<Vec<_>>(), [0x80]);
@@ -665,7 +665,7 @@ fn quit_waits_for_unpark_already_admitted_by_ordinary_restore() {
 
     let (admitted, admission) = channel();
     assert!(ADMITTED.lock().unwrap().replace((hwnd, admitted)).is_none());
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![(Window { hwnd }, false)]))));
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::new(vec![(Window { hwnd }, false)]))));
     let exit = start_exit(wm, quit::Request::CtrlC);
     admission.recv_timeout(WATCHDOG).unwrap();
     let early = exit.recv_timeout(Duration::from_millis(100));
@@ -693,7 +693,7 @@ fn quit_awaits_final_show_not_unrelated_lane() {
 fn ignore_restore_submits_no_visibility_or_wait_even_for_its_own_busy_hwnd() {
     let hwnd = 304;
     let release = hold_lane(hwnd);
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![(
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::new(vec![(
         Window { hwnd },
         false,
     )]))));
@@ -721,7 +721,7 @@ fn quit_does_not_wait_for_unrelated_inline_hide_to_release_global_visibility_loc
     let (entry, release) = hold_native(hwnd, 2);
     let caller = std::thread::spawn(move || Window { hwnd }.hide());
     entry.recv_timeout(WATCHDOG).unwrap();
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![(
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::new(vec![(
         Window { hwnd: 306 },
         false,
     )]))));
@@ -749,7 +749,7 @@ fn slow_target_is_reported_but_normal_exit_still_requires_its_return() {
     let (reported, report) = channel();
     assert!(SLOW.lock().unwrap().replace((hwnd, reported)).is_none());
     let (entry, release) = hold_native(hwnd, 0);
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![(
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::new(vec![(
         Window { hwnd },
         false,
     )]))));
@@ -773,7 +773,7 @@ fn partial_desktop_quit_rehides_success_before_reopening_ingress() {
         placement_lane::settled(hwnd).recv_timeout(WATCHDOG).unwrap();
     }
     *FAIL_WRITE.lock().unwrap() = Some((b, 0x40));
-    let wm = Arc::new(Lock(Mutex::new(WindowManager(vec![
+    let wm = Arc::new(Lock(Mutex::new(WindowManager::new(vec![
         (Window { hwnd: a }, false), (Window { hwnd: b }, false),
         (Window { hwnd: 934 }, false), (Window { hwnd: 935 }, false),
     ]))));
@@ -951,8 +951,20 @@ mod composed_retirement {
     }
 
     struct WindowManagerEvent(Sender<()>);
-    fn dispatch_event(wm: &Mutex<WindowManager>, event: WindowManagerEvent) {
-        let _guard = wm.lock();
+    #[derive(Default)]
+    pub(super) struct NativeOnly(Option<Sender<()>>);
+    impl NativeOnly {
+        fn next(&mut self, receiver: &crossbeam_channel::Receiver<WindowManagerEvent>)
+            -> std::result::Result<WindowManagerEvent, crossbeam_channel::TryRecvError>
+        {
+            let event = receiver.try_recv();
+            if matches!(event, Err(crossbeam_channel::TryRecvError::Empty)) && let Some(ready) = self.0.take() {
+                ready.send(()).unwrap();
+            }
+            event
+        }
+    }
+    fn dispatch_event(_: &mut WindowManager, event: WindowManagerEvent) {
         event.0.send(()).unwrap();
     }
 
@@ -972,7 +984,10 @@ mod composed_retirement {
         let (wake_observer, wake_seen) = channel();
         assert!(WAKE_OBSERVER.lock().replace(wake_observer).is_none());
 
-        let wm = Arc::new(Lock(std::sync::Mutex::new(WindowManager(vec![(rehide, false)]))));
+        let (started, idle) = channel();
+        let mut model = WindowManager::new(vec![(rehide, false)]);
+        model.follow_ups = NativeOnly(Some(started));
+        let wm = Arc::new(Lock(std::sync::Mutex::new(model)));
         let (native, incoming) = crossbeam_channel::unbounded();
         let (send, retirements) = crossbeam_channel::bounded(0);
         let reopened = retirement_wake_receiver();
@@ -980,6 +995,8 @@ mod composed_retirement {
             let wm = Arc::clone(&wm);
             std::thread::spawn(move || run_event_loop(&wm, incoming, retirements, reopened))
         };
+        // The consumer takes the WM lock before selecting its first retirement.
+        idle.recv_timeout(WATCHDOG).expect("listener checked the native queue");
         let (retired, receipt) = channel();
         let lease = Lease { temporary: 8001 };
         ACTIVE.lock().push(Running { lease });

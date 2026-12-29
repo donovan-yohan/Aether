@@ -346,20 +346,22 @@ Scope {
                     function onTabIdxChanged() {
                         host.dir = dash.tabIdx >= host.lastIdx ? 1 : -1;
                         host.lastIdx = dash.tabIdx;
-                        enter.restart();
+                        pageLoader.opacity = 0;
                     }
                 }
                 ParallelAnimation {
                     id: enter
-                    NumberAnimation { target: pageLoader; property: "opacity"; from: 0; to: 1; duration: 260; easing.type: Easing.OutCubic }
-                    NumberAnimation { target: slideT; property: "x"; from: 40 * host.dir; to: 0; duration: 420; easing.type: Easing.OutCubic }
-                    NumberAnimation { target: pageLoader; property: "scale"; from: 0.97; to: 1; duration: 420; easing.type: Easing.OutBack }
+                    NumberAnimation { target: pageLoader; property: "opacity"; from: 0; to: 1; duration: 320; easing.type: Easing.OutCubic }
+                    NumberAnimation { target: slideT; property: "x"; from: 70 * host.dir; to: 0; duration: 480; easing.type: Easing.OutCubic }
+                    NumberAnimation { target: pageLoader; property: "scale"; from: 0.95; to: 1; duration: 480; easing.type: Easing.OutBack }
                 }
                 Loader {
                     id: pageLoader
                     anchors.fill: parent
                     active: win.visible
                     transform: Translate { id: slideT }
+                    // start the slide once the new page exists, so a slow page doesn't eat the animation
+                    onLoaded: Qt.callLater(() => enter.restart())
                     sourceComponent: dash.cfg.dashTab === "music" ? musicC : dash.cfg.dashTab === "lyrics" ? lyricsC : dash.cfg.dashTab === "walls" ? wallsC : dash.cfg.dashTab === "system" ? systemC : homeC
                 }
             }
@@ -385,7 +387,7 @@ Scope {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 2
                         Txt {
-                            text: Time.format(dash.cfg.clock24h ? "hh:mm" : "h:mm")
+                            text: Time.format(dash.cfg.clock24h ? "HH:mm" : "h:mm AP")
                             font.pixelSize: 58
                             font.weight: Font.Bold
                             color: AetherStyle.primary
@@ -1105,7 +1107,6 @@ Scope {
                     Component.onCompleted: inAnim.start()
                     ParallelAnimation {
                         id: inAnim
-                        PauseAnimation { duration: Math.min(wc.index, 16) * 28 }
                         SequentialAnimation {
                             PauseAnimation { duration: Math.min(wc.index, 16) * 28 }
                             ParallelAnimation {

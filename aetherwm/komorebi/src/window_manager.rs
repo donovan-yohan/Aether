@@ -244,6 +244,7 @@ impl ScrollFocus {
             |eligible| {
                 if WindowsApi::activate_launcher_window(hwnd, eligible)
                     && follow
+                    && may_warp_cursor()
                     && readiness(self.target) == ScrollReadiness::Ready
                 {
                     let _ = WindowsApi::center_cursor_in_rect(&self.layout);
@@ -291,6 +292,18 @@ pub fn workspace_focused_recently() -> bool {
     LAST_WORKSPACE_FOCUS
         .lock()
         .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(700))
+}
+
+/// Aether: false (Hyprland mode's default) = a workspace switch leaves the pointer where it is
+pub static WARP_ON_WORKSPACE_CHANGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether focusing a window may move the pointer to it now
+// shortcut: timed like workspace_focused_recently, so a focus bind within 700 ms of a switch does not warp either
+pub fn may_warp_cursor() -> bool {
+    // a game in front keeps the pointer: centering it mid-game jumps the aim, and the game reads it
+    // as the mouse being taken away (2026-12-09)
+    !crate::hypr::game_mode::active()
+        && (WARP_ON_WORKSPACE_CHANGE.load(Ordering::SeqCst) || !workspace_focused_recently())
 }
 
 #[derive(Debug)]
@@ -355,6 +368,19 @@ impl EnforceWorkspaceRuleOp {
 }
 
 impl WindowManager {
+    /// Aether (#9): if the virtual desktop komorebi is bound to no longer exists, bind to the current one,
+    /// instead of ignoring every event and command until a restart
+    pub fn rebind_lost_virtual_desktop(&mut self) {
+        if let Some(bound) = self.virtual_desktop_id.clone()
+            && let Some(current) = current_virtual_desktop()
+            && current != bound
+            && crate::virtual_desktop_gone(&bound)
+        {
+            tracing::info!("virtual desktop {:?} no longer exists, now bound to {:?}", bound, current);
+            self.virtual_desktop_id = Some(current);
+        }
+    }
+
     #[tracing::instrument]
     pub fn new(
         incoming: Receiver<WindowManagerEvent>,
@@ -411,9 +437,7 @@ impl WindowManager {
     }
 
     #[tracing::instrument(skip(self, state))]
-    pub fn apply_state(&mut self, state: State) {
-        let mut can_apply = true;
-
+    pub fn apply_state(&mut self, mut state: State) {
         let state_monitors_len = state.monitors.elements().len();
         let current_monitors_len = self.monitors.elements().len();
         if state_monitors_len != current_monitors_len {
@@ -425,41 +449,18 @@ impl WindowManager {
             return;
         }
 
-        for monitor in state.monitors.elements() {
-            for workspace in monitor.workspaces() {
-                for container in workspace.containers() {
-                    for window in container.windows() {
-                        if window.exe().is_err() {
-                            can_apply = false;
-                            break;
-                        }
-                    }
-                }
-
-                if let Some(window) = workspace.maximized_window
-                    && window.exe().is_err()
-                {
-                    can_apply = false;
-                    break;
-                }
-
-                if let Some(container) = &workspace.monocle_container {
-                    for window in container.windows() {
-                        if window.exe().is_err() {
-                            can_apply = false;
-                            break;
-                        }
-                    }
-                }
-
-                for window in workspace.floating_windows() {
-                    if window.exe().is_err() {
-                        can_apply = false;
-                        break;
-                    }
-                }
+        // Aether: one window closed since the state was saved used to throw the whole state away, so a WM restart
+        // scattered every window across workspaces. Drop the closed ones and restore the rest.
+        let mut pruned = 0usize;
+        for monitor in state.monitors.elements_mut() {
+            for workspace in monitor.workspaces_mut() {
+                pruned += prune_closed_windows(workspace);
             }
         }
+        if pruned > 0 {
+            tracing::info!("dropped {pruned} closed window(s) from the saved state");
+        }
+        let can_apply = true;
 
         if can_apply {
             tracing::info!(
@@ -586,7 +587,11 @@ impl WindowManager {
     #[tracing::instrument]
     pub fn reload_configuration() {
         tracing::info!("reloading configuration");
-        std::thread::spawn(|| load_configuration().expect("could not load configuration"));
+        std::thread::spawn(|| {
+            if let Err(error) = load_configuration() {
+                tracing::error!("could not load configuration: {error}");
+            }
+        });
     }
 
     #[tracing::instrument(skip(self))]
@@ -704,7 +709,9 @@ impl WindowManager {
                 // a NoticeRemove, presumably because of the use of swap files?
                 EventKind::Modify(_) | EventKind::Remove(_) => {
                     std::thread::spawn(|| {
-                        load_configuration().expect("could not load configuration");
+                        if let Err(error) = load_configuration() {
+                            tracing::error!("could not load configuration: {error}");
+                        }
                     });
                 }
                 _ => {}
@@ -1394,7 +1401,9 @@ impl WindowManager {
                 let desktop_window = Window::from(WindowsApi::desktop_window()?);
 
                 let rect = self.focused_monitor_size()?;
-                WindowsApi::center_cursor_in_rect(&rect)?;
+                if may_warp_cursor() {
+                    WindowsApi::center_cursor_in_rect(&rect)?;
+                }
 
                 match WindowsApi::raise_and_focus_window(desktop_window.hwnd) {
                     Ok(()) => {}
@@ -1521,7 +1530,7 @@ impl WindowManager {
                         }
 
                         WindowsApi::position_window(window.hwnd, &rect, false, true)?;
-                        if mouse_follows_focus {
+                        if mouse_follows_focus && may_warp_cursor() {
                             WindowsApi::center_cursor_in_rect(&rect)?;
                         }
 
@@ -1688,6 +1697,7 @@ impl WindowManager {
             return false;
         }
 
+        crate::hypr::sunset::restore();
         let mut ordinary = quit::Restores::default();
         for hwnd in shown {
             Window::from(hwnd).settle_quit_show(true, false, &mut ordinary);
@@ -2151,6 +2161,130 @@ impl WindowManager {
         monitor.load_focused_workspace(mouse_follows_focus)?;
 
         self.update_focused_workspace(mouse_follows_focus, true)?;
+
+        Ok(())
+    }
+
+    /// Detach only the requested HWND. The ordinary close path loads and focuses
+    /// a stack sibling, even when the stack is on a hidden workspace.
+    fn take_window_for_move(source: &mut Workspace, hwnd: isize, visible: bool) -> eyre::Result<Option<Container>> {
+        if let Some(idx) = source.floating_windows().iter().position(|w| w.hwnd == hwnd) {
+            let focus = source.floating_windows.focused_idx();
+            source.floating_windows_mut().remove(idx);
+            if idx <= focus {
+                source.floating_windows.focus(focus.saturating_sub(1));
+            }
+            return Ok(None);
+        }
+
+        let stack = if let Some(idx) = source.container_idx_for_window(hwnd) {
+            if source.containers()[idx].windows().len() == 1 {
+                let focus = source.focused_container_idx();
+                let selected = source.focused_container().map(|c| c.id.clone());
+                let column = source.remove_container_by_idx(idx).ok_or_eyre("there is no container")?;
+                // Removing before a locked column can leave that column in its original slot.
+                let next = source.containers().iter().position(|c| Some(&c.id) == selected.as_ref());
+                source.focus_container(next.unwrap_or_else(|| focus.saturating_sub(1)));
+                return Ok(Some(column));
+            }
+            Some(&mut source.containers_mut()[idx])
+        } else if let Some(column) = &mut source.monocle_container
+            && column.contains_window(hwnd)
+        {
+            if column.windows().len() == 1 {
+                source.monocle_container_restore_idx = None;
+                if visible {
+                    for c in source.containers() {
+                        c.restore();
+                    }
+                }
+                return Ok(source.monocle_container.take());
+            }
+            Some(column)
+        } else if let Some(window) = source.maximized_window
+            && window.hwnd == hwnd
+        {
+            window.unmaximize();
+            source.maximized_window = None;
+            source.maximized_window_restore_idx = None;
+            None
+        } else {
+            bail!("there is no window");
+        };
+
+        if let Some(stack) = stack {
+            let idx = stack.idx_for_window(hwnd).ok_or_eyre("there is no window")?;
+            let focus = stack.focused_window_idx();
+            stack.windows_mut().remove(idx);
+            if idx <= focus {
+                stack.focus_window(focus.saturating_sub(1));
+            }
+            if visible && idx == focus {
+                stack.load_focused_window();
+            }
+        }
+        let mut column = Container::default();
+        column.add_window(Window::from(hwnd));
+        Ok(Some(column))
+    }
+
+    /// Aether: move a window to a workspace by its handle, whether or not it has the focus.
+    /// `komorebic move-to-workspace` acts on the focused window, and a bar or a panel never has the
+    /// focus, so those moves silently did nothing and the panel stayed on the workspace it was made
+    /// on. A window komorebi does not manage is not on any workspace, so a workspace switch never
+    /// hides it and there is nothing to move.
+    #[tracing::instrument(skip(self))]
+    pub fn move_window_to_workspace(
+        &mut self,
+        hwnd: isize,
+        target_workspace_idx: usize,
+    ) -> eyre::Result<()> {
+        if hwnd == 0 {
+            bail!("there is no window");
+        }
+
+        crate::hypr::check_numbered_workspace_slot(target_workspace_idx)?;
+        let count = target_workspace_idx.checked_add(1).ok_or_eyre("invalid workspace index")?;
+        let Some((monitor_idx, source_idx)) = self
+            .monitors()
+            .iter()
+            .enumerate()
+            .find_map(|(monitor_idx, monitor)| {
+                monitor
+                    .workspaces()
+                    .iter()
+                    .position(|workspace| workspace.contains_window(hwnd))
+                    .map(|workspace_idx| (monitor_idx, workspace_idx))
+            })
+        else {
+            tracing::debug!("window {hwnd} is not managed, so no workspace holds it");
+            return Ok(());
+        };
+
+        if source_idx == target_workspace_idx {
+            return Ok(());
+        }
+
+        let monitor = &mut self.monitors_mut()[monitor_idx];
+        let visible = monitor.focused_workspace_idx();
+        let source = &mut monitor.workspaces_mut()[source_idx];
+        let carried = Self::take_window_for_move(source, hwnd, source_idx == visible)?;
+        border_manager::delete_border(hwnd);
+
+        monitor.ensure_workspace_count(count);
+        let target = &mut monitor.workspaces_mut()[target_workspace_idx];
+        match carried {
+            Some(container) => target.containers_mut().push_back(container),
+            None => target.floating_windows_mut().push_back(Window::from(hwnd)),
+        }
+        if visible == target_workspace_idx {
+            Window::from(hwnd).restore();
+        } else {
+            Window::from(hwnd).hide();
+        }
+        if visible == source_idx || visible == target_workspace_idx {
+            self.update_focused_workspace_by_monitor_idx(monitor_idx)?;
+        }
 
         Ok(())
     }
@@ -2824,7 +2958,7 @@ impl WindowManager {
                 }
 
                 WindowsApi::position_window(window.hwnd, &rect, false, true)?;
-                if mouse_follows_focus {
+                if mouse_follows_focus && may_warp_cursor() {
                     WindowsApi::center_cursor_in_rect(&rect)?;
                 }
 
@@ -3502,7 +3636,9 @@ impl WindowManager {
         if crate::animation::TOGGLE_LIVE_RESIZE.load(std::sync::atomic::Ordering::Relaxed) {
             crate::animation::suppress_movement_animations_after_workspace_switch();
         }
-        self.update_focused_workspace(is_floating_window, true)
+        let result = self.update_focused_workspace(is_floating_window, true);
+        crate::animation::place_pending_floats();
+        result
     }
 
     #[tracing::instrument(skip(self))]
@@ -3532,7 +3668,15 @@ impl WindowManager {
             .ok_or_eyre("there is no floating window")?;
 
         if toggle_float_placement.should_center() {
-            window.center(&work_area, toggle_float_placement.should_resize())?;
+            // Aether: with window animations on, the floated window travels on the overlay with the tiles
+            if !crate::animation::TOGGLE_LIVE_RESIZE.load(std::sync::atomic::Ordering::Relaxed)
+                && crate::animation::workspace::window_animations_enabled()
+            {
+                let rect = window.center_rect(&work_area, toggle_float_placement.should_resize())?;
+                crate::animation::PENDING_FLOATS.lock().push((window.hwnd, rect));
+            } else {
+                window.center(&work_area, toggle_float_placement.should_resize())?;
+            }
         }
         window.focus(self.mouse_follows_focus)?;
 
@@ -3698,13 +3842,9 @@ impl WindowManager {
         let monitor_count = self.monitors().len();
         let workspace = self.focused_workspace_mut()?;
 
-        // Aether: scrolled-away columns are hidden (workspace.rs), so scrolling works with several monitors too
-        if false && monitor_count > 1 && matches!(layout, DefaultLayout::Scrolling) {
-            tracing::warn!(
-                "scrolling layout is only supported for a single monitor; not changing layout"
-            );
-            return Ok(());
-        }
+        // Aether: scrolled-away columns are hidden (workspace.rs), so scrolling works with several monitors too.
+        // (The upstream single-monitor guard was left as `if false`; it is gone rather than dead.)
+        let _ = monitor_count;
 
         Self::assign_default_layout(workspace, layout)?;
         self.update_focused_workspace(self.mouse_follows_focus, false)
@@ -4629,9 +4769,14 @@ impl WindowManager {
         let monitor = self
             .focused_monitor_mut()
             .ok_or_eyre("there is no workspace")?;
+        let previous = monitor.last_focused_workspace;
         monitor.load_focused_workspace(mouse_follows_focus)?;
-
-        self.update_focused_workspace(false, true)
+        self.update_focused_workspace(false, true)?;
+        if let Some(slot) = previous {
+            let before = (self.focused_monitor_idx(), slot);
+            crate::hypr::game_mode::follow_workspace(self, before);
+        }
+        Ok(())
     }
 
     #[tracing::instrument(skip(self))]
@@ -4924,6 +5069,23 @@ mod tests {
     use crossbeam_channel::bounded;
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    #[test]
+    fn a_fresh_workspace_switch_keeps_the_pointer_when_asked() {
+        WARP_ON_WORKSPACE_CHANGE.store(false, Ordering::SeqCst);
+        *LAST_WORKSPACE_FOCUS.lock() = Some(Instant::now());
+        assert!(!may_warp_cursor(), "just switched: the pointer stays");
+
+        WARP_ON_WORKSPACE_CHANGE.store(true, Ordering::SeqCst);
+        assert!(may_warp_cursor(), "komorebi's default keeps following the focus");
+
+        WARP_ON_WORKSPACE_CHANGE.store(false, Ordering::SeqCst);
+        *LAST_WORKSPACE_FOCUS.lock() = Instant::now().checked_sub(std::time::Duration::from_secs(1));
+        assert!(may_warp_cursor(), "later focus changes warp as before");
+
+        WARP_ON_WORKSPACE_CHANGE.store(true, Ordering::SeqCst);
+        *LAST_WORKSPACE_FOCUS.lock() = None;
+    }
 
     struct TestContext {
         socket_path: Option<PathBuf>,
@@ -5400,6 +5562,37 @@ mod tests {
         wm.focus_container_in_cycle_direction(CycleDirection::Previous)
             .ok();
         assert_eq!(wm.focused_container_idx().unwrap(), 0);
+    }
+
+    #[test]
+    fn explicit_workspace_move_splits_only_the_requested_handle() -> eyre::Result<()> {
+        let mut source = Workspace::default();
+        let mut stack = Container::default();
+        stack.windows_mut().extend([Window::from(-11), Window::from(-12), Window::from(-13)]);
+        stack.focus_window(2);
+        source.add_container_to_back(stack);
+        source.floating_windows_mut().extend([Window::from(-14), Window::from(-15)]);
+        source.floating_windows.focus(1);
+        let mut column = Container::default();
+        column.add_window(Window::from(-16));
+        column.column_width = Some(0.4);
+        source.add_container_to_back(column.clone());
+
+        let take = |source: &mut Workspace, hwnd| WindowManager::take_window_for_move(source, hwnd, false);
+        assert!(take(&mut source, -17).is_err());
+        let split = take(&mut source, -11)?.unwrap();
+        assert_eq!(split.windows().len(), 1);
+        assert!(split.contains_window(-11));
+        assert!(!source.contains_window(-11));
+        assert_eq!(source.containers()[0].focused_window().unwrap().hwnd, -13);
+        assert!(source.contains_window(-12));
+        assert_eq!(source.focused_container().unwrap().id, column.id);
+        assert!(take(&mut source, -14)?.is_none());
+        assert!(!source.contains_window(-14));
+        assert_eq!(source.floating_windows.focused().unwrap().hwnd, -15);
+        assert_eq!(take(&mut source, -16)?.unwrap(), column);
+        assert_eq!(source.focused_container_idx(), 0);
+        Ok(())
     }
 
     #[test]
@@ -7030,4 +7223,64 @@ mod tests {
         assert_eq!(op.target_workspace_idx, target_workspace_idx); // 3
         assert_eq!(op.floating, floating); // false
     }
+}
+
+/// Aether: removes windows that no longer exist from a saved workspace (tiled, monocle, maximized, floating), drops
+/// containers left empty and keeps the focus indexes in range. Returns how many windows were removed.
+fn prune_closed_windows(workspace: &mut Workspace) -> usize {
+    let alive = |w: &Window| w.exe().is_ok();
+    let mut removed = 0usize;
+
+    let containers_before = workspace.containers().len();
+    for container in workspace.containers_mut().iter_mut() {
+        let before = container.windows().len();
+        container.windows_mut().retain(alive);
+        removed += before - container.windows().len();
+        if container.focused_window_idx() >= container.windows().len() {
+            container.focus_window(container.windows().len().saturating_sub(1));
+        }
+    }
+    workspace.containers_mut().retain(|c| !c.windows().is_empty());
+    let containers_now = workspace.containers().len();
+    if containers_now != containers_before {
+        // per-container sizes no longer line up with the containers; let the layout start fresh
+        workspace.resize_dimensions = vec![None; containers_now];
+        workspace.monocle_container_restore_idx = None;
+        workspace.maximized_window_restore_idx = None;
+        workspace.preselected_container_idx = None;
+        workspace.promotion_swap_container_idx = None;
+    }
+    if workspace.focused_container_idx() >= containers_now {
+        workspace.focus_container(containers_now.saturating_sub(1));
+    }
+
+    if let Some(container) = workspace.monocle_container.as_mut() {
+        let before = container.windows().len();
+        container.windows_mut().retain(alive);
+        removed += before - container.windows().len();
+        if container.windows().is_empty() {
+            workspace.monocle_container = None;
+            workspace.monocle_container_restore_idx = None;
+        } else if container.focused_window_idx() >= container.windows().len() {
+            container.focus_window(0);
+        }
+    }
+
+    if let Some(window) = workspace.maximized_window
+        && !alive(&window)
+    {
+        workspace.maximized_window = None;
+        workspace.maximized_window_restore_idx = None;
+        removed += 1;
+    }
+
+    let before = workspace.floating_windows().len();
+    workspace.floating_windows_mut().retain(alive);
+    removed += before - workspace.floating_windows().len();
+    let floating_now = workspace.floating_windows().len();
+    if workspace.focused_floating_window_idx() >= floating_now {
+        workspace.floating_windows.focus(floating_now.saturating_sub(1));
+    }
+
+    removed
 }

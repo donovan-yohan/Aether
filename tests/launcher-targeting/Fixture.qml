@@ -69,11 +69,21 @@ Window {
         Hotkeys.drawers.toggle('launcher');
         check(isOpen('0000'), 'IPC closes its open launcher');
 
+        const beforePicker = Input.samples;
+        ShellState.openLauncherWith('>wallpaper ');
+        check(isOpen('0010') && ShellState.launcherQueryScreen === emptyBelow && Input.samples === beforePicker + 1,
+              'the wallpaper query and drawer share one cursor target');
+        ShellState.launcherQuery = '';
+        Hotkeys.drawers.toggle('launcher');
+        check(isOpen('0000'), 'launcher picker closes in place');
+
         mark(fullscreen, fullscreen.name);
         Hotkeys.tap(binding);
         check(isOpen('0000'), 'fullscreen on the selected monitor blocks opening');
 
         mark(retired, retired.name);
+        ShellState.openLauncherWith('>scheme ');
+        check(isOpen('0000') && !ShellState.launcherQuery, 'a retired picker target cannot leave a query behind');
         Hotkeys.tap(binding);
         check(isOpen('0000'), 'retired/unmounted cursor screen cannot select another display by name');
         if (!isOpen('0000'))

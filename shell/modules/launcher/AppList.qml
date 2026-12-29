@@ -43,7 +43,7 @@ StyledListView {
     function resultsForText(text: string): var {
         switch (stateForText(text)) {
         case "actions":
-            return Actions.query(text);
+            return Actions.isRices(text) ? Actions.ricesFor(text) : Actions.query(text);
         case "calc":
             return [0];
         case "scheme":

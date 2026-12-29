@@ -1485,7 +1485,10 @@ impl WindowsApi {
         if let Some(hwnd) = FIXTURE_FOREGROUND.get() {
             return Ok(hwnd);
         }
-        unsafe { GetForegroundWindow() }.process()
+        // GetForegroundWindow answers null when nothing holds the foreground (right after login, a console
+        // session, a test process); that is not a failure, but `process()` reports it as "os error 0" and
+        // callers that only compare window handles got an error where "no window" was the answer.
+        Ok(unsafe { GetForegroundWindow() }.0 as isize)
     }
 
     pub(crate) fn launcher_input_tick() -> Option<u32> {
@@ -1657,7 +1660,8 @@ impl WindowsApi {
     }
 
     pub fn center_cursor_in_rect(rect: &Rect) -> eyre::Result<()> {
-        Self::set_cursor_pos(rect.left + (rect.right / 2), rect.top + (rect.bottom / 2))
+        // Layout Rect stores width and height, not Win32 RECT's absolute edges.
+        Self::set_cursor_pos(rect.left + rect.right / 2, rect.top + rect.bottom / 2)
     }
 
     pub fn window_thread_process_id(hwnd: isize) -> (u32, u32) {

@@ -55,8 +55,14 @@ public:
 	static void stop();
 	[[nodiscard]] static bool isRunning();
 	[[nodiscard]] static bool foregroundBlocked();
+	[[nodiscard]] static bool gameActive(); // a game is in front: binds without the Windows key step aside
 
 	static void setSnapshot(std::shared_ptr<const HookSnapshot> snapshot);
+	// lock screen up: the Windows key, Alt+Tab, Alt+Esc, Ctrl+Esc and Alt+F4 are swallowed
+	static void setSessionLocked(bool locked);
+
+	// Number of hook events PostMessageW failed to deliver since the last call. Read on the UI thread.
+	[[nodiscard]] static uint32_t takePostFailures();
 
 	static bool sendKey(uint8_t vk);
 	static bool sendChord(uint8_t mods, uint8_t vk, int times = 1);

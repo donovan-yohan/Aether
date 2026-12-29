@@ -20,6 +20,7 @@ pub(crate) use bail;
 pub(crate) use quiet as info;
 pub(crate) use quiet as trace;
 pub(crate) use quiet as warn;
+pub(crate) use quiet as error;
 trait OptionExt<T> {
     fn ok_or_eyre(self, _: &str) -> Result<T>;
 }
@@ -162,7 +163,7 @@ mod park {
     /*PARK_TYPES*/
     static PARKED: LazyLock<Mutex<HashMap<isize, ParkState>>> = LazyLock::new(Default::default);
     pub(super) fn reset() { PARKED.lock().clear(); }
-    fn save(_: &HashMap<isize, ParkState>) {} // no crash-recovery file in this fixture
+    fn save() {} // no crash-recovery file in this fixture
     #[derive(Default)] struct RECT { left: i32, top: i32 }
     unsafe fn GetWindowRect(h: HWND, r: &mut RECT) -> super::Result<()> {
         (r.left, r.top) = POSITIONS.with_borrow(|p| p[&h.0]);
@@ -186,7 +187,11 @@ mod quit {
 fn current_virtual_desktop() -> Option<u64> {
     None
 }
+mod window_manager { pub fn may_warp_cursor() -> bool { true } }
 mod hypr {
+    pub mod game_mode {
+        pub fn follow_workspace(_: &mut crate::WindowManager, _: (usize, usize)) {}
+    }
     pub(crate) fn numbered_workspaces() -> bool {
         super::NUMBERED.get()
     }
@@ -342,6 +347,7 @@ struct Monitor {
     work_area_size: (),
     wallpaper: Option<Wallpaper>,
     selected: usize,
+    last_focused_workspace: Option<usize>,
     spaces: Vec<Workspace>,
 }
 impl Monitor {
@@ -358,17 +364,23 @@ impl Monitor {
     }
     fn focus_workspace(&mut self, w: usize) -> Result<()> {
         if REFUSE_SLOT.get() { return Err(()); }
+        if self.selected != w { self.last_focused_workspace = Some(self.selected); }
         self.selected = w;
         Ok(())
     }
     fn update_focused_workspace(&mut self, _: ()) -> Result<()> {
         let space = &mut self.spaces[self.selected];
+        let first_plan: Option<()> = None;
         if space.monocle_container.is_some() {} /*MAXIMIZED_LAYOUT*/
         Ok(())
     }
     /*MONITOR_LOAD*/
 }
+struct FollowUps;
+impl FollowUps { fn configuring(&self) -> bool { false } }
+fn admit_lifecycle_command(_: &mut WindowManager, _: &SocketMessage) -> Result<()> { Ok(()) }
 struct WindowManager {
+    follow_ups: FollowUps,
     is_paused: bool,
     virtual_desktop_id: Option<u64>,
     work_area_offset: (),
@@ -413,6 +425,10 @@ impl WindowManager {
         Ok(())
     }
     /*WM_SWITCH*/
+    fn process_command_from(&mut self, message: SocketMessage, stream: impl std::io::Write,
+                            _: Option<()>, _: Option<()>, _: ()) -> Result<()> {
+        self.process_command(message, stream)
+    }
     fn process_command(&mut self, message: SocketMessage, _: impl std::io::Write) -> Result<()> {
         match message {
             /*OLD_COMMAND*/ _ => unreachable!(),
@@ -422,6 +438,7 @@ impl WindowManager {
 }
 #[derive(Clone, Copy)]
 enum SocketMessage {
+    CompleteConfiguration,
     FocusMonitorWorkspaceNumber(usize, usize),
     TogglePause,
     State,
@@ -499,6 +516,7 @@ fn scenario(
     NUMBERED.set(numbered);
     DURING_RESTORE.set(switch_at_restore);
     let wm = Arc::new(Mutex(StdMutex::new(WindowManager {
+        follow_ups: FollowUps,
         is_paused: false,
         virtual_desktop_id: None,
         mouse_follows_focus: true,
@@ -509,8 +527,9 @@ fn scenario(
             work_area_size: (),
             wallpaper: None,
             selected: 0,
+            last_focused_workspace: None,
             spaces: vec![Workspace::tiles(&[11, 12, 13]), Workspace::tiles(&[21, 22])],
-        }, Monitor { id: 2, work_area_size: (), wallpaper: None, selected: 0, spaces: vec![Workspace::tiles(&[41])] }],
+        }, Monitor { id: 2, work_area_size: (), wallpaper: None, selected: 0, last_focused_workspace: None, spaces: vec![Workspace::tiles(&[41])] }],
     })));
     if MAXIMIZED.get() {
         wm.0.lock().unwrap().monitors[0].spaces[1].maximized_window = Some(Window { hwnd: 22 });
