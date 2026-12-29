@@ -191,7 +191,6 @@ enum Trigger { Key(u32), Mouse }
 struct Compiled { trigger: Trigger, mods: u8, bind: Bind }
 static TABLE: RwLock<Vec<Compiled>> = RwLock::new(Vec::new());
 static SUBMAP: RwLock<Option<String>> = RwLock::new(None);
-static HELD: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 static MODS: AtomicU8 = AtomicU8::new(0);
 static OTHER_KEY: AtomicBool = AtomicBool::new(false);
 const SUPER: u8 = 1;
@@ -204,7 +203,7 @@ const LLKHF_INJECTED: HookFlags = HookFlags(16);
 const LLKHF_UP: HookFlags = HookFlags(128);
 struct HookFlags(u32);
 #[allow(non_snake_case)]
-struct KBDLLHOOKSTRUCT { flags: HookFlags, dwExtraInfo: usize, vkCode: u32 }
+struct KBDLLHOOKSTRUCT { flags: HookFlags, dwExtraInfo: usize, vkCode: u32, time: u32 }
 #[repr(transparent)] struct WPARAM(usize);
 #[repr(transparent)] struct LPARAM(isize);
 #[repr(transparent)] struct LRESULT(isize);
@@ -214,7 +213,19 @@ fn inject_mask() {}
 fn queue(bind: &Bind) { DESKTOP_QUEUE.lock().push((bind.dispatcher.clone(), bind.arg.clone())); }
 /* OVERVIEW */
 /* KEY_ADMISSION */
-/* KEY_HOOK */
+mod game_mode { pub fn active() -> bool { false } }
+mod hook {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    #[allow(non_snake_case)]
+    mod windows { pub mod Win32 { pub mod UI { pub mod Input { pub mod KeyboardAndMouse {
+        pub unsafe fn GetAsyncKeyState(_: i32) -> i16 { 0 } // unmodified Enter
+    }}}}}
+    /* KEY_HOOK */
+    pub(super) fn send(evt: &KBDLLHOOKSTRUCT) -> isize {
+        unsafe { keyboard_proc(HC_ACTION as i32, WPARAM(0), LPARAM(evt as *const _ as isize)).0 }
+    }
+}
 
 mod overview_edit {
     use super::*;
@@ -396,8 +407,7 @@ mod overview_edit {
         const ENTER: u32 = 0x0d;
         fn key(vk: u32, up: bool, injected: bool) -> isize {
             let flags = if up { LLKHF_UP.0 } else { 0 } | if injected { LLKHF_INJECTED.0 } else { 0 };
-            let evt = KBDLLHOOKSTRUCT { flags: HookFlags(flags), dwExtraInfo: 0, vkCode: vk };
-            unsafe { keyboard_proc(HC_ACTION as i32, WPARAM(0), LPARAM(&raw const evt as isize)).0 }
+            hook::send(&KBDLLHOOKSTRUCT { flags: HookFlags(flags), dwExtraInfo: 0, vkCode: vk, time: 100 })
         }
         let route = WorkspaceRoute { monitor: 17, identity: NonZeroU64::new(1).unwrap() };
         let open = |session| {

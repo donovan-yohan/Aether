@@ -18,11 +18,52 @@ Searcher {
     readonly property list<string> smartArg: GlobalConfig.services.smartScheme ? [] : ["--no-smart"]
     readonly property string fallback: Quickshell.shellPath("assets/wallpaper.webp")
 
+    // Aether: the picture this PC's Windows desktop had, for the first start (a new install keeps the wallpaper the
+    // person already chose). Empty when Windows shows a plain colour.
+    function windowsPictures(): list<string> {
+        const src = String(Win.Wallpaper.currentWallpaper() || "");
+        if (!src)
+            return [];
+        // Windows' own converted copy: still there when the original was deleted, moved or is in a format we can't draw
+        const copy = `${Quickshell.env("APPDATA")}/Microsoft/Windows/Themes/TranscodedWallpaper`;
+        return [src, copy].filter(p => Win.FsUtils.classify(p) === "file");
+    }
+
+    property bool stoodIn: false
+
+    // No usable saved wallpaper: a black desktop is never what someone means. Show the Windows picture (or the bundled
+    // one) now. `save` = first start, so the CLI also keeps a copy of it and works out the colours; a saved wallpaper that
+    // is only missing right now (a drive that mounts late) stays the saved one.
+    function standIn(save: bool): void {
+        if (root.stoodIn)
+            return;
+        root.stoodIn = true;
+        const pics = root.windowsPictures();
+        root.actualCurrent = pics.find(p => /(\.(jpe?g|png|webp|bmp)|TranscodedWallpaper)$/i.test(p)) ?? root.fallback;
+        if (save) {
+            // A first-run import shares the writer but never authorizes a Windows update.
+            Qt.callLater(() => {
+                if (root.wallpaperSaving || root.readCurrentWallpaper())
+                    return;
+                root.queuedWallpaperSave = { path: root.fallback, desktop: false,
+                    args: [...pics.map(p => `--prefer=${p}`), ...root.smartArg] };
+                root.runWallpaperSave();
+            });
+        }
+    }
+
     function ensureWalls(dir: string): string {
         const def = `${Paths.pictures}/Wallpapers`;
         if (dir && dir.toLowerCase() === def.toLowerCase() && Win.FsUtils.classify(dir) !== "dir")
             Win.FsUtils.makePath(dir);
         return dir;
+    }
+
+    // A video wallpaper: it has no picture to read colours from, so the colours you have stay as they are and
+    // the file path is written straight into path.txt (the background plays it - modules/background/Wallpaper.qml).
+    readonly property var videoExt: /\.(mp4|webm|mkv|mov|avi|m4v|wmv|flv)$/i
+    function isVideo(p: string): bool {
+        return root.videoExt.test(String(p || ""));
     }
 
     property bool showPreview: false
@@ -186,7 +227,7 @@ Searcher {
         const canSync = syncDesktop && WinSettings.loaded && root.windowsSyncAvailable;
         root.queuedWallpaperSave = {
             path,
-            desktop: canSync && WinSettings.syncWindowsDesktop,
+            desktop: canSync && WinSettings.syncWindowsDesktop && !root.isVideo(path),
             args: [...root.smartArg]
         };
         // Aether: colours that change WITH the wallpaper transition. When this wallpaper's colours were worked out
@@ -206,6 +247,14 @@ Searcher {
         const next = root.queuedWallpaperSave;
         root.activeWallpaperSave = next;
         root.queuedWallpaperSave = null;
+        if (root.isVideo(next.path)) {
+            // Videos keep the current scheme. Complete the small path write before releasing the queue.
+            pathWriter.path = root.currentNamePath;
+            pathWriter.setText(next.path.replace(/\\/g, "/") + "\n");
+            pathWriter.path = "";
+            root.finishWallpaperSave("");
+            return;
+        }
         saveProc.command = ["caelestia", "wallpaper", "-f", next.path, "--commit-receipt", ...next.args];
         saveProc.running = true;
     }
@@ -241,8 +290,12 @@ Searcher {
     function refreshWallpaperState(): void {
         if (root.wallpaperSaving)
             return;
-        root.committedWallpaper = root.readCurrentWallpaper();
-        root.actualCurrent = root.committedWallpaper || root.fallback;
+        const wall = root.readCurrentWallpaper();
+        root.committedWallpaper = wall;
+        if (wall && Win.FsUtils.classify(wall.replace(/^file:\/+/, "")) === "file")
+            root.actualCurrent = wall;
+        else if (!root.actualCurrent)
+            root.standIn(!wall && Win.FsUtils.classify(root.currentNamePath) !== "file");
         root.previewColourLock = false;
     }
 
@@ -262,6 +315,14 @@ Searcher {
             if (!saveProc.running)
                 root.finishWallpaperSave("");
         }
+    }
+
+    FileView {
+        id: pathWriter
+
+        preload: false
+        blockWrites: true
+        printErrors: false
     }
 
     // ---------------- Aether: colours worked out ahead (for Alt+W next / Alt+Shift+W random) ----------------
@@ -296,7 +357,8 @@ Searcher {
             return;
         if (!root.nextRandom || root.norm(root.nextRandom) === root.norm(root.actualCurrent))
             root.nextRandom = root.pickRandom();
-        root.warmQueue = [root.nextPath(1), root.nextRandom, root.nextPath(2), root.nextPath(3)].filter((p, i, a) => p && a.indexOf(p) === i && !(root.norm(p) in root.schemeCache));
+        root.warmQueue = [root.nextPath(1), root.nextRandom, root.nextPath(2), root.nextPath(3)]
+            .filter((p, i, a) => p && a.indexOf(p) === i && !root.isVideo(p) && !(root.norm(p) in root.schemeCache));
         root.runWarm();
     }
 
@@ -477,6 +539,55 @@ Searcher {
         // (only that default; a folder the user typed is never created behind their back)
         path: root.ensureWalls(Paths.wallsdir)
         filter: FileSystemModel.Images | FileSystemModel.Videos
+    }
+
+    // Aether: while Wallpaper Engine shows, the colours follow WE's wallpaper (its preview image) when the scheme is
+    // "dynamic" - Aether's own wallpaper is hidden, so its colours would not match what is on screen
+    function weScheme(): void {
+        if (!WinSettings.weShown || !WinSettings.wePreview || Colours.scheme !== "dynamic")
+            return;
+        weSchemeProc.running = false;
+        weSchemeProc.command = ["caelestia", "wallpaper", "-p", WinSettings.wePreview, ...root.smartArg];
+        weSchemeProc.running = true;
+    }
+
+    Connections {
+        target: WinSettings
+
+        function onWeShownChanged(): void {
+            weSchemeTimer.restart();
+        }
+        function onWePreviewChanged(): void {
+            weSchemeTimer.restart();
+        }
+    }
+
+    Connections {
+        target: Colours
+
+        function onSchemeChanged(): void {
+            weSchemeTimer.restart();
+        }
+    }
+
+    Timer {
+        id: weSchemeTimer
+
+        interval: 1500
+        running: true   // once at start, in case WE already shows
+        onTriggered: root.weScheme()
+    }
+
+    Process {
+        id: weSchemeProc
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const t = text.trim();
+                if (t.startsWith("{") && WinSettings.weShown)
+                    schemeWriter.setText(t);
+            }
+        }
     }
 
     Process {

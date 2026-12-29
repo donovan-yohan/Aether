@@ -62,8 +62,12 @@ fn file() -> std::path::PathBuf {
     DATA_DIR.join("aether-parked.json")
 }
 
-fn save(parked: &HashMap<isize, ParkState>) {
-    let list: Vec<(isize, i32, i32)> = parked
+fn save() {
+    // Take the snapshot *after* getting our turn. An earlier writer delayed by a
+    // busy HWND must not resurrect an origin already retired by a later turn.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock();
+    let list: Vec<(isize, i32, i32)> = PARKED.lock()
         .iter()
         .filter_map(|(hwnd, state)| (*state.recovery.as_ref()?.lock()).map(|(x, y)| (*hwnd, x, y)))
         .collect();
@@ -120,10 +124,12 @@ pub(crate) fn retire_replaced_park(hwnd: isize) {
         return;
     }
     if parked.remove(&hwnd).is_some_and(|state| state.recovery.is_some()) {
-        save(&parked);
+        drop(parked);
+        save();
     }
 }
 
+// Reserve the ordered placement under the ledger lock, but never hold it across native writes or disk I/O.
 pub fn park(hwnd: isize) {
     reserve_park_owned(hwnd, None, true)();
 }
@@ -159,9 +165,6 @@ pub(crate) fn reserve_park_for_current(
         state.owner = Some(owner);
     }
     let origin = Arc::clone(state.active.get_or_insert_with(Default::default));
-    if retire_recovery {
-        save(&parked);
-    }
     let provisional = Arc::clone(&origin);
     // Keep the existing synchronous path when idle, but reserve under the
     // ledger lock so unpark/recovery cannot slip between state and admission.
@@ -208,7 +211,8 @@ pub(crate) fn reserve_park_for_current(
                     .is_some_and(|old| Arc::ptr_eq(old, &origin))
                 {
                     state.recovery = Some(origin);
-                    save(&parked);
+                    drop(parked);
+                    save();
                 }
             }
             place(PARK_X, PARK_Y)
@@ -233,6 +237,9 @@ pub(crate) fn reserve_park_for_current(
         },
     );
     drop(parked);
+    if retire_recovery {
+        save();
+    }
     Some(run)
 }
 
@@ -364,7 +371,8 @@ fn prepare_restore(
             .is_some_and(|old| Arc::ptr_eq(old, origin))
         {
             state.recovery = Some(Arc::clone(origin));
-            save(&parked);
+            drop(parked);
+            save();
         }
         Some((point, Arc::clone(origin)))
     } else {
@@ -395,7 +403,8 @@ fn finish_restore(hwnd: isize, origin: &ParkOrigin, recovered: Option<&ParkOrigi
         parked.remove(&hwnd);
     }
     if cleared {
-        save(&parked);
+        drop(parked);
+        save();
     }
 }
 
@@ -443,7 +452,8 @@ pub fn restore_left_over() {
             state.owner = (owner.0 != 0 && owner.1 != 0).then_some(owner);
             state.recovery = Some(Arc::new(Mutex::new(Some((x, y)))));
         }
-        save(&parked);
+        drop(parked);
+        save();
     }
 }
 
@@ -503,7 +513,8 @@ pub fn set_original(hwnd: isize, x: i32, y: i32) {
             .as_ref()
             .is_some_and(|old| Arc::ptr_eq(old, origin))
         {
-            save(&parked);
+            drop(parked);
+            save();
         }
     }
 }
@@ -528,6 +539,7 @@ pub fn forget(hwnd: isize) {
         parked.remove(&hwnd);
     }
     if cleared {
-        save(&parked);
+        drop(parked);
+        save();
     }
 }

@@ -44,19 +44,23 @@ Chip {
     }
     Item {
         width: wsRow.width
-        height: wsChip.dot
+        height: wsRow.height
         Rectangle {   // the active pill
             readonly property int idx: wsChip.activeId - wsChip.base - 1
-            x: idx * (wsChip.dot + 4) - 2
-            y: -2
-            width: wsChip.dot * (AetherBarConfig.wsNumbers ? 1 : 1.9) + 4
-            height: wsChip.dot + 4
-            radius: height / 2
+            readonly property real len: wsChip.dot * (AetherBarConfig.wsNumbers ? 1 : 1.9) + 4
+            x: wsChip.vertical ? -2 : idx * (wsChip.dot + 4) - 2
+            y: wsChip.vertical ? idx * (wsChip.dot + 4) - 2 : -2
+            width: wsChip.vertical ? wsChip.dot + 4 : len
+            height: wsChip.vertical ? len : wsChip.dot + 4
+            radius: Math.min(width, height) / 2
             color: wsChip.activeFill
             Behavior on x { NumberAnimation { duration: 380; easing.type: Easing.OutBack; easing.overshoot: 1.3 } }
+            Behavior on y { NumberAnimation { duration: 380; easing.type: Easing.OutBack; easing.overshoot: 1.3 } }
         }
-        Row {
+        Grid {
             id: wsRow
+            rows: wsChip.vertical ? -1 : 1
+            columns: wsChip.vertical ? 1 : -1
             spacing: 4
             Repeater {
                 model: wsChip.visibleCount
@@ -66,8 +70,10 @@ Chip {
                     readonly property int ws: wsChip.base + index + 1
                     readonly property bool on: wsChip.activeId === ws
                     readonly property bool used: !!wsChip.occ[ws]
-                    width: on && !AetherBarConfig.wsNumbers ? wsChip.dot * 1.9 : wsChip.dot
-                    height: wsChip.dot
+                    readonly property real len: on && !AetherBarConfig.wsNumbers ? wsChip.dot * 1.9 : wsChip.dot
+                    width: wsChip.vertical ? wsChip.dot : len
+                    height: wsChip.vertical ? len : wsChip.dot
+                    Behavior on height { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
                     Behavior on width { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
                     Rectangle {
                         visible: !AetherBarConfig.wsNumbers
@@ -81,7 +87,7 @@ Chip {
                     Text {
                         visible: AetherBarConfig.wsNumbers
                         anchors.centerIn: parent
-                        text: cell.ws
+                        text: wsChip.panelRoute ? cell.ws - wsChip.panelRoute.base : cell.ws
                         font.family: wsChip.numberFontFamily
                         font.pixelSize: 12
                         font.weight: cell.on ? Font.Bold : Font.Medium

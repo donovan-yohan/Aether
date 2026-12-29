@@ -65,7 +65,7 @@ Item {
     Notifications.Wrapper {
         id: notifications
 
-        visible: WinSettings.alertsOn(root.screen)
+        visible: WinSettings.alertsOn(root.screen) && WinSettings.mixNotifs === "caelestia"
 
         screenState: root.screenState
         sidebarPanel: sidebar
@@ -140,7 +140,7 @@ Item {
     Toasts.Toasts {
         id: toasts
 
-        visible: WinSettings.alertsOn(root.screen)
+        visible: WinSettings.alertsOn(root.screen) && WinSettings.mixNotifs === "caelestia"
 
         anchors.bottom: sidebar.visible ? parent.bottom : utilities.top
         anchors.right: sidebar.left

@@ -5,6 +5,7 @@
 #include <QtCore/qt_windows.h>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QWindow>
+#include <dwmapi.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>

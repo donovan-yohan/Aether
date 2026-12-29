@@ -117,31 +117,50 @@ include(cmake/install-qml-module.cmake)
 include(cmake/util.cmake)
 
 if (MSVC)
-	add_compile_options(/W4)
+	set(QS_CLANG_CL OFF)
 	if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+		set(QS_CLANG_CL ON)
+	endif()
+
+	add_compile_options(/W4)
+	if (QS_CLANG_CL)
+		# clang-cl only: cl.exe rejects these (D8021 invalid numeric argument)
 		add_compile_options(-Wno-vla-cxx-extension -Wno-clang-cl-pch)
 	else()
-		# cl.exe needs the conforming preprocessor for __VA_OPT__.
+		# cl.exe: the source uses __VA_OPT__, which the traditional preprocessor does not expand
 		add_compile_options(/Zc:preprocessor)
 	endif()
 	add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 else()
+	set(QS_CLANG_CL OFF)
 	add_compile_options(-Wall -Wextra -Wno-vla-cxx-extension)
 endif()
 
 # pipewire defines these, breaking PCH
 add_compile_definitions(_REENTRANT)
-if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+if (NOT MSVC OR QS_CLANG_CL)
 	add_compile_options(-fno-strict-overflow)
 endif()
 
-if (FRAME_POINTERS AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-	add_compile_options(-fno-omit-frame-pointer)
+if (FRAME_POINTERS)
+	if (MSVC)
+		# cl.exe spells it /Oy- and only understands the dash form through clang-cl
+		if (QS_CLANG_CL)
+			add_compile_options(-fno-omit-frame-pointer)
+		endif()
+	else()
+		add_compile_options(-fno-omit-frame-pointer)
+	endif()
 endif()
 
 if (ASAN)
-	add_compile_options(-fsanitize=address)
-	add_link_options(-fsanitize=address)
+	if (MSVC AND NOT QS_CLANG_CL)
+		# /fsanitize=address is spelled differently; leave it to clang-cl/gcc
+		message(STATUS "  ASAN ignored: not supported by cl.exe here")
+	else()
+		add_compile_options(-fsanitize=address)
+		add_link_options(-fsanitize=address)
+	endif()
 endif()
 
 # nix workaround

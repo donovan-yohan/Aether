@@ -229,7 +229,8 @@ PLACEMENT_API
 // The WM here has a work area and no ordinary tiled windows.
 #[derive(Clone, Copy)]
 struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
-struct Monitor { work_area_size: Rect }
+mod ipc { pub fn broadcast_events(_: &[String]) {} }
+struct Monitor { name: String, work_area_size: Rect }
 struct WindowManager(Monitor);
 struct Workspace;
 impl Workspace {
@@ -238,13 +239,15 @@ impl Workspace {
 }
 impl WindowManager {
     fn desktop_foreground_app(hwnd: isize) -> bool { hwnd != 0 }
+    fn focused_monitor_idx(&self) -> usize { 0 }
+    fn monitors(&self) -> &[Monitor] { std::slice::from_ref(&self.0) }
     fn focused_monitor(&self) -> Option<&Monitor> { Some(&self.0) }
     fn focused_workspace(&self) -> Result<&Workspace> { Err(()) }
     fn focused_workspace_mut(&mut self) -> Result<&mut Workspace> { unreachable!() }
     fn update_focused_workspace(&mut self, _: bool, _: bool) -> Result<()> { unreachable!() }
 }
 static TEST_WM: LazyLock<Arc<Lock<WindowManager>>> = LazyLock::new(|| Arc::new(Lock::new(
-    WindowManager(Monitor { work_area_size: Rect { left: 0, top: 0, right: 1000, bottom: 800 } })
+    WindowManager(Monitor { name: "fixture".into(), work_area_size: Rect { left: 0, top: 0, right: 1000, bottom: 800 } })
 )));
 thread_local! { static FOREGROUND: Cell<isize> = const { Cell::new(0) }; }
 enum WindowManagerEvent { Manage(Window) }
@@ -330,6 +333,12 @@ NAMED_SPECIAL
     fn ensure_desk(_: &mut Canvas) {}
 CANVAS_PRODUCERS
     pub(super) fn is_unlocked() -> bool { SPECIALS.is_unlocked() }
+    pub(super) fn check_shown(name: &str) {
+        let area = focused_work_area(&TEST_WM).unwrap();
+        assert_eq!((area.right, area.bottom), (1000, 800));
+        assert!(workspaces().contains(&(special_id(name), format!("special:{name}"), 1, 0)));
+        assert!(shown_on(1).is_none());
+    }
 
     // Keep the actual push/release producers, with deterministic ownership at
     // the point where the real slide has recorded a home but has not settled.
@@ -490,6 +499,7 @@ fn named_show_focuses_only_after_busy_restore_and_layout() {
     let hwnd = 201;
     move_to(hwnd, "busy", true);
     let held = while_busy(hwnd, || toggle(&TEST_WM, "busy"));
+    named_special::check_shown("busy");
     assert_eq!(actions(hwnd), [2, 0, LAYOUT, FOCUS], "writes while held: {held:?}");
     assert_eq!(held, [(2, current().id())]);
     assert_ne!(writes(hwnd).last().unwrap().1, current().id());

@@ -54,6 +54,7 @@ mod core {
         CycleMoveWindow(CycleDirection), CycleFocusMonitor(CycleDirection), FocusMonitorNumber(usize),
         CycleMoveWorkspaceToMonitor(CycleDirection), MoveWorkspaceToMonitorNumber(usize), FlipLayout(Axis), Promote,
         ToggleOverview, ChangeLayout(DefaultLayout), Stop, Retile, Minimize, ToggleDesktop,
+        CycleScrollingLayoutColumns, ScrollingLayoutColumns(std::num::NonZeroUsize),
     }
 }
 mod hypr {

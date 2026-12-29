@@ -24,9 +24,9 @@ def main():
     [legacy_pipe_type] = re.findall(r"static ref SUBSCRIPTION_PIPES: ([^\n]+?) =", lib)
     for name, source in {
         "HYPR_REGISTRY": section(ipc, "/// event-socket clients", "/// `$XDG_RUNTIME_DIR"),
-        "HYPR_EGRESS": section(ipc, "fn on_event_client(", "fn current_model("),
+        "HYPR_EGRESS": section(ipc, "fn on_event_client(", "/// the live state a Lua bind function"),
         "LEGACY_PIPE_TYPE": legacy_pipe_type.replace("File", "Pipe"),
-        "LEGACY_EGRESS": section(lib, "pub fn notify_subscribers(", "pub fn load_configuration()"),
+        "LEGACY_EGRESS": section(lib, "pub fn notify_subscribers(", "#[cfg(test)]\nmod legacy_notification_tests"),
         "SUBSCRIPTION_COMMANDS": section(commands, "            SocketMessage::AddSubscriberPipe(ref subscriber)", "            SocketMessage::MouseFollowsFocus("),
     }.items():
         marker = f"/*{name}*/"

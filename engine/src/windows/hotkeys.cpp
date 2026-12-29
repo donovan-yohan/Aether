@@ -313,7 +313,34 @@ QByteArray extendDefaults(const QJsonObject& user, const QByteArray& defaults) {
 		qCDebug(logHotkeys) << "Ignoring a change to" << base << "which is no longer a default bind";
 	}
 
-	for (const auto& entry: added) merged.append(entry);
+	// An unbased user bind that repeats a default exactly (same keys, action and target) would
+	// otherwise join the same trigger and fire twice per press. Drop the copy.
+	auto sameBind = [](QJsonObject a, QJsonObject b) {
+		auto norm = [](const QJsonValue& v) { return v.toString().remove(' ').toLower(); };
+		if (norm(a.value("keys")) != norm(b.value("keys"))) return false;
+		a.remove("keys");
+		b.remove("keys");
+		return a == b;
+	};
+
+	for (const auto& entry: added) {
+		auto object = entry.toObject();
+		auto duplicate = false;
+		for (const auto& existing: std::as_const(merged)) {
+			if (sameBind(object, existing.toObject())) {
+				duplicate = true;
+				break;
+			}
+		}
+
+		if (duplicate) {
+			qCInfo(logHotkeys) << "Skipping user bind" << object.value("keys").toString()
+			                   << "because it repeats a default bind";
+			continue;
+		}
+
+		merged.append(object);
+	}
 
 	return QJsonDocument(QJsonObject {{"binds", merged}}).toJson(QJsonDocument::Compact);
 }
@@ -739,6 +766,7 @@ void HotkeyManager::parse(const QByteArray& data, const QString& path) {
 		bind.onRelease = object.value("onRelease").toBool();
 		bind.repeat = object.value("repeat").toBool();
 		bind.submap = object.value("submap").toString();
+		bind.locked = object.value("locked").toBool();
 
 		auto action = object.value("action").toString();
 
@@ -946,6 +974,9 @@ void HotkeyManager::registerTriggers() {
 	for (auto i = 0; i < this->triggers.size(); i++) {
 		auto& trigger = this->triggers[i];
 		if (trigger.binds.isEmpty() || trigger.mechanism == Bind::Mechanism::Hotkey) continue;
+		// a rice run as a guest by Aether (AETHER_GUEST=1) takes no keys: Aether owns them and calls the guest over IPC
+		static const bool guest = qEnvironmentVariable("AETHER_GUEST") == QStringLiteral("1");
+		if (guest) continue;
 
 		auto useHook = trigger.kind != HookTrigger::Combo || (trigger.combo.mods & ModSuper) != 0;
 
@@ -1013,6 +1044,7 @@ QVariantList HotkeyManager::bindsInfo() const {
 		map["description"] = bind.description;
 		map["onRelease"] = bind.onRelease;
 		map["repeat"] = bind.repeat;
+		map["locked"] = bind.locked;
 
 		switch (bind.action) {
 		case Bind::Action::Global: map["name"] = bind.appid + ':' + bind.name; break;
@@ -1113,7 +1145,16 @@ void HotkeyManager::pollReleases() {
 }
 
 void HotkeyManager::onHookEvent(HookEvent event, quint32 triggerId, quint32 serial) {
-	if (serial != this->serial || triggerId >= static_cast<quint32>(this->triggers.size())) return;
+	auto postFailures = KeyboardHook::takePostFailures();
+	if (postFailures != 0) {
+		qCWarning(logHotkeys) << postFailures << "hotkey event(s) could not be posted to the UI thread and were lost";
+	}
+
+	if (serial != this->serial || triggerId >= static_cast<quint32>(this->triggers.size())) {
+		qCInfo(logHotkeys) << "Dropped hook event" << static_cast<int>(event) << "for trigger" << triggerId
+		                   << "with serial" << serial << "(current" << this->serial << ")";
+		return;
+	}
 
 	auto index = static_cast<qsizetype>(triggerId);
 
@@ -1135,6 +1176,9 @@ void HotkeyManager::fire(qsizetype trigger, Phase phase) {
 }
 
 void HotkeyManager::fireBind(const Bind& bind, Phase phase) {
+	// lock screen up: the key is still swallowed (it never reaches the desktop behind), it just does nothing
+	if (this->mSessionLocked && !bind.locked) return;
+
 	qCDebug(logHotkeys) << "Bind" << bind.keys << actionName(bind.action) << "phase"
 	                    << static_cast<int>(phase);
 
@@ -1194,6 +1238,33 @@ void HotkeyManager::emitGlobal(const QString& appid, const QString& name, bool p
 	if (!delivered && pressed) {
 		qCInfo(logHotkeys).noquote() << "No GlobalShortcut is listening for" << appid + ':' + name;
 	}
+}
+
+void HotkeyManager::setSessionLock(QObject* owner, bool locked) {
+	if (owner == nullptr) return;
+
+	this->lockOwners.removeIf([owner](const QPointer<QObject>& entry) { return entry.isNull() || entry.data() == owner; });
+
+	if (locked) {
+		this->lockOwners.append(owner);
+		// a lock that is destroyed while locked (a config reload) must not leave the binds off
+		QObject::connect(owner, &QObject::destroyed, this, &HotkeyManager::updateSessionLock, Qt::UniqueConnection);
+	}
+
+	this->updateSessionLock();
+}
+
+void HotkeyManager::updateSessionLock() {
+	this->lockOwners.removeIf([](const QPointer<QObject>& entry) { return entry.isNull(); });
+
+	auto locked = !this->lockOwners.isEmpty();
+	if (locked == this->mSessionLocked) return;
+
+	this->mSessionLocked = locked;
+	KeyboardHook::setSessionLocked(locked);
+	if (locked) this->releaseAllGlobals();
+
+	qCInfo(logHotkeys) << (locked ? "Lock screen up: only binds marked \"locked\" run" : "Lock screen gone: binds are back");
 }
 
 void HotkeyManager::releaseAllGlobals() {
@@ -1297,9 +1368,20 @@ void HotkeyManager::runIpc(const Bind& bind) {
 	function->invoke(handler, storage);
 }
 
-void HotkeyManager::runReload() {
+void HotkeyManager::runReload(int attempt) {
 	auto* generation = EngineGeneration::currentGeneration();
-	if (generation == nullptr || generation->wrapper == nullptr) return;
+	if (generation == nullptr || generation->wrapper == nullptr) {
+		// currentGeneration() is null while an old generation is still being torn down or a reload
+		// popup holds its own generation. Retry for about a second before giving up.
+		if (attempt < 8) {
+			QTimer::singleShot(150, this, [this, attempt]() { this->runReload(attempt + 1); });
+		} else {
+			qCWarning(logHotkeys) << "Reload bind ignored: no single current shell generation";
+		}
+		return;
+	}
+
+	if (attempt != 0) qCInfo(logHotkeys) << "Reload bind ran after" << attempt << "retries";
 
 	auto* wrapper = generation->wrapper;
 	QTimer::singleShot(0, wrapper, [wrapper]() { wrapper->reloadGraph(true); });
@@ -1338,5 +1420,9 @@ void Hotkeys::unregisterShortcut(QObject* shortcut) {
 }
 
 void Hotkeys::reload() { HotkeyManager::instance()->reload(); }
+
+void Hotkeys::setSessionLock(QObject* owner, bool locked) {
+	HotkeyManager::instance()->setSessionLock(owner, locked);
+}
 
 } // namespace qs::windows::hotkeys

@@ -219,7 +219,7 @@ mod com {
         if cloak_available() { Ok(IServiceProvider.into()) } else { Err("no shell".into()) }
     }
     struct Collection;
-    fn get_iapplication_view_collection(_: &IServiceProvider) -> Collection { Collection }
+    fn get_iapplication_view_collection(_: &IServiceProvider) -> Option<Collection> { Some(Collection) }
     struct View(isize);
     impl Collection {
         unsafe fn get_view_for_hwnd(&self, hwnd: HWND, view: &mut Option<View>) -> Result<()> {
@@ -260,7 +260,7 @@ PARK_TYPES
     pub fn ledger_is_available() -> bool { PARKED.0.try_lock().is_ok() }
     #[allow(dead_code)]
     pub fn is_physically_parked(_: isize) -> bool { panic!("unexpected park readback") }
-    fn save(_: &Origins) {} // The journal durability slice is out of scope.
+    fn save() {} // The journal durability slice is out of scope.
 UNPARK
 }
 mod border_manager {
@@ -401,8 +401,16 @@ VISIBILITY_API
 PARK_RESERVATION
 }
 
-struct WindowManager(Vec<(Window, bool)>);
-impl WindowManager { fn desktop_foreground_app(hwnd: isize) -> bool { hwnd != 0 } }
+#[derive(Default)]
+struct WindowManager {
+    windows: Vec<(Window, bool)>,
+    #[cfg(composed_retirement)]
+    follow_ups: composed_retirement::NativeOnly,
+}
+impl WindowManager {
+    fn new(windows: Vec<(Window, bool)>) -> Self { Self { windows, ..Self::default() } }
+    fn desktop_foreground_app(hwnd: isize) -> bool { hwnd != 0 }
+}
 struct State;
 impl From<&WindowManager> for State { fn from(_: &WindowManager) -> Self { Self } }
 mod serde_json {
@@ -435,10 +443,10 @@ use super::Lock as Mutex;
 impl WindowManager {
     #[allow(dead_code)]
     fn clear_desktop_reveal(&mut self) {}
-    fn windows_for_restoration(&self) -> Vec<(Window, bool)> { self.0.clone() }
+    fn windows_for_restoration(&self) -> Vec<(Window, bool)> { self.windows.clone() }
     #[allow(dead_code)]
     fn windows_to_rehide_after_quit(&self) -> std::collections::HashSet<isize> {
-        self.0.iter().filter_map(|(window, _)| (window.hwnd != 934).then_some(window.hwnd)).collect()
+        self.windows.iter().filter_map(|(window, _)| (window.hwnd != 934).then_some(window.hwnd)).collect()
     }
 FINISH_SHUTDOWN
 RESTORE_WINDOWS
@@ -452,6 +460,7 @@ const WATCHDOG: Duration = Duration::from_secs(5);
 static LAUNCH_DRAIN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LAUNCH_DRAIN: Lock<Option<(Sender<()>, Receiver<()>)>> = Lock(Mutex::new(None));
 mod hypr {
+    pub mod sunset { pub fn restore() {} }
     pub mod launch_workspace {
         #[cfg(not(composed_retirement))]
         pub fn wake_retirements() {}

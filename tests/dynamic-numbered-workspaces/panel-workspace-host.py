@@ -18,13 +18,13 @@ ipc = (src / 'hypr/ipc.rs').read_text()
 cmd = (src / 'process_command.rs').read_text()
 special = (src / 'hypr/special.rs').read_text()
 routing = take(ipc, 'pub const IDS_PER_MONITOR', '// -----') + take(
-    ipc, 'fn panel_workspace_monitor(', '#[cfg(test)]'
-)
+    ipc, 'fn panel_workspace_monitor(', 'pub fn run_dispatch('
+) + take(ipc, 'pub fn run_dispatch(', '\n}') + '\n}'
 relative = take(cmd, '            SocketMessage::FocusWorkspaceNumber(workspace_idx) => {',
                 '            SocketMessage::FocusWorkspaceNumbers(')
 absolute = take(cmd, '            SocketMessage::FocusMonitorWorkspaceNumber(monitor_idx, workspace_idx) => {',
                 '            SocketMessage::FocusNamedWorkspace(')
-runner = take(cmd, 'static COMMAND_SEQUENCE:', 'pub fn read_commands_uds(') + take(
+runner = take(cmd, 'static COMMAND_SEQUENCE:', '#[derive(Debug, PartialEq)]\nstruct LifecycleTarget') + take(
     cmd, 'pub fn run_command(', 'pub fn read_commands_tcp('
 )
 canvas = take(special, 'pub fn canvas_leave(', '/// tells the shells') + take(
@@ -103,7 +103,9 @@ impl WindowManager {
         self.monitors[self.focused].selected = index;
         Ok(())
     }
-    fn process_command(&mut self, msg: SocketMessage, _reply: impl std::io::Write) -> eyre::Result<()> {
+    fn process_command_from(&mut self, msg: SocketMessage, _reply: impl std::io::Write,
+        selected: Option<isize>, revision: Option<u64>, target: Option<()>) -> eyre::Result<()> {
+        assert_eq!((selected, revision, target), (None, None, None));
         match msg {
             RELATIVE
             ABSOLUTE
@@ -112,10 +114,20 @@ impl WindowManager {
         Ok(())
     }
 }
-mod process_command { use super::*; RUNNER }
+mod process_command {
+    use super::*;
+    fn admit_lifecycle_command(_: &mut WindowManager, message: &SocketMessage) -> Result<Option<()>> {
+        match message {
+            SocketMessage::FocusWorkspaceNumber(..) | SocketMessage::FocusMonitorWorkspaceNumber(..) => Ok(None),
+            _ => unreachable!("unexpected panel command: {message:?}"),
+        }
+    }
+    RUNNER
+}
 mod hypr {
     use super::*;
     pub fn numbered_workspaces() -> bool { NUMBERED.with(|n| n.get()) }
+    pub fn reload(_: &Arc<Mutex<WindowManager>>) -> color_eyre::Result<()> { unreachable!() }
     mod ipc { use super::*; ROUTING }
     #[cfg(test)]
     pub fn public_id(monitor: usize, slot: usize) -> i64 { ipc::workspace_id(monitor, slot) }

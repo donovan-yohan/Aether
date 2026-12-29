@@ -1,17 +1,18 @@
-﻿# Installs a Quickshell config from a link into ~/.config/quickshell/<name> - how rices are shared on Linux
+# Installs a Quickshell config from a link into ~/.config/quickshell/<name> - how rices are shared on Linux
 # (a git repo you clone into ~/.config/quickshell) - and updates it later without losing your edits.
 # Used by Aether Settings > Quickshell configs.
-#   install-config.ps1 -Url <git repo | GitHub page | .zip link> [-Name <folder name>] [-Launcher <Caelestia.exe>]
-#   install-config.ps1 -Update -Name <folder name> [-Launcher <Caelestia.exe>]
+#   install-config.ps1 -Url <git repo | GitHub page | .zip link> [-Name <folder name>] [-Launcher <Aether.exe>]
+#   install-config.ps1 -Update -Name <folder name> [-Launcher <Aether.exe>]
+#   install-config.ps1 -HyprOnly -Name <folder name>   (only fetch the repo's Hyprland config into .aether\hypr)
 # Getting it: git clone when git is installed; otherwise GitHub repos and .zip links are downloaded with Windows' own
 # curl + tar. The folder holding the shallowest shell.qml is the config (many rice repos keep it in a sub-folder).
 # Two kinds of install, remembered in <config>\.aether\source.json:
 #   "git"      the repo root IS the config: it stays a git clone; update = git pull (your changes kept: --autostash)
-#   "download" anything else: copied in through Caelestia.exe --sync-from, which remembers what it delivered
+#   "download" anything else: copied in through Aether.exe --sync-from, which remembers what it delivered
 #              (.aether\base.tsv); update = fetch again + the same merge as Aether's own config (your edits kept,
 #              both changed -> <file>.aether-new)
 # Prints "OK <name>" or "ERROR <what went wrong>" as its last line.
-param([string]$Url = "", [string]$Name = "", [switch]$Update, [string]$Launcher = "")
+param([string]$Url = "", [string]$Name = "", [switch]$Update, [switch]$HyprOnly, [string]$Launcher = "")
 # public repos only: never pop up a GitHub sign-in (a missing/private repo just fails)
 $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
 $ErrorActionPreference = 'Stop'
@@ -129,13 +130,29 @@ function Fetch([string]$Url, [string]$tmp, [bool]$allowGit) {
 
 # copy a fetched folder into ~/.config/quickshell/<name> through the launcher's merge (keeps your edits)
 function Merge-In([string]$from, [string]$name) {
-    if (-not $Launcher -or -not (Test-Path $Launcher)) { Fail "Caelestia.exe not found - start Aether from Caelestia.exe" }
+    if (-not $Launcher -or -not (Test-Path $Launcher)) { Fail "Aether.exe not found - start Aether from Aether.exe" }
     $gitDir = Join-Path $from '.git'
     if (Test-Path $gitDir) { Remove-Item -Recurse -Force $gitDir }   # a sub-folder install is not a clone of its own
     $p = Start-Process -FilePath $Launcher -ArgumentList @('--sync-from', "`"$from`"", $name) -Wait -PassThru -WindowStyle Hidden
     if ($p.ExitCode -ne 0) { Fail "Copying it in failed" }
     $report = Join-Path $root "$name\.aether\last-update.txt"
     if (Test-Path $report) { Get-Content $report | Select-Object -Skip 1 -First 1 | ForEach-Object { Write-Host $_ } }
+}
+
+# A Linux rice keeps its keys in the repo's Hyprland config (hypr/hyprland.conf or .lua), next to the shell, not in
+# it: keep a copy in <config>\.aether\hypr, where port-keys.ps1 turns the shell's binds into Windows hotkeys.
+function Keep-Hypr([string]$src, [string]$name) {
+    $dest = Join-Path $root $name
+    $dirs = @(Get-ChildItem -LiteralPath $src -Recurse -Directory -Filter 'hypr*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\(\.git|node_modules)\\' -and -not (Test-Path (Join-Path $_.FullName 'shell.qml')) })
+    $dirs = @($dirs | Where-Object { $d = $_.FullName; -not @($dirs | Where-Object { $d.StartsWith($_.FullName + '\') }).Count })
+    if (-not $dirs.Count) { return }
+    $keep = Join-Path $dest '.aether\hypr'
+    if (Test-Path $keep) { Remove-Item -Recurse -Force $keep }
+    foreach ($d in $dirs) {
+        robocopy $d.FullName (Join-Path $keep $d.Name) *.conf *.lua /S /NFL /NDL /NJH /NJS /NP | Out-Null
+    }
+    Write-Output "Kept its Hyprland config (for its keys)"
 }
 
 function Save-Source([string]$name, [string]$url, [string]$kind) {
@@ -172,12 +189,32 @@ function Expand-Tokens([string]$s) {
 }
 # Small Windows fixes for known shells (assets/shell-patches.json, by repo link): each is a "find" -> "replace" in
 # one file, applied after every download / pull. Already applied or changed by the author = left alone.
-function Apply-Patches([string]$dir, [string]$url) {
+function Get-PatchEntry([string]$url) {
     $file = Join-Path $PSScriptRoot 'shell-patches.json'
-    if (-not (Test-Path $file)) { return }
+    if (-not (Test-Path $file)) { return $null }
     $key = ($url.ToLower() -replace '[?#].*$', '' -replace '\.git$', '' -replace '/+$', '')
-    $entry = @((Get-Content -Raw $file | ConvertFrom-Json).shells | Where-Object { ($_.url.ToLower() -replace '/+$', '') -eq $key }) | Select-Object -First 1
+    return @((Get-Content -Raw $file | ConvertFrom-Json).shells | Where-Object { ($_.url.ToLower() -replace '/+$', '') -eq $key }) | Select-Object -First 1
+}
+# Whole files swapped for Windows versions ("files": [{from, to, why}], from = under assets\shell-files): put back to
+# the repo's own copy before a git pull so the pull never trips over them; Apply-Patches swaps them in again after.
+function Restore-Replaced([string]$dir, [string]$url) {
+    $entry = Get-PatchEntry $url
+    foreach ($c in @(if ($entry) { $entry.files })) {
+        Run-Git @('-C', $dir, 'checkout', '--', $c.to) | Out-Null
+    }
+}
+function Apply-Patches([string]$dir, [string]$url) {
+    $entry = Get-PatchEntry $url
     $list = @(if ($entry) { $entry.patches })
+    foreach ($c in @(if ($entry) { $entry.files })) {
+        $src = Join-Path (Join-Path $PSScriptRoot 'shell-files') ($c.from -replace '/', '\')
+        $to = Join-Path $dir ($c.to -replace '/', '\')
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        if ((Test-Path -LiteralPath $to) -and ([IO.File]::ReadAllText($to) -eq [IO.File]::ReadAllText($src))) { continue }
+        New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+        Copy-Item -LiteralPath $src $to -Force
+        Write-Output "Windows fix: $($c.why)"
+    }
     # keys Linux gets from Hyprland's config (Super -> the shell's launcher): Aether's Quickshell reads them from
     # <config>/defaults/windows/keybinds.json; Super+Escape always goes back to Aether. A file there already is kept.
     # a shell with no wallpaper of its own ("wallpaper": true): AetherWallpaper.qml next to its shell.qml shows yours
@@ -216,16 +253,35 @@ try {
         $sourceFile = Join-Path $dest '.aether\source.json'
         if (-not $Name -or -not (Test-Path $sourceFile)) { Fail "$Name was not installed from a link - nothing to update from" }
         $source = Get-Content $sourceFile -Raw | ConvertFrom-Json
+        # ported with port-shell.ps1: its Windows fixes again on the new version
+        $ported = Test-Path (Join-Path $dest '.aether\port.json')
+        if ($ported) { . (Join-Path $PSScriptRoot 'port-fixes.ps1') }
         if ($source.kind -eq 'git') {
             if (-not (Get-Git)) { Fail "This config is a git clone and git could not be installed" }
             Write-Output "git pull"
+            Restore-Replaced $dest $source.url
             if ((Run-Git @('-C', $dest, 'pull', '--ff-only', '--autostash')) -ne 0) { Fail "git pull failed - your changes are untouched" }
             Apply-Patches $dest $source.url
+            if ($ported) { [void](Port-Fixes $dest) }
         } else {
             $got = Fetch $source.url $tmp $false
             Apply-Patches $got.dir $source.url
+            if ($ported) { [void](Port-Fixes $got.dir) }
             Merge-In $got.dir $Name
+            Keep-Hypr (Join-Path $tmp 'src') $Name
         }
+        if ($ported) { . (Join-Path $PSScriptRoot 'port-keys.ps1'); [void](Port-Keybinds $dest $Launcher) }
+        . (Join-Path $PSScriptRoot 'add-tabs.ps1'); $sq = Get-ChildItem -LiteralPath $dest -Recurse -Depth 2 -Filter shell.qml -EA SilentlyContinue | Select-Object -First 1; if ($sq -and (Add-AetherTabs $sq.DirectoryName)) { Write-Output 'Windows fix: Alt+Tab window switcher (it has none of its own)' }
+        Write-Output "OK $Name"
+        exit 0
+    }
+
+    if ($HyprOnly) {
+        $sourceFile = Join-Path $root "$Name\.aether\source.json"
+        if (-not $Name -or -not (Test-Path $sourceFile)) { Fail "$Name was not installed from a link" }
+        $source = Get-Content $sourceFile -Raw | ConvertFrom-Json
+        [void](Fetch $source.url $tmp $false)
+        Keep-Hypr (Join-Path $tmp 'src') $Name
         Write-Output "OK $Name"
         exit 0
     }
@@ -249,8 +305,10 @@ try {
     } else {
         Merge-In $got.dir $Name
         Save-Source $Name $Url 'download'
+        Keep-Hypr (Join-Path $tmp 'src') $Name
     }
     Write-Output "Installed into ~/.config/quickshell/$Name"
+    . (Join-Path $PSScriptRoot 'add-tabs.ps1'); $sq = Get-ChildItem -LiteralPath $dest -Recurse -Depth 2 -Filter shell.qml -EA SilentlyContinue | Select-Object -First 1; if ($sq -and (Add-AetherTabs $sq.DirectoryName)) { Write-Output 'Windows fix: Alt+Tab window switcher (it has none of its own)' }
     Write-Output "OK $Name"
 } catch {
     Fail $_.Exception.Message

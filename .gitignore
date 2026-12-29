@@ -12,3 +12,11 @@ __pycache__/
 *.ilk
 *.before-*
 *.aether-new
+
+# PowerShell module caches (this PC only)
+**/Microsoft/Windows/PowerShell/
+
+# local build output and promo renders
+/brag-output/
+/launcher/out/
+/launcher/hb.bat

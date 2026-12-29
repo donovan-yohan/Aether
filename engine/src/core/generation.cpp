@@ -304,11 +304,13 @@ EngineGenerationExt* EngineGeneration::findExtension(const void* key) {
 }
 
 void EngineGeneration::quit() {
+	qWarning() << "Exiting: the config called Qt.quit() (or an IPC kill)."; // Aether: tells a clean quit from an outside TerminateProcess
 	this->shouldTerminate = true;
 	this->destroy();
 }
 
 void EngineGeneration::exit(int code) {
+	qWarning() << "Exiting: the config called Qt.exit(" << code << ").";
 	this->shouldTerminate = true;
 	this->exitCode = code;
 	this->destroy();

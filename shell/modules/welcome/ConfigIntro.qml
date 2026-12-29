@@ -1,8 +1,8 @@
 pragma ComponentBehavior: Bound
 
-// Shown once, the first time Caelestia starts: where every config file is, with buttons to open them.
+// Shown once, the first time Aether starts: where every config file is, with buttons to open them.
 // The per-part files (bar.json, lock.json ...) are written by ConfigParts before this appears.
-// Settings -> Windows -> "Config files" lists the same files later; WinSettings.configIntroShown keeps it closed.
+// Settings > Home ("Your config files" window) brings it back; WinSettings.configIntroShown keeps it closed.
 import QtQuick
 import QtQuick.Layouts
 import Quickshell
@@ -22,7 +22,7 @@ LazyLoader {
     FloatingWindow {
         id: win
 
-        title: "Caelestia - your config files"
+        title: "Aether - your config files"
         color: Qt.alpha(Colours.palette.m3surface, WinSettings.nexusOpacity)
         surfaceFormat.opaque: false
         implicitWidth: 720
@@ -86,15 +86,16 @@ LazyLoader {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 color: Colours.palette.m3onSurfaceVariant
-                text: "Everything in Caelestia can be changed from these files - edit them yourself, or send one to an AI and save what it gives back. Saving applies the change right away. A file you delete is written again with every option."
+                text: "Everything in Aether can be changed from these files - edit them yourself, or send one to an AI and save what it gives back. Saving applies the change right away. A file you delete is written again with every option."
             }
 
             Repeater {
                 model: [
+                    { icon: "description", name: "Rice (start here)", detail: "rice.conf - 'rice' is the whole look of your desktop in one file: bar, dock, which shell draws what, colours. Edit + save = applied at once", path: `${Paths.config}/rice.conf` },
                     { icon: "dashboard_customize", name: "One file per part", detail: "bar.json, lock.json, launcher.json, notifs.json, dashboard.json ... (every option of that part) + README.txt", path: Paths.config, folder: true },
                     { icon: "desktop_windows", name: "Windows options", detail: "windows.json - taskbar, lock, PIN, Settings window, notifications", path: `${Paths.config}/windows.json` },
                     { icon: "view_agenda", name: "Taskbar apps", detail: "taskbar.json - icons, badges, grouping, clicks", path: `${Paths.config}/taskbar.json` },
-                    { icon: "tune", name: "Main store", detail: "shell.json, shell-tokens.json (sizes, animations), keybinds.json, monitors\\", path: Paths.appConfig, folder: true }
+                    { icon: "tune", name: "Store and add-ons", detail: "shell.json, shell-tokens.json (sizes, animations), keybinds.json, monitors\\", path: Paths.appConfig, folder: true }
                 ]
 
                 StyledRect {
@@ -161,7 +162,7 @@ LazyLoader {
                     wrapMode: Text.WordWrap
                     color: Colours.palette.m3outline
                     font: Tokens.font.label.small
-                    text: "You can find this list again in Settings > Windows > Config files."
+                    text: "You can bring this list back in Settings > Home."
                 }
 
                 IconTextButton {

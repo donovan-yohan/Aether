@@ -265,6 +265,8 @@ std::atomic<int> cursorX, cursorY, buttonWatchers;
 std::atomic<bool> monitorWatched;
 std::atomic<HWND> hookTarget = &posts;
 void noteHookDelay(bool, DWORD) {}
+int maskUpdates = 0;
+void applyMaskAtCursor(POINT) { ++maskUpdates; }
 void noteCursorMonitor(POINT) {}
 bool cursorWakeDue() { return false; }
 bool masksNeedEvaluation(POINT) { return false; }
@@ -293,6 +295,7 @@ void test() {
     };
     press(true, 3, -4);
     check(posts == 0, "ordinary click");
+    check(maskUpdates == 3, "mask updated on press, move and release");
     press(true, -4, 0);
     check(posts == 1 && !timer && !leaves, "left drag defers cleanup to UI thread");
     InputMaskTracker::messageWindowProc(&posts, message, 0, 0);
@@ -340,6 +343,13 @@ struct ProxyWindowBase: QObject {
 };
 struct WinPanelWindow: ProxyWindowBase {
     bool mClosing = false, mReserveOnly = false, bBackerVisibility = false;
+    int mGuestState = 0;
+    bool mGuestEverAllowed = false;
+    qint64 mGuestHiddenAt = 0;
+    QProperty<QString> bNamespace;
+    bool guestBlocks();
+    int handoffs = 0;
+    void releaseForegroundForClose() { ++handoffs; }
     int placements = 0, w = 1, h = 1;
     bool reloadComplete = true, mVisible = true;
     QScreen* mScreen = QGuiApplication::primaryScreen();
@@ -414,6 +424,8 @@ void test() {
     active.mask.region = QRegion(0, 0, 1, 1);
     active.setVisibleDirect(true);
     check(active.window->isVisible(), "interactive edge remains visible");
+    active.setVisibleDirect(false);
+    check(active.handoffs == 1, "closing a visible panel releases foreground");
 }
 } // namespace panel
 

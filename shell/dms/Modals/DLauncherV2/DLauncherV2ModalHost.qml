@@ -188,7 +188,9 @@ Item {
     readonly property int launcherAnimationDuration: frameOwnsConnectedChrome ? Theme.popoutAnimationDuration : Theme.modalAnimationDuration
     readonly property list<real> launcherEnterCurve: frameOwnsConnectedChrome ? Theme.variantPopoutEnterCurve : Theme.variantModalEnterCurve
     readonly property list<real> launcherExitCurve: frameOwnsConnectedChrome ? Theme.variantPopoutExitCurve : Theme.variantModalExitCurve
-    readonly property color backgroundColor: connectedSurfaceOverride ? Theme.connectedSurfaceColor : Theme.floatingWindowSurface
+    // Windows has no blur behind the launcher: a see-through panel over a busy wallpaper made the result text hard to
+    // read. Without blur the panel stays at least 92% solid; with blur the user's transparency is kept as is.
+    readonly property color backgroundColor: connectedSurfaceOverride ? Theme.connectedSurfaceColor : (Theme.blurLayersActive ? Theme.floatingWindowSurface : Theme.withAlpha(Theme.floatingWindowSurface, Math.max(0.92, Theme.floatingWindowSurface.a)))
     readonly property real cornerRadius: connectedSurfaceOverride ? Theme.connectedSurfaceRadius : spotlight ? LauncherMetrics.spotlightRadius(modalWidth) : Theme.windowRadius
     readonly property real frameBottomRadius: spotlight && !connectedSurfaceOverride ? LauncherMetrics.spotlightBottomRadius(modalWidth, _contentImplicitH) : cornerRadius
     readonly property color borderColor: {
@@ -807,6 +809,13 @@ Item {
         }
     }
 
+    // Windows: frameSwapped from the window may never come, which kept the launcher invisible (0 opacity) forever.
+    // This lives outside the PanelWindow: a Timer inside it never ran.
+    Timer {
+        running: root.spotlightOpen && !root._surfaceFrameReady   // contentWindow.visible sends no change signal on Windows
+        interval: 80
+        onTriggered: root._surfaceFrameReady = true
+    }
     PanelWindow {
         id: contentWindow
         visible: false
@@ -854,11 +863,6 @@ Item {
             function onFrameSwapped() {
                 root._surfaceFrameReady = true;
             }
-        }
-        Timer { // Windows: the first frame's signal may not come
-            running: contentWindow.visible && !root._surfaceFrameReady
-            interval: 80
-            onTriggered: { root._surfaceFrameReady = true; }
         }
 
         Loader {

@@ -63,14 +63,26 @@ stub('qs.components.filedialog', {'FileDialog': q + '''Item {
     signal accepted(string path); function open() {}
 }'''})
 stub('qs.components.widgets', {'WallpaperImpl': q + '''Rectangle {
-    readonly property string source: legacyIo.source
+    property string source
     readonly property bool ready: !source || legacyIo.ready
-    color: legacyIo.ready && source ? legacyIo.paint : 'transparent'
+    color: !legacyIo.ready || !source ? 'transparent'
+        : source === 'screen-one' ? '#2c7152' : legacyIo.paint
+}'''})
+stub('qs.modules.aetherbar', {'AetherBarConfig': s + '''QtObject {
+    readonly property bool perScreenWalls: true
+    function screenWall(name, workspace) {
+        return name === 'fixture' && workspace === 1 ? legacyIo.screenSource : '';
+    }
 }'''})
 stub('qs.services', {'Colours': s + '''QtObject {
     property var palette: ({m3surfaceContainer: '#34384d', m3onSurfaceVariant: '#aaaaaa',
         m3primary: '#aaaaff', m3onPrimary: '#000000'})
-}''', 'Wallpapers': s + 'QtObject { function setWallpaper(path) { legacyIo.writes++; } }'})
+}''', 'Hypr': s + 'QtObject { function monitorFor(screen) { return screen; } }',
+    'Wallpapers': s + '''QtObject {
+        readonly property string current: legacyIo.source
+        readonly property bool showPreview: legacyIo.preview
+        function setWallpaper(path) { legacyIo.writes++; }
+    }'''})
 stub('qs.utils', {'Images': s + 'QtObject { property var validImageExtensions: [] }'})
 
 qml = module / 'RepairFixture.qml'
@@ -107,7 +119,7 @@ Rectangle {
         route: !fixture.attached ? null : ({identity: fixture.identity, profile: {
             art: fixture.desired ? Qt.resolvedUrl(fixture.desired + '.png').toString() : '',
             accent: fixture.desired ? '#f4ba69' : ''}})
-        inheritedRenderer: LegacyWallpaper {}
+        inheritedRenderer: LegacyWallpaper { shellScreen: ({name: 'fixture', activeWorkspace: {id: 1}}) }
     }
 }''')
 # The legacy IO stub is an imported component, so pass one live context object to it.
@@ -138,7 +150,15 @@ if args.case == 'fade':
 view = QQuickView()
 view.engine().addImportPath(str(imports))
 io_component = QQmlComponent(view.engine())
-io_component.setData(b'import QtQuick\nQtObject { property string source: "inherited-global"; property bool ready: true; property color paint: "#627498"; property int writes: 0 }', QUrl())
+io_component.setData(b'''import QtQuick
+QtObject {
+    property string source: "inherited-global"
+    property string screenSource: ""
+    property bool preview: false
+    property bool ready: true
+    property color paint: "#627498"
+    property int writes: 0
+}''', QUrl())
 legacy_io = io_component.create()
 view.rootContext().setContextProperty('legacyIo', legacy_io)
 view.setSource(QUrl.fromLocalFile(str(qml)))
@@ -229,6 +249,14 @@ elif args.case == 'fade':
         settled(name)
         assert frame(phase + '-endpoint', xy) == endpoint
 else:
+    assert frame('inherited-global') == ['#627498']
+    assert legacy_io.setProperty('screenSource', 'screen-one')
+    assert frame('inherited-screen') == ['#2c7152']
+    assert legacy_io.setProperty('preview', True)
+    assert frame('inherited-preview') == ['#627498']
+    assert legacy_io.setProperty('preview', False)
+    assert frame('inherited-screen-again') == ['#2c7152']
+    assert legacy_io.setProperty('screenSource', '')
     set_('desired', 'wide')
     settled('wide')
     set_('desired', 'absent')

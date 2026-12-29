@@ -7,6 +7,11 @@ Rectangle {
     property alias text: input.text
     property string placeholder: ""
     signal accepted()
+    signal editingFinished()   // Enter or clicking away
+    // the text input is a child, so focusing the Field itself would not put the caret anywhere
+    function focusInput() {
+        input.forceActiveFocus();
+    }
     height: 44
     radius: 12
     color: M3.surfaceHigh
@@ -26,6 +31,7 @@ Rectangle {
         clip: true
         selectByMouse: true
         onAccepted: f.accepted()
+        onEditingFinished: f.editingFinished()
     }
     T {
         anchors.left: parent.left

@@ -34,6 +34,7 @@ void addPathAndParents(QStringList& paths, const QString& path) {
 constexpr int DEBOUNCE_MS = 100;
 constexpr int BACKEND_DEBOUNCE_MS = 1000;
 constexpr int FOLLOWUP_MS[] = {5000, 20000};
+constexpr int PERIODIC_MS = 300000;
 // Start Menu/Programs/<Vendor>/<App>/x.lnk is common; deeper is rare
 constexpr int WATCH_DEPTH = 3;
 } // namespace
@@ -65,6 +66,11 @@ DesktopEntryMonitor::DesktopEntryMonitor(QObject* parent): QObject(parent) {
 		    this,
 		    &DesktopEntryMonitor::processFollowup
 		);
+		this->periodicTimer.setInterval(PERIODIC_MS);
+		QObject::connect(&this->periodicTimer, &QTimer::timeout, this, [this] {
+			emit this->desktopEntriesChanged();
+		});
+		this->periodicTimer.start();
 	}
 
 	this->startMonitoring();

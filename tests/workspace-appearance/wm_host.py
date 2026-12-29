@@ -23,12 +23,28 @@ tests = current[current.index('#[cfg(test)]\nmod tests {'):current.index('    #[
 use serde_json::{Value, json};
 mod special {
     pub fn canvas_snapshot() -> (Vec<isize>, Option<(usize, usize)>) { (vec![], None) }
+    pub fn workspaces() -> Vec<(i64, String, usize, usize)> { vec![] }
+    pub fn shown_on(_: usize) -> Option<(i64, String)> { None }
+}
+mod extra {
+    pub fn pinned_list() -> Vec<isize> { vec![] }
+    pub fn is_pinned(_: isize) -> bool { false }
+    pub fn tags(_: isize) -> Vec<String> { vec![] }
+}
+mod actions {
+    pub fn is_pseudo(_: isize) -> bool { false }
+    pub fn swallowing(_: isize) -> Option<isize> { None }
+}
+mod monitors {
+    pub fn refresh_rate(_: &str) -> u32 { 60 }
+    pub fn mode_strings(_: &str) -> Vec<String> { vec![] }
 }
 mod windows_api {
     #[derive(Default)]
     pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
     pub struct WindowsApi;
     impl WindowsApi {
+        pub fn is_window(_: isize) -> bool { false }
         pub fn window_rect(_: isize) -> Result<Rect, ()> { Err(()) }
         pub fn window_text_w(_: isize) -> Result<String, ()> { Err(()) }
         pub fn foreground_window() -> Result<isize, ()> { Err(()) }

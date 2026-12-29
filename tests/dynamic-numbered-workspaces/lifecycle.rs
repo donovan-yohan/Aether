@@ -108,6 +108,7 @@ impl Workspace {
     fn containers(&self) -> &VecDeque<Container> { &self.containers.entries }
     fn containers_mut(&mut self) -> &mut VecDeque<Container> { &mut self.containers.entries }
     fn floating_windows(&self) -> &VecDeque<Window> { &self.floating_windows.entries }
+    fn focused_floating_window_idx(&self) -> usize { self.floating_windows.focused_idx() }
     fn floating_windows_mut(&mut self) -> &mut VecDeque<Window> { &mut self.floating_windows.entries }
     fn remove_focused_container(&mut self) -> Option<Container> { self.containers.entries.pop_front() }
     fn add_container_to_back(&mut self, container: Container) { self.containers.entries.push_back(container); }
@@ -204,6 +205,7 @@ mod animation {
 mod hypr {
     pub(crate) use crate::{check_numbered_workspace_slot, numbered_workspaces};
     pub mod ipc {
+        pub fn broadcast_events(lines: &[String]) { assert_eq!(lines, &["configreloaded>>"]); }
         pub(crate) use crate::{IDS_PER_MONITOR, ipc_model::{workspace_id, workspace_of}};
         pub fn on_state(_: &crate::state::State) { crate::PUBLICATIONS.fetch_add(1, crate::Ordering::SeqCst); }
     }
@@ -292,8 +294,13 @@ fn alt_pick_omits_holes_and_uses_an_exact_monitor_and_workspace_incarnation() {
     let old = ipc_model::project(&wm);
     assert_eq!(old.live_workspaces(), [(0, 0), (1, 8)]);
     let events = ipc_model::events_between(&initial, &old);
-    assert!(events.contains(&"createworkspacev2>>19,19".into()));
-    assert!(events.contains(&"destroyworkspacev2>>11,11".into()));
+    let (create, destroy) = if cfg!(legacy_global_names) {
+        ("createworkspacev2>>19,19", "destroyworkspacev2>>11,11")
+    } else {
+        ("createworkspacev2>>19,9", "destroyworkspacev2>>11,1")
+    };
+    assert!(events.contains(&create.into()));
+    assert!(events.contains(&destroy.into()));
     assert_eq!(events.iter().filter(|line| line.starts_with("createworkspacev2>>")).count(), 1);
 
     focus(&mut wm, 0x30).unwrap();
@@ -301,8 +308,13 @@ fn alt_pick_omits_holes_and_uses_an_exact_monitor_and_workspace_incarnation() {
     assert_eq!(wm.monitors()[1].workspaces().len(), 10);
     assert_eq!(route.resolve_live(&wm, false), None);
     let events = ipc_model::events_between(&old, &ipc_model::project(&wm));
-    assert!(events.contains(&"destroyworkspacev2>>19,19".into()));
-    assert!(events.contains(&"createworkspacev2>>20,20".into()));
+    let (destroy, create) = if cfg!(legacy_global_names) {
+        ("destroyworkspacev2>>19,19", "createworkspacev2>>20,20")
+    } else {
+        ("destroyworkspacev2>>19,9", "createworkspacev2>>20,10")
+    };
+    assert!(events.contains(&destroy.into()));
+    assert!(events.contains(&create.into()));
     focus(&mut wm, 0x39).unwrap();
     let new_views = snapshot(&mut wm);
     let new_route = new_views[1].workspaces[0].selection.unwrap();
@@ -330,7 +342,12 @@ fn move_and_last_close_retire_only_empty_inactive_slots() {
     wm.tidy_dynamic_workspaces();
     let closed = ipc_model::project(&wm);
     assert_eq!(closed.live_workspaces(), [(0, 0), (1, 9)]);
-    assert_eq!(ipc_model::events_between(&occupied, &closed), ["destroyworkspace>>13", "destroyworkspacev2>>13,13"]);
+    let expected = if cfg!(legacy_global_names) {
+        ["destroyworkspace>>13", "destroyworkspacev2>>13,13"]
+    } else {
+        ["destroyworkspace>>3", "destroyworkspacev2>>13,3"]
+    };
+    assert_eq!(ipc_model::events_between(&occupied, &closed), expected);
     assert_eq!(wm.monitors()[1].focused_workspace_idx(), 9);
     assert!(wm.monitors_mut()[1].focus_workspace(usize::MAX).is_err());
     assert!(wm.monitors_mut()[1].move_container_to_workspace_from(10, false, None, Some(81)).is_err());

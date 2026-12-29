@@ -6,6 +6,7 @@ import QtQuick
 import qs.services as Cae
 import qs.modules.aetherbar as AB
 import "../aetherbar/AetherWidgets.js" as W
+import "../rice/pieceCatalog.js" as Pieces
 
 PageScroll {
     id: page
@@ -16,7 +17,13 @@ PageScroll {
     property string target: "end"      // the zone "Add a widget" puts things in
 
     readonly property bool inUse: section === "dock" ? Cae.WinSettings.mixDock === "aether" : Cae.WinSettings.mixBar === "aether"
-    readonly property var zoneNames: [{ value: "start", label: "Left" }, { value: "center", label: "Middle" }, { value: "end", label: "Right" }]
+    readonly property var zoneNames: {
+        const v = cfg.vertical;
+        const l = [{ value: "start", label: v ? "Top" : "Left" }, { value: "center", label: "Middle" }, { value: "end", label: v ? "Bottom" : "Right" }];
+        if (cfg.rail)
+            l.push({ value: "railStart", label: "Rail top" }, { value: "railItems", label: "Rail middle" }, { value: "railEnd", label: "Rail bottom" });
+        return l;
+    }
 
     SectionTitle {
         text: page.section === "bar" ? "Aether bar" : page.section === "dock" ? "Aether dock" : "Aether dashboard"
@@ -38,20 +45,50 @@ PageScroll {
         width: parent.width
         spacing: 10
 
+        SectionTitle { text: "Looks in one click"; sub: "Each sets the bar's shape and widgets, with the notch or the side rail in it. Change any part after, one by one." }
+        Flow {
+            width: parent.width
+            spacing: 10
+            Btn { text: "Hyprland look"; sym: "view_column_2"; onClicked: page.cfg.applyPreset("hypr") }
+            Btn { text: "Notch look"; sym: "call_to_action"; onClicked: page.cfg.applyPreset("notch") }
+            Btn { text: "Side-rail look"; sym: "view_sidebar"; onClicked: page.cfg.applyPreset("rail") }
+            Btn { variant: "outlined"; text: "Aether default"; sym: "restart_alt"; onClicked: page.cfg.applyPreset("aether") }
+            Btn { visible: page.cfg.hasLastLook; variant: "outlined"; text: "Back to the bar before"; sym: "undo"; onClicked: page.cfg.restoreLook() }
+        }
+        Btn {
+            visible: page.cfg.barClosed
+            variant: "filled"
+            text: "Show the bar again"
+            sym: "visibility"
+            onClicked: page.cfg.barClosed = false
+        }
+
         SegRow {
             label: "Shape"
-            desc: "Floating rail, edge to edge, or a pill per group"
-            options: [{ value: "floating", label: "Floating" }, { value: "full", label: "Full" }, { value: "islands", label: "Islands" }]
+            desc: "Floating rail, edge to edge, a pill per group, dark pills with a notch in the middle, no background, or a Hyprland-style Waybar"
+            options: [{ value: "floating", label: "Floating" }, { value: "full", label: "Full" }, { value: "islands", label: "Islands" }, { value: "notch", label: "Notch" }, { value: "black", label: "Black" }, { value: "minimal", label: "Minimal" }, { value: "hypr", label: "Hyprland" }]
             current: page.cfg.style
             onChosen: v => page.cfg.style = v
+        }
+        ToggleRow { visible: page.cfg.style === "islands"; label: "Every widget its own island"; desc: "Off: one island per group (left, middle, right)"; checked: page.cfg.islandEach; onToggled: v => page.cfg.islandEach = v }
+        SliderRow { visible: page.cfg.style === "islands" && page.cfg.islandEach; label: "Space between islands"; from: 0; to: 20; step: 1; unit: " px"; value: page.cfg.islandGap; onCommitted: v => page.cfg.islandGap = Math.round(v) }
+        SegRow {
+            label: "Edge"
+            desc: "Along the top, or down the left or right side"
+            options: [{ value: "top", label: "Top" }, { value: "left", label: "Left" }, { value: "right", label: "Right" }]
+            current: page.cfg.position
+            onChosen: v => page.cfg.position = v
         }
         SliderRow { label: "Height"; from: 28; to: 56; step: 1; unit: " px"; value: page.cfg.barHeight; onCommitted: v => page.cfg.barHeight = Math.round(v) }
         SliderRow { label: "See-through"; desc: "1 is solid"; from: 0.3; to: 1; step: 0.01; decimals: 2; value: page.cfg.barOpacity; onCommitted: v => page.cfg.barOpacity = v }
         SliderRow { visible: page.cfg.style !== "full"; label: "Space round it"; from: 0; to: 24; step: 1; unit: " px"; value: page.cfg.gap; onCommitted: v => page.cfg.gap = Math.round(v) }
         SliderRow { visible: page.cfg.style !== "full"; label: "Roundness"; from: 0; to: 28; step: 1; unit: " px"; value: page.cfg.radius; onCommitted: v => page.cfg.radius = Math.round(v) }
         ToggleRow { label: "Keep windows below the bar"; desc: "Off lets windows go under it"; checked: page.cfg.reserve; onToggled: v => page.cfg.reserve = v }
+        ToggleRow { label: "Hide the bar until the mouse touches its edge"; checked: page.cfg.autoHide; onToggled: v => page.cfg.autoHide = v }
+        ToggleRow { label: "Slide away for fullscreen apps"; desc: "The bar and dock move out of the way while a game or video is fullscreen, and slide back when you leave it"; checked: page.cfg.fsHide; onToggled: v => page.cfg.fsHide = v }
+        ToggleRow { label: "Right-click menu on the bar"; desc: "Task Manager, screenshot, auto-hide, reload, close"; checked: page.cfg.barMenu; onToggled: v => page.cfg.barMenu = v }
 
-        SectionTitle { text: "What's on it"; sub: "Arrows move a widget, × takes it off. Each row is one part of the bar." }
+        SectionTitle { text: "What's on it"; sub: "Arrows move a widget, × takes it off. Each row is one part of the bar (and of the side rail, when it is on)." }
         Repeater {
             model: page.zoneNames
             Rectangle {
@@ -108,7 +145,7 @@ PageScroll {
                 id: addTitle
                 width: parent.width - addSeg.width - 16
                 text: "Add a widget"
-                sub: "Pick where it goes, then click one. Grouped by the shell the idea comes from."
+                sub: "Pick where it goes, then click one. Any widget from any shell works on this bar, and so do your own."
             }
             Seg {
                 id: addSeg
@@ -120,22 +157,22 @@ PageScroll {
             }
         }
         Repeater {
-            model: W.sources
+            model: W.groups(Pieces.barWidgets, Cae.UserExt.widgetNames)
             Column {
                 id: src
-                required property string modelData
+                required property var modelData
                 width: parent.width
                 spacing: 6
-                T { text: src.modelData; font.pixelSize: 12; font.weight: Font.DemiBold; color: M3.inkDim }
+                T { text: src.modelData.name; font.pixelSize: 12; font.weight: Font.DemiBold; color: M3.inkDim }
                 Flow {
                     width: parent.width
                     spacing: 8
                     Repeater {
-                        model: W.list.filter(x => x.from === src.modelData)
+                        model: src.modelData.items
                         Rectangle {
                             id: tile
                             required property var modelData
-                            readonly property bool on: page.cfg.has(modelData.id) && modelData.id !== "spacer"
+                            readonly property bool on: page.cfg.zone(page.target).indexOf(modelData.id) >= 0 && modelData.id !== "spacer"
                             width: 220
                             height: 58
                             radius: M3.rM
@@ -175,12 +212,88 @@ PageScroll {
         ToggleRow { label: "Numbers instead of dots"; checked: page.cfg.wsNumbers; onToggled: v => page.cfg.wsNumbers = v }
         ToggleRow { label: "24-hour clock"; checked: page.cfg.clock24h; onToggled: v => page.cfg.clock24h = v }
         ToggleRow { label: "Date beside the time"; checked: page.cfg.clockDate; onToggled: v => page.cfg.clockDate = v }
+        ToggleRow { label: "Frosted bar"; checked: page.cfg.frost; onToggled: v => page.cfg.frost = v }
+        ToggleRow { label: "Glow round the bar"; checked: page.cfg.barGlow; onToggled: v => page.cfg.barGlow = v }
+        ToggleRow { label: "Aether logo in colour"; checked: page.cfg.logoColor; onToggled: v => page.cfg.logoColor = v }
+        ToggleRow { label: "Lively motion"; checked: page.cfg.barMotion; onToggled: v => page.cfg.barMotion = v }
+        ToggleRow { label: "Panels slide out when you hover the bar"; checked: page.cfg.barPopouts; onToggled: v => page.cfg.barPopouts = v }
+        ToggleRow { label: "Dashboard from the middle of the bar"; checked: page.cfg.barDash; onToggled: v => page.cfg.barDash = v }
 
         Btn {
             variant: "outlined"
             text: "Put the widgets back as they were"
             sym: "restart_alt"
             onClicked: page.cfg.resetLayout()
+        }
+
+        // ---- the notch and the side rail: parts of the Aether bar ----
+        SectionTitle { text: "Notch"; sub: "A notch in the bar showing the song or the time; click it and it grows into the island panel. Add the Notch widget to any part of the bar." }
+        SegRow {
+            visible: page.cfg.notch
+            label: "Notch colour"
+            desc: "Black like the island bars, or the Aether bar's own colour, see-through and roundness, or your accent colour. The island panel follows it."
+            options: [{ value: "black", label: "Black" }, { value: "bar", label: "Match the bar" }, { value: "accent", label: "Accent" }]
+            current: page.cfg.notchColor
+            onChosen: v => page.cfg.notchColor = v
+        }
+        ToggleRow {
+            label: "Hang from the top edge"
+            desc: "On: the middle of the bar hangs from the screen edge like a notch. Off: it floats as a pill like the rest"
+            checked: page.cfg.style === "notch"
+            onToggled: v => page.cfg.style = v ? "notch" : "islands"
+        }
+        Row {
+            spacing: 10
+            Btn {
+                visible: !page.cfg.notch
+                text: "Put the notch in the middle of the bar"
+                sym: "add"
+                onClicked: page.cfg.addWidget("notch", "center")
+            }
+            Btn {
+                visible: page.cfg.notch || page.cfg.style === "notch"
+                text: "Remove the notch"
+                sym: "delete"
+                variant: "outlined"
+                onClicked: page.cfg.removeNotch()
+            }
+        }
+        ToggleRow { visible: page.cfg.notch; label: "On every screen"; desc: "Off: only the main screen"; checked: page.cfg.notchAll; onToggled: v => page.cfg.notchAll = v }
+        ToggleRow { visible: page.cfg.notch; label: "Notifications drop out of it"; desc: "A banner for a few seconds (not in do not disturb)"; checked: page.cfg.notchBanner; onToggled: v => page.cfg.notchBanner = v }
+        PickRow {
+            visible: page.cfg.notch
+            label: "Its panel's tabs"
+            all: [{ id: "media", name: "Media" }, { id: "today", name: "Today" }, { id: "walls", name: "Wallpapers" }, { id: "weather", name: "Weather" }]
+            chosen: page.cfg.notchTabs
+            onPicked: l => page.cfg.notchTabs = l
+        }
+
+        SectionTitle { text: "Side rail"; sub: "A second Aether bar down the side of the screen. Its top, middle and bottom are rows in \"What's on it\" above; any widget fits, and the Apps, Weather, System and Today panel widgets slide their panels out beside it." }
+        ToggleRow { label: "Side rail"; checked: page.cfg.rail; onToggled: v => page.cfg.rail = v }
+        ToggleRow { visible: page.cfg.rail; label: "On the right"; desc: "It moves to the other side when the bar is on the same one"; checked: page.cfg.railRight; onToggled: v => page.cfg.railRight = v }
+        SegRow {
+            visible: page.cfg.rail
+            label: "Its look"
+            options: [{ value: "black", label: "Black" }, { value: "floating", label: "Floating" }, { value: "full", label: "Full" }, { value: "islands", label: "Islands" }, { value: "minimal", label: "Minimal" }]
+            current: page.cfg.railStyle
+            onChosen: v => page.cfg.railStyle = v
+        }
+        SliderRow { visible: page.cfg.rail; label: "Width"; from: 36; to: 72; step: 1; unit: " px"; value: page.cfg.railWidth; onCommitted: v => page.cfg.railWidth = Math.round(v) }
+        SliderRow { visible: page.cfg.rail; label: "Space round it"; from: 0; to: 24; step: 1; unit: " px"; value: page.cfg.railGap; onCommitted: v => page.cfg.railGap = Math.round(v) }
+        ToggleRow { visible: page.cfg.rail; label: "Keep windows beside it"; desc: "Off lets windows go under it"; checked: page.cfg.railReserve; onToggled: v => page.cfg.railReserve = v }
+
+        SectionTitle { text: "Named desktops"; sub: "Add the Named desktop widget to rename desktops and give each its own wallpaper." }
+        ToggleRow { label: "Show the desktop's name when you switch"; checked: page.cfg.deskToast; onToggled: v => page.cfg.deskToast = v }
+        Btn {
+            visible: page.cfg.deskWalls.length > 0 || page.cfg.deskNames.length > 0 || page.cfg.monWalls.length > 0
+            variant: "outlined"
+            text: "Forget desktop names and wallpapers"
+            sym: "delete_sweep"
+            onClicked: {
+                page.cfg.deskNames = [];
+                page.cfg.deskWalls = [];
+                page.cfg.monWalls = [];
+            }
         }
 
         SectionTitle { text: "More bar settings"; sub: "The Aether bar takes ideas from these shells; their own bars have their own pages." }
@@ -197,10 +310,19 @@ PageScroll {
         width: parent.width
         spacing: 10
 
-        ToggleRow { label: "Dock on the left edge"; desc: "Touch the left edge of a screen to bring it out"; checked: page.cfg.dock; onToggled: v => page.cfg.dock = v }
+        ToggleRow { label: "Dock"; desc: "Touch the dock's edge of a screen to bring it out"; checked: page.cfg.dock; onToggled: v => page.cfg.dock = v }
+        SegRow {
+            label: "Where"
+            desc: "Along the bottom (a bar of apps with a pin button, like Ambxst's dock) or on the left edge"
+            options: [{ value: "bottom", label: "Bottom" }, { value: "left", label: "Left" }]
+            current: page.cfg.dockPos
+            onChosen: v => page.cfg.dockPos = v
+        }
+        ToggleRow { label: "Keep it out"; desc: "Stays shown and keeps windows clear of it, instead of hiding until the edge is touched (the pin button on the dock does the same)"; checked: page.cfg.dockKeep; onToggled: v => page.cfg.dockKeep = v }
         SliderRow { label: "Icon size"; from: 32; to: 64; step: 1; unit: " px"; value: page.cfg.dockIcon; onCommitted: v => page.cfg.dockIcon = Math.round(v) }
         ToggleRow { label: "Icons grow under the mouse"; checked: page.cfg.dockMagnify; onToggled: v => page.cfg.dockMagnify = v }
         ToggleRow { label: "Show open apps too"; desc: "Not just the ones you pinned"; checked: page.cfg.dockRunning; onToggled: v => page.cfg.dockRunning = v }
+        ToggleRow { visible: page.cfg.dockRunning; label: "Only this screen's apps"; desc: "Each screen's dock shows the apps open on that screen and its current workspace; pinned apps stay on every dock, their dot lights where they're open"; checked: page.cfg.dockHere; onToggled: v => page.cfg.dockHere = v }
 
         SectionTitle { text: "Pinned apps"; sub: "Right-click an app in the dock to pin or unpin it. × here unpins." }
         T {

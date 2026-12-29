@@ -5,6 +5,7 @@ pub mod conf;
 pub(crate) mod display_layout;
 pub mod dispatch;
 pub mod binds;
+pub mod game_mode;
 pub mod special;
 pub mod ipc;
 pub mod lua;
@@ -13,6 +14,11 @@ pub mod looks;
 pub(crate) mod launch_workspace;
 pub(crate) mod open_floating;
 pub use launch_workspace::settle_creation_for_quit as settle_launcher_creation_for_quit;
+pub mod extra;
+pub mod actions;
+pub mod requests;
+pub mod monitors;
+pub mod sunset;
 
 use std::path::PathBuf;
 
@@ -99,6 +105,15 @@ pub fn parse_colour(value: &str) -> Option<(u32, u32, u32)> {
     Some(((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff))
 }
 
+/// Hyprland's `cursor:warp_on_change_workspace`: off by default, 1 = on unless `cursor:no_warps`, 2 = always
+pub fn warps_on_workspace_change(conf: &conf::HyprConf) -> bool {
+    match conf.get_i64("cursor:warp_on_change_workspace") {
+        Some(2) => true,
+        Some(1) => conf.get_bool("cursor:no_warps") != Some(true),
+        _ => false,
+    }
+}
+
 fn border_messages(conf: &conf::HyprConf) -> Vec<SocketMessage> {
     let mut out = Vec::new();
     if let Some(width) = conf.get_i64("general:border_size") {
@@ -143,8 +158,8 @@ impl WorkspaceLayoutDefaults {
                 mfact: conf.get_f64("master:mfact").unwrap_or(0.55) as f32,
             },
             Some("scrolling") => Self::Scrolling,
-            layout @ (Some("dwindle" | "canvas" | "") | None) => Self::Dwindle {
-                set_bsp: layout == Some("dwindle"),
+            layout @ (Some("dwindle" | "bsp" | "canvas" | "") | None) => Self::Dwindle {
+                set_bsp: matches!(layout, Some("dwindle" | "bsp")),
                 multiplier: conf.get_f64("dwindle:split_width_multiplier").map(|v| v as f32),
                 // Hyprland 1.0 is even; ours is the first window's share.
                 ratio: conf.get_f64("dwindle:default_split_ratio").map(|v| (v as f32 / 2.0).clamp(0.05, 0.95)),
@@ -248,7 +263,9 @@ pub(crate) fn check_numbered_workspace_slot(slot: usize) -> color_eyre::Result<(
 
 /// re-reads hyprland.conf and applies it again (hyprctl reload): binds, gaps, borders, layout - no exec-once
 pub fn reload(wm: &Arc<Mutex<WindowManager>>) -> color_eyre::Result<()> {
-    if load(wm, load_config)? {
+    let pending = load(wm, load_config)?;
+    ipc::broadcast_events(&["configreloaded>>".to_string()]);
+    if pending {
         color_eyre::eyre::bail!("Hypr config accepted; display layout placement pending");
     }
     Ok(())
@@ -450,6 +467,8 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
         apply_workspace_settings(&mut manager, update);
     }
     apply_layout_globals(&conf);
+    crate::window_manager::WARP_ON_WORKSPACE_CHANGE.store(warps_on_workspace_change(&conf), std::sync::atomic::Ordering::SeqCst);
+    actions::configure(&conf);
     refresh_display_layouts(&mut manager, !global_update.is_some_and(needs_global_retile));
     let count = rules::set_rules(&conf.window_rules, workspace_rules);
     let (changed, unknown) = {
@@ -495,6 +514,7 @@ fn load(wm: &Arc<Mutex<WindowManager>>, read: impl FnOnce() -> conf::HyprConf) -
         }
     }
     looks::apply(wm, &conf);
+    monitors::apply(&conf);
     tracing::info!("hypr: applied config ({} binds)", conf.binds.len());
     Ok(placement_pending)
 }
@@ -503,35 +523,50 @@ fn accepted_option(key: &str) -> Option<String> {
     ACCEPTED_CONFIG.lock().as_ref()?.get(key).map(str::to_owned)
 }
 
+fn accepted_config() -> conf::HyprConf {
+    ACCEPTED_CONFIG.lock().clone().unwrap_or_default()
+}
+
 fn apply_keyword(wm: &Arc<Mutex<WindowManager>>, key: &str, value: &str) -> color_eyre::Result<()> {
+    let conf = conf::HyprConf::parse_str(&format!("{key} = {value}"), &config_path());
+    apply_fragment(wm, &conf)
+}
+
+// Keyword and Lua updates use the same admission checks and accepted state as reload.
+fn apply_fragment(wm: &Arc<Mutex<WindowManager>>, conf: &conf::HyprConf) -> color_eyre::Result<()> {
     let mut accepted = ACCEPTED_CONFIG.lock();
     let mut manager = wm.lock();
     check_config_admission(&manager)?;
-    let conf = conf::HyprConf::parse_str(&format!("{key} = {value}"), &config_path());
-    if !conf.display_layout_entries.is_empty() {
+    if !conf.display_layout_entries.is_empty() || conf.unclosed_display_layout {
         color_eyre::eyre::bail!("edit aether:display_layout in hyprland.conf and reload");
+    }
+    if conf.options.contains_key("general:dynamic_numbered_workspaces") {
+        color_eyre::eyre::bail!("edit general:dynamic_numbered_workspaces in hyprland.conf and reload");
+    }
+    if !conf.errors.is_empty() {
+        color_eyre::eyre::bail!("{}", conf.errors.join("\n"));
     }
     if !conf.window_rules.is_empty() {
         rules::add_rules(&conf.window_rules);
-        return Ok(());
     }
     if !conf.binds.is_empty() {
         append_binds(&conf.binds);
-        return Ok(());
     }
-
-    let layout_keyword = key == "general:layout" || key.starts_with("master:") || key.starts_with("dwindle:");
-    let (gaps_in, gaps_out) = workspace_gaps(&conf);
+    let full = accepted.get_or_insert_with(conf::HyprConf::default);
+    full.options.extend(conf.options.clone());
+    full.beziers.extend(conf.beziers.iter().cloned());
+    full.animations.extend(conf.animations.iter().cloned());
+    let layout_keyword = conf.options.keys().any(|k| k == "general:layout" || k.starts_with("master:") || k.starts_with("dwindle:"));
+    let (gaps_in, gaps_out) = workspace_gaps(conf);
     if layout_keyword || gaps_in.is_some() || gaps_out.is_some() {
-        let full = accepted.get_or_insert_with(conf::HyprConf::default);
-        full.options.extend(conf.options.clone());
         let effective = NumberedWorkspaceDefaults::from_config(full);
         *NUMBERED_DEFAULTS.lock() = effective;
-        // Apply the accepted value without rewriting unrelated per-workspace settings.
-        let layout = match key {
-            "general:layout" => effective.layout,
-            _ if layout_keyword => effective.layout.options_only(),
-            _ => WorkspaceLayoutDefaults::Unchanged,
+        let layout = if conf.options.contains_key("general:layout") {
+            effective.layout
+        } else if layout_keyword {
+            effective.layout.options_only()
+        } else {
+            WorkspaceLayoutDefaults::Unchanged
         };
         let settings = NumberedWorkspaceDefaults { gaps_in, gaps_out, layout };
         apply_workspace_settings(&mut manager, settings);
@@ -540,30 +575,27 @@ fn apply_keyword(wm: &Arc<Mutex<WindowManager>>, key: &str, value: &str) -> colo
         }
         retile_configured_workspaces(&mut manager, settings);
     }
-    if key == "animations:enabled" {
-        *looks::ANIM_OVERRIDE.lock().unwrap() = conf.get_bool(key);
+    if conf.options.contains_key("animations:enabled") {
+        *looks::ANIM_OVERRIDE.lock().unwrap() = conf.get_bool("animations:enabled");
+    }
+    if conf.options.keys().any(|k| k.starts_with("cursor:")) {
+        crate::window_manager::WARP_ON_WORKSPACE_CHANGE.store(warps_on_workspace_change(full), std::sync::atomic::Ordering::SeqCst);
     }
     drop(manager);
 
-    let messages = border_messages(&conf);
-    let update_looks = key.starts_with("animation") || key.starts_with("bezier") || key.starts_with("decoration:")
-        || key.starts_with("general:col") || key.starts_with("aether:");
-    if messages.is_empty() && !layout_keyword && gaps_in.is_none() && gaps_out.is_none() && !update_looks {
-        tracing::info!("hypr ipc: keyword {key} is not applied at runtime yet");
+    for message in border_messages(conf) {
+        if let Err(error) = crate::process_command::run_command(wm, message) {
+            tracing::warn!("hypr: applying border settings: {error}");
+        }
     }
-    for message in messages {
-        let _ = crate::process_command::run_command(wm, message);
-    }
-    // Preserve the historical layout-side effects, but don't reinstall file rules.
-    if layout_keyword && let Some(full) = accepted.as_ref() {
+    if layout_keyword {
         ensure_configured_desktop(full);
     }
-    if update_looks {
-        let mut full = accepted.as_ref().cloned().unwrap_or_default();
-        full.options.extend(conf.options.clone());
-        full.beziers.extend(conf.beziers.iter().cloned());
-        full.animations.extend(conf.animations.iter().cloned());
-        looks::apply(wm, &full);
+    if !conf.beziers.is_empty() || !conf.animations.is_empty() || conf.options.keys().any(|key| {
+        key.starts_with("animation") || key.starts_with("bezier") || key.starts_with("decoration:")
+            || key.starts_with("general:col") || key.starts_with("aether:")
+    }) {
+        looks::apply(wm, full);
     }
     Ok(())
 }
@@ -620,6 +652,8 @@ pub fn start_with_startup_commands(wm: Arc<Mutex<WindowManager>>, alt_too: bool,
     rules::start(wm.clone());
     adopt_open_windows(&wm);
     ipc::start_with_reader(wm.clone(), crate::process_event::listen_for_events);
+    actions::start(wm.clone());
+    game_mode::start();
     binds::start(wm);
     commands
 }
@@ -627,6 +661,16 @@ pub fn start_with_startup_commands(wm: Arc<Mutex<WindowManager>>, alt_too: bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warp_on_change_workspace_is_off_unless_the_config_asks() {
+        let warps = |text: &str| warps_on_workspace_change(&conf::HyprConf::parse_str(text, std::path::Path::new(".")));
+        assert!(!warps(""));
+        assert!(!warps("cursor {\n warp_on_change_workspace = 0\n}\n"));
+        assert!(warps("cursor {\n warp_on_change_workspace = 1\n}\n"));
+        assert!(!warps("cursor {\n warp_on_change_workspace = 1\n no_warps = true\n}\n"));
+        assert!(warps("cursor {\n warp_on_change_workspace = 2\n no_warps = true\n}\n"));
+    }
 
     #[test]
     fn colours() {
@@ -637,12 +681,26 @@ mod tests {
     }
 
     #[test]
+    fn games_are_never_tiled() {
+        assert!(is_game("TankWindowClass", "C:/Program Files (x86)/Overwatch/_retail_/Overwatch.exe"));
+        assert!(is_game("Whatever", r"D:\SteamLibrary\steamapps\common\Game\game.exe"));
+        assert!(is_game("UnrealWindow", "C:/x.exe"));
+        assert!(!is_game("Chrome_WidgetWin_1", "C:/Program Files/Discord/Discord.exe"));
+        assert!(!is_game("Qt5QWindowIcon", r"C:\Program Files (x86)\Battle.net\Battle.net.exe"));
+        // an SDL game is one, Steam's own window (the same class) is not; nor are launchers in a game folder
+        assert!(is_game("SDL_app", r"D:\Games\thing\thing.exe"));
+        assert!(!is_game("SDL_app", r"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe"));
+        assert!(!is_game("UnrealWindow", r"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe"));
+        assert!(!is_game("Any", r"D:\SteamLibrary\steamapps\common\wallpaper_engine\bin\ui32.exe"));
+    }
+
+    #[test]
     fn border_config_messages() {
         let c = conf::HyprConf::parse_str("general {\n gaps_in = 5\n gaps_out = 12\n border_size = 2\n layout = dwindle\n col.active_border = rgba(33ccffee) rgba(00ff99ee) 45deg\n}\n", std::path::Path::new("."));
         let messages = border_messages(&c);
         let text = serde_json::to_string(&messages).unwrap();
         assert!(text.contains("BorderWidth"));
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 2 + 4); // enable, width, four focused border colours
     }
 }
 
@@ -662,7 +720,7 @@ pub(crate) fn adopt_unmanaged(wm: &mut WindowManager, window: crate::Window) -> 
     if !ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
         return false;
     }
-    if managed_anywhere(wm, window.hwnd) || special::is_special(window.hwnd) || crate::windows_api::WindowsApi::is_iconic(window.hwnd) {
+    if managed_anywhere(wm, window.hwnd) || special::is_special(window.hwnd) || actions::is_parked(window.hwnd) || crate::windows_api::WindowsApi::is_iconic(window.hwnd) {
         return false;
     }
     let mut debug = crate::window::RuleDebug::default();
@@ -672,6 +730,65 @@ pub(crate) fn adopt_unmanaged(wm: &mut WindowManager, window: crate::Window) -> 
     tracing::info!("hypr: managing {} ({}) - it was not tiled", window.hwnd, window.exe().unwrap_or_default());
     wm.follow_ups.enqueue(&wm.incoming_events, crate::window_manager_event::WindowManagerEvent::Manage(window));
     true
+}
+
+static RECHECKING: std::sync::LazyLock<Mutex<std::collections::HashSet<isize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// A window that was turned down when it appeared (no title yet, still cloaked, still sizing up - Zen, Electron
+/// and UWP apps do that) was never looked at again: it stayed floating until Task View / Alt+Tab focused it.
+/// Look again for a few seconds and tile it as soon as it qualifies (2026-12-07).
+pub fn recheck_later(window: crate::Window, rules: &crate::window::RuleDebug) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GetWindowLongPtrW, GWL_EXSTYLE, GWL_STYLE, GW_OWNER};
+    if !ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+        || rules.matches_permaignore_class.is_some()
+        || (rules.matches_ignore_identifier.is_some() && rules.matches_managed_override.is_none())
+    {
+        return;
+    }
+    // only real app windows: top level, no owner (dialogs, menus, tooltips have one), not a tool window
+    let h = HWND(window.hwnd as _);
+    let owned = unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| !o.is_invalid());
+    let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+    if owned || style & 0x4000_0000 != 0 /* WS_CHILD */ || ex & 0x80 != 0 /* WS_EX_TOOLWINDOW */ || ex & 0x0800_0000 != 0
+    /* WS_EX_NOACTIVATE */
+    {
+        return;
+    }
+    if !RECHECKING.lock().insert(window.hwnd) {
+        return;
+    }
+    tracing::info!(
+        "hypr: {} ({}) not tiled yet (title {}, size {}x{}, cloaked {}) - looking again",
+        window.hwnd,
+        window.exe().unwrap_or_default(),
+        rules.has_title,
+        rules.has_minimum_width,
+        rules.has_minimum_height,
+        rules.is_cloaked
+    );
+    std::thread::spawn(move || {
+        use crate::windows_api::WindowsApi;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if !WindowsApi::is_window(window.hwnd) {
+                break;
+            }
+            if !WindowsApi::is_window_visible(window.hwnd) || WindowsApi::is_iconic(window.hwnd) {
+                continue;
+            }
+            let mut debug = crate::window::RuleDebug::default();
+            if matches!(window.should_manage(None, &mut debug), Ok(true)) {
+                tracing::info!("hypr: {} ({}) qualifies now - tiling it", window.hwnd, window.exe().unwrap_or_default());
+                // the Manage handler skips windows that are already held somewhere
+                let _ = crate::winevent_listener::event_tx().send(crate::window_manager_event::WindowManagerEvent::Manage(window));
+                break;
+            }
+        }
+        RECHECKING.lock().remove(&window.hwnd);
+    });
 }
 
 /// at start: every open window that komorebi left out
@@ -693,7 +810,7 @@ fn empty_layout_options() -> crate::core::LayoutOptions {
 fn apply_layout_globals(conf: &conf::HyprConf) {
     let split = conf.get_f64("dwindle:force_split").unwrap_or(0.0).clamp(0.0, 2.0) as u8;
     crate::animation::FORCE_SPLIT.store(split, std::sync::atomic::Ordering::Relaxed);
-    let live = conf.get_bool("aether:toggle_live_resize").unwrap_or(true);
+    let live = conf.get_bool("aether:toggle_live_resize").unwrap_or(false);
     crate::animation::TOGGLE_LIVE_RESIZE.store(live, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -926,12 +1043,26 @@ pub fn master_action(wm: &Arc<Mutex<WindowManager>>, arg: &str) -> bool {
 
 // ------------------------------------------------------------------ fullscreen 0: the whole monitor
 
-static FULLSCREEN: std::sync::LazyLock<Mutex<std::collections::HashMap<isize, crate::core::Rect>>> =
+static FULLSCREEN: std::sync::LazyLock<Mutex<std::collections::HashMap<isize, (crate::core::Rect, u32)>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// the entry for a window in true fullscreen, if it is still the same window: a closed window leaves its hwnd behind, and
+/// Windows hands that value to a later window, whose first `fullscreen 0` would then be swallowed as "leaving". Both the
+/// liveness check and the process id are needed: a dead hwnd is dropped, a recycled one belongs to another process.
+fn fullscreen_entry(hwnd: isize) -> Option<(crate::core::Rect, u32)> {
+    let mut entries = FULLSCREEN.lock();
+    let entry = entries.get(&hwnd).copied()?;
+    let alive = crate::windows_api::WindowsApi::is_window(hwnd);
+    if !alive || crate::windows_api::WindowsApi::window_thread_process_id(hwnd).0 != entry.1 {
+        entries.remove(&hwnd);
+        return None;
+    }
+    Some(entry)
+}
 
 /// the rect of a window in true fullscreen (workspace.rs places the monocle window there, not in the work area)
 pub fn fullscreen_rect(hwnd: isize) -> Option<crate::core::Rect> {
-    FULLSCREEN.lock().get(&hwnd).copied()
+    fullscreen_entry(hwnd).map(|(rect, _)| rect)
 }
 
 /// `fullscreen 0`: the focused window covers its whole monitor - Aether hides its bars for an app that covers the
@@ -951,11 +1082,15 @@ pub fn toggle_true_fullscreen(wm: &Arc<Mutex<WindowManager>>) {
 
 fn fullscreen_message(hwnd: isize, size: crate::core::Rect, in_monocle: bool) -> Option<crate::core::SocketMessage> {
     use crate::core::SocketMessage;
-    let leaving = FULLSCREEN.lock().remove(&hwnd).is_some();
-    if leaving {
+    let pid = crate::windows_api::WindowsApi::window_thread_process_id(hwnd).0;
+    if pid == 0 {
+        return None;
+    }
+    let mut entries = FULLSCREEN.lock();
+    if entries.remove(&hwnd).is_some_and(|(_, previous)| previous == pid) {
         return in_monocle.then_some(SocketMessage::ToggleMonocle);
     }
-    FULLSCREEN.lock().insert(hwnd, size);
+    entries.insert(hwnd, (size, pid));
     Some(if in_monocle { SocketMessage::Retile } else { SocketMessage::ToggleMonocle })
 }
 
@@ -1016,6 +1151,55 @@ pub fn is_splash(hwnd: isize) -> bool {
         let (mw, mh) = ((m.right - m.left) as i64, (m.bottom - m.top) as i64);
         w > 0 && hgt > 0 && w * 4 < mw * 3 && hgt * 4 < mh * 3
     }
+}
+
+/// A game window (engine window class, or an exe in a game library folder): AetherWM never tiles these.
+pub fn is_game(class: &str, path: &str) -> bool {
+    let p = path.to_ascii_lowercase().replace('/', "\\");
+    let exe = p.rsplit('\\').next().unwrap_or("");
+    // Launchers and apps that look like a game but are not one: Steam's own window is an SDL_app, Epic's and
+    // Riot's launchers sit in the same folder as their games. Taken for a game, an open Steam window kept game
+    // mode on for good: no animations, no gaps (2026-12-14).
+    const NOT_GAMES: [&str; 8] = [
+        "steam.exe",
+        "steamwebhelper.exe",
+        "epicgameslauncher.exe",
+        "epicwebhelper.exe",
+        "riotclientservices.exe",
+        "riotclientux.exe",
+        "riotclientuxrender.exe",
+        "riot client.exe",
+    ];
+    if NOT_GAMES.contains(&exe) || p.contains("\\steamapps\\common\\wallpaper_engine\\") {
+        return false;
+    }
+    const CLASSES: [&str; 8] = [
+        "TankWindowClass",   // Blizzard (Overwatch, Diablo, WoW)
+        "UnrealWindow",      // Unreal Engine (Fortnite, Valorant, ...)
+        "UnityWndClass",     // Unity
+        "Valve001",          // Source / Source 2 (CS2, Dota 2)
+        "SDL_app",           // SDL games (many Steam ports)
+        "CryENGINE",
+        "RiotWindowClass",   // League of Legends in-game
+        "LaunchUnrealUWindowsClient",
+    ];
+    if CLASSES.contains(&class) {
+        return true;
+    }
+    const FOLDERS: [&str; 7] = [
+        "\\steamapps\\common\\",
+        "\\epic games\\",
+        "\\riot games\\",
+        "\\xboxgames\\",
+        "\\_retail_\\",       // Blizzard games (Overwatch\_retail_\Overwatch.exe)
+        "\\gog galaxy\\games\\",
+        "\\ea games\\",
+    ];
+    if FOLDERS.iter().any(|f| p.contains(f)) {
+        return true;
+    }
+    const EXES: [&str; 2] = ["robloxplayerbeta.exe", "minecraft.exe"];
+    EXES.contains(&exe)
 }
 
 pub fn leave_alone(hwnd: isize) -> bool {

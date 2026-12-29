@@ -3,13 +3,15 @@ use eyre::OptionExt;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use windows_api::WindowsApi;
+type File = UnixStream;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock, mpsc};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 extern crate self as tracing;
@@ -33,6 +35,7 @@ static STOP_ACCEPTED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Serialize)]
 struct Ring<T> { elements: Vec<T>, focused: usize }
 impl<T> Ring<T> {
+    fn elements_mut(&mut self) -> &mut [T] { &mut self.elements }
     fn elements(&self) -> &[T] { &self.elements }
     fn focused_idx(&self) -> usize { self.focused }
 }
@@ -60,7 +63,7 @@ impl Workspace {
     fn floating_windows(&self) -> &[Window] { &[] }
 }
 #[derive(Clone, Serialize)]
-struct Monitor { workspaces: Ring<Workspace>, #[serde(skip)] display_layout_default: Option<()> }
+struct Monitor { #[serde(skip)] last_focused_workspace: Option<usize>, workspaces: Ring<Workspace>, #[serde(skip)] display_layout_default: Option<()> }
 impl Monitor {
     fn focused_workspace_idx(&self) -> usize { self.workspaces.focused }
     fn workspaces(&self) -> &[Workspace] { self.workspaces.elements() }
@@ -71,6 +74,7 @@ impl Monitor {
     fn install_display_layout_default(&mut self, _: Option<()>) { unreachable!() }
     fn focus_workspace(&mut self, idx: usize) -> eyre::Result<()> {
         assert!(idx < self.workspaces().len());
+        self.last_focused_workspace = Some(self.workspaces.focused);
         self.workspaces.focused = idx;
         Ok(())
     }
@@ -81,7 +85,20 @@ impl Monitor {
     }
     fn update_focused_workspace(&mut self, _: ()) -> eyre::Result<()> { Ok(()) }
 }
+// Only Show, ApplyState, ToggleDesktop and Stop are in scope here.
+struct IdleQueue;
+impl IdleQueue {
+    fn configuring(&self) -> bool { false }
+    fn finish_configuration(&mut self, _: eyre::Result<()>) { unreachable!() }
+    fn check_capacity(&self) -> eyre::Result<()> { Ok(()) }
+}
+mod process_event {
+    pub fn wait_for_command_space(_: &mut parking_lot::MutexGuard<'_, crate::WindowManager>) -> eyre::Result<()> { unreachable!() }
+}
+mod animation { pub fn end_movement_suppression() {} }
+fn prune_closed_windows(_: &mut Workspace) -> usize { 0 }
 struct WindowManager {
+    follow_ups: IdleQueue,
     monitors: Ring<Monitor>, work_area_offset: (), mouse_follows_focus: bool,
     virtual_desktop_id: Option<Vec<u8>>, pad: Arc<str>, revision: u32, is_paused: bool,
 }
@@ -89,6 +106,8 @@ impl AsRef<WindowManager> for WindowManager { fn as_ref(&self) -> &Self { self }
 /*COMMAND_TYPES*/
 /*EVENT_TYPES*/
 impl WindowManager {
+    fn focused_monitor_idx(&self) -> usize { self.monitors.focused }
+    fn rebind_lost_virtual_desktop(&mut self) {}
     fn focused_monitor(&self) -> Option<&Monitor> { self.monitors.elements.get(self.monitors.focused) }
     fn focused_monitor_mut(&mut self) -> Option<&mut Monitor> { self.monitors.elements.get_mut(self.monitors.focused) }
     fn monitors_mut(&mut self) -> &mut [Monitor] { &mut self.monitors.elements }
@@ -103,6 +122,7 @@ impl WindowManager {
     /*COMMAND*/
     /*EVENT_METHODS*/
     fn process_event(&mut self, event: WindowManagerEvent) -> eyre::Result<()> {
+        let completed_raise = false; // Show only.
         /*EVENT_GATE*/
         let initial_state = State::from(&*self);
         // Witness that the mid-turn error did not admit later state changes.
@@ -125,12 +145,16 @@ impl From<&WindowManager> for State {
 }
 mod state { pub(super) use crate::State; }
 impl State {
+    fn differs_for_subscribers(&self, next: &Self) -> bool {
+        self.revision != next.revision || self.monitors.elements[0].workspaces.focused != next.monitors.elements[0].workspaces.focused
+    }
     fn has_been_modified(&self, wm: &WindowManager) -> bool {
         self.revision != wm.revision || self.monitors.elements[0].workspaces.focused != wm.focused_monitor().unwrap().focused_workspace_idx()
     }
 }
 #[derive(Clone, Copy, Serialize)] struct Window { hwnd: isize }
 impl Window {
+    fn index_owned_tiles(_: &[Monitor]) {}
     fn from(hwnd: isize) -> Self { Self { hwnd } }
     fn exe(&self) -> Result<String, ()> { Ok("fixture.exe".into()) }
 }
@@ -138,9 +162,11 @@ mod windows_api {
     pub struct WindowsApi;
     pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
     impl WindowsApi {
+        pub fn is_window(_: isize) -> bool { false }
+        pub fn is_iconic(_: isize) -> bool { false }
         pub fn window_rect(_: isize) -> Result<Rect, ()> { unreachable!() }
         pub fn window_text_w(_: isize) -> Result<String, ()> { unreachable!() }
-        pub fn foreground_window() -> Result<isize, ()> { Err(()) }
+        pub fn foreground_window() -> eyre::Result<isize> { eyre::bail!("no native foreground") }
         pub fn window_thread_process_id(_: isize) -> (u32, u32) { unreachable!() }
     }
 }
@@ -153,6 +179,10 @@ impl WindowManagerEvent {
 }
 #[derive(Clone, Serialize)]
 enum SocketMessage {
+    ManageFocusedWindow, UnmanageFocusedWindow, Close, CompleteConfiguration,
+    ToggleFloat, ToggleFloatOverride, ToggleMonocle, ToggleMaximize, ToggleTiling,
+    MoveWindow(u8), CycleMoveWindow(u8), Promote, PromoteSwap, ResizeWindowEdge(u8, u8),
+    ResizeWindowAxis(u8, u8), FlipLayout(u8), ChangeLayout(u8), CycleLayout(u8), StackWindow(u8), UnstackWindow,
     ApplyState(State), FocusWorkspaceNumber(usize), FocusWorkspaceNumbers(u8), FocusMonitorWorkspaceNumber(u8, u8), FocusNamedWorkspace(String),
     AddSubscriberSocket(u8), AddSubscriberSocketWithOptions(u8, u8), Theme(u8), ReloadStaticConfiguration(u8), ToggleDesktop,
     State, GlobalState, Query(u8), TogglePause, Stop,
@@ -172,6 +202,22 @@ impl FromStr for SocketMessage {
 enum NotificationEvent { Socket(SocketMessage), WindowManager(WindowManagerEvent), VirtualDesktop(VirtualDesktopNotification) }
 #[derive(Serialize)] struct Notification { event: NotificationEvent, state: State }
 mod hypr {
+    pub mod game_mode { pub fn follow_workspace(_: &mut crate::WindowManager, _: (usize, usize)) {} }
+    mod extra {
+        pub static PREVIOUS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+        pub fn pinned_list() -> Vec<isize> { vec![] }
+        pub fn is_pinned(_: isize) -> bool { false }
+        pub fn tags(_: isize) -> Vec<String> { vec![] }
+    }
+    mod actions {
+        pub fn window_opened(_: isize, _: &[super::ipc::Client]) {}
+        pub fn is_pseudo(_: isize) -> bool { false }
+        pub fn swallowing(_: isize) -> Option<isize> { None }
+    }
+    mod monitors {
+        pub fn refresh_rate(_: &str) -> u32 { 60 }
+        pub fn mode_strings(_: &str) -> Vec<String> { vec![] }
+    }
     pub mod ipc {
         use super::super::*;
         /*HYPR_MODEL*/
@@ -194,6 +240,13 @@ mod hypr {
         }
         pub(crate) fn reset() {
             LISTENERS.lock().clear();
+            let deadline = Instant::now() + WAIT;
+            while !HANDLES.lock().is_empty() {
+                assert!(Instant::now() < deadline, "writer did not retire");
+                std::thread::yield_now();
+            }
+            MINIMIZED.lock().clear();
+            *LAST_WORKSPACE.lock() = None;
             *WM.lock() = None;
             *LAST.lock() = None;
             STARTED.store(false, Ordering::SeqCst);
@@ -207,6 +260,8 @@ mod hypr {
     }
     mod special {
         use super::super::*;
+        pub fn workspaces() -> Vec<(i64, String, usize, usize)> { vec![] }
+        pub fn shown_on(_: usize) -> Option<(i64, String)> { None }
         /*CANVAS*/
         pub fn canvas_snapshot() -> (Vec<isize>, Option<(usize, usize)>) {
             let cut = CANVAS_CUT.lock().take();
@@ -253,10 +308,10 @@ mod border_manager {
 mod transparency_manager { pub fn send_notification() { super::EFFECTS.lock().push("transparency"); } }
 mod stackbar_manager { pub fn send_notification() { super::EFFECTS.lock().push("stackbar"); } }
 fn current_virtual_desktop() -> Option<Vec<u8>> { ACTUAL_DESKTOP.lock().clone() }
-#[derive(Clone, Copy, Default)] struct Options { filter_state_changes: bool }
-static SUBSCRIPTION_SOCKETS: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
-static SUBSCRIPTION_SOCKET_OPTIONS: Mutex<BTreeMap<String, Options>> = Mutex::new(BTreeMap::new());
-static SUBSCRIPTION_PIPES: Mutex<BTreeMap<String, Arc<UnixStream>>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy, Default)] struct SubscribeOptions { filter_state_changes: bool }
+static SUBSCRIPTION_SOCKETS: LazyLock<Mutex<HashMap<String, PathBuf>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SUBSCRIPTION_SOCKET_OPTIONS: LazyLock<Mutex<HashMap<String, SubscribeOptions>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SUBSCRIPTION_PIPES: LazyLock<Mutex<HashMap<String, Arc<UnixStream>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| std::env::current_dir().unwrap());
 /*LEGACY*/
 
@@ -276,7 +331,7 @@ fn setup(desktop: Option<u8>, previous: Option<u8>, actual: Option<u8>, large: b
         container_padding: (), workspace_padding: (), layout_options: (), layout: (), layout_base: None,
         preserve_layout_base: false, layout_flip: (), layout_rules: vec![], layout_options_rules: vec![],
         layout_defaults_cache: vec![] };
-    WindowManager { monitors: Ring { elements: vec![Monitor { display_layout_default: None,
+    WindowManager { follow_ups: IdleQueue, monitors: Ring { elements: vec![Monitor { last_focused_workspace: None, display_layout_default: None,
         workspaces: Ring { elements: vec![slot.clone(), Workspace { name: "A", ..slot.clone() }, Workspace { name: "B", ..slot }], focused: 0 } }], focused: 0 },
         work_area_offset: (), mouse_follows_focus: false, virtual_desktop_id: desktop.map(|id| vec![id]),
         pad: if large { "x".repeat(2 * 1024 * 1024).into() } else { "".into() }, revision: 0, is_paused: false }
@@ -374,7 +429,7 @@ fn apply_state_preserves_warning_only_selection_and_fatal_terminal_write() {
 fn event_owner_sends_enter_and_ordinary_but_left_is_terminal() {
     let wm = Mutex::new(setup(Some(1), Some(2), Some(1), false));
     let mut wire = pipe_reader();
-    dispatch_event(&wm, event());
+    dispatch_event(&mut wm.lock(), event());
     let enter = frame(&mut wire);
     let ordinary = frame(&mut wire);
     assert_eq!(enter["event"], "EnteredAssociatedVirtualDesktop");
@@ -383,7 +438,7 @@ fn event_owner_sends_enter_and_ordinary_but_left_is_terminal() {
     assert_eq!(ordinary["state"]["revision"], 1);
     assert_eq!(*EFFECTS.lock(), ["retile", "event-suffix", "event-border", "transparency", "stackbar"]);
     *ACTUAL_DESKTOP.lock() = Some(vec![2]);
-    dispatch_event(&wm, event());
+    dispatch_event(&mut wm.lock(), event());
     let left = frame(&mut wire);
     assert_eq!(left["event"], "LeftAssociatedVirtualDesktop");
     assert_eq!(left["state"], ordinary["state"]);
@@ -401,7 +456,7 @@ fn event_owner_preserves_first_stable_and_unknown_desktop_observations() {
     ] {
         let wm = Mutex::new(setup(Some(1), previous, actual, false));
         let mut wire = pipe_reader();
-        dispatch_event(&wm, event());
+        dispatch_event(&mut wm.lock(), event());
         if expect_enter {
             assert_eq!(frame(&mut wire)["event"], "EnteredAssociatedVirtualDesktop");
         }
@@ -437,7 +492,7 @@ fn event_owner_propagates_enter_and_terminal_write_errors() {
         let wm = Mutex::new(setup(Some(1), Some(if fail_enter { 2 } else { 1 }), Some(1), true));
         let listener = listener(if fail_enter { "enter.sock" } else { "event.sock" });
         let service = std::thread::spawn(move || reject_write(&listener));
-        dispatch_event(&wm, event());
+        dispatch_event(&mut wm.lock(), event());
         service.join().unwrap();
         assert_eq!(ERRORS.lock().len(), 1);
         assert_eq!(*EFFECTS.lock(), if fail_enter { ["retile"] } else { ["event-suffix"] });
@@ -456,7 +511,7 @@ fn desktop_cache_readable_before_enter_delivery_finishes() {
         stream.read_exact(&mut prefix).unwrap();
         (prefix, stream)
     });
-    let producer = std::thread::spawn({ let wm = Arc::clone(&wm); move || dispatch_event(&wm, event()) });
+    let producer = std::thread::spawn({ let wm = Arc::clone(&wm); move || dispatch_event(&mut wm.lock(), event()) });
     let (prefix, stream) = service.join().unwrap();
     assert!(wm.try_lock().is_none(), "this prerequisite must not unlock the WM turn");
     assert_eq!(*EFFECTS.lock(), ["retile"]);
@@ -538,14 +593,12 @@ fn ordinary_state_committed_during_canvas_write_follows_it_on_the_wire() {
     wm.lock().monitors.elements[0].workspaces.focused = 1;
     let canvas = std::thread::spawn({ let wm = Arc::clone(&wm); move || hypr::canvas(&wm) });
     writing.recv_timeout(WAIT).unwrap();
-    let ordinary = std::thread::spawn({ let wm = Arc::clone(&wm); move || run_command(&wm, message).unwrap() });
-
-    // The normal producer still commits under WM before awaiting Hypr. That
-    // must not displace the already admitted Canvas frame in the writer.
-    let deadline = Instant::now() + Duration::from_millis(400);
-    while Instant::now() < deadline && hypr::ipc::published_slot() != 2 {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let (send, done) = mpsc::channel();
+    let ordinary = std::thread::spawn({ let wm = Arc::clone(&wm); move || {
+        run_command(&wm, message).unwrap();
+        send.send(()).unwrap();
+    }});
+    done.recv_timeout(Duration::from_millis(750)).expect("ApplyState blocked on listener");
     let last_during_canvas = hypr::ipc::published_slot();
     drain_hypr(&mut wire, filled);
     canvas.join().unwrap();
@@ -559,7 +612,7 @@ fn ordinary_state_committed_during_canvas_write_follows_it_on_the_wire() {
 }
 
 #[test]
-fn canvas_discarded_attempt_does_not_commit_and_resamples_after_wait() {
+fn canvas_and_next_workspace_commit_once_each_before_the_writer_drains() {
     let (wm, _) = started();
     let (mut wire, filled, writing) = hypr_peer(true);
     let direct = std::thread::spawn(|| hypr::ipc::aether_event("hold-window"));
@@ -572,25 +625,19 @@ fn canvas_discarded_attempt_does_not_commit_and_resamples_after_wait() {
     at_projection.recv_timeout(WAIT).unwrap();
     release.send(()).unwrap();
 
-    // Give this released projection a chance to attempt the held writer.
-    // No delivery or state commit may occur before that writer is free.
-    let until = Instant::now() + Duration::from_millis(250);
-    while Instant::now() < until && WORKSPACE_OBSERVED.load(Ordering::SeqCst) == 0 {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let last_before = hypr::ipc::published_slot();
-    let callbacks_before = WORKSPACE_OBSERVED.load(Ordering::SeqCst);
-    let changed = wm.try_lock_for(Duration::from_millis(350)).map(|mut manager| {
-        manager.monitors.elements[0].workspaces.focused = 2;
-    }).is_some();
+    let mut guard = wm.try_lock_for(Duration::from_millis(750)).expect("canvas retained WM while listener stalled");
+    assert_eq!((hypr::ipc::published_slot(), WORKSPACE_OBSERVED.load(Ordering::SeqCst)), (1, 1));
+    guard.monitors.elements[0].workspaces.focused = 2;
+    drop(guard);
+    hypr::canvas(&wm);
+    assert_eq!((hypr::ipc::published_slot(), WORKSPACE_OBSERVED.load(Ordering::SeqCst)), (2, 2));
     drain_hypr(&mut wire, filled);
     direct.join().unwrap();
     canvas.join().unwrap();
-    let last_after = hypr::ipc::published_slot();
-    let callbacks_after = WORKSPACE_OBSERVED.load(Ordering::SeqCst);
-    let workspaces = workspace_lines(wire);
-    assert_eq!((last_before, callbacks_before, changed, last_after, callbacks_after, workspaces),
-               (0, 0, true, 2, 1, vec!["B".into()]), "CANVAS_RETAINED_UNADMITTED_PROJECTION");
+    let mut line = String::new();
+    wire.read_line(&mut line).unwrap();
+    assert_eq!(line, "aether>>hold-window\n");
+    assert_eq!(workspace_lines(wire), ["A", "B"]);
 }
 
 fn uds_stop(wm: Arc<Mutex<WindowManager>>) -> (std::thread::JoinHandle<()>, mpsc::Receiver<()>) {
@@ -677,7 +724,7 @@ fn direct_hypr_still_bypasses_blocked_legacy_delivery() {
     hypr::ipc::start(Arc::clone(&wm));
     let (mut wire, _, _) = hypr_peer(false);
     let listener = listener("one-owner.sock");
-    let event = std::thread::spawn(move || dispatch_event(&wm, event()));
+    let event = std::thread::spawn(move || dispatch_event(&mut wm.lock(), event()));
     let (mut old, _) = listener.accept().unwrap();
     old.set_read_timeout(Some(WAIT)).unwrap();
     let mut first = [0; 4096];

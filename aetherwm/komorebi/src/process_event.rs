@@ -614,6 +614,23 @@ impl WindowManager {
             }
             window.has_desktop_visibility()
         } else { false };
+
+        if let WindowManagerEvent::FocusChange(_, window) = event {
+            record_foreground(window.hwnd);
+        }
+
+        // Aether: a click on a monitor's desktop, its taskbar or a shell surface (bar, launcher) makes that monitor
+        // the focused one - also when it has no windows - so the next app opens there, where the user clicked
+        if let WindowManagerEvent::FocusChange(_, window) = event
+            && !owned_foreground
+            && clicked_monitor_surface(window)
+            && let Some(monitor_idx) = self.monitor_idx_from_current_pos()
+            && monitor_idx != self.focused_monitor_idx()
+        {
+            tracing::info!("focus went to the desktop / shell on monitor {monitor_idx}: it is the focused monitor now");
+            self.focus_monitor(monitor_idx)?;
+        }
+
         let mut rule_debug = RuleDebug::default();
 
         let should_manage = explicit_release || event.window().should_manage(Some(event), &mut rule_debug)?;
@@ -667,6 +684,17 @@ impl WindowManager {
             }
 
             if !transparency_override {
+                // Aether: a window turned down as it appears (no title / cloaked / still sizing up) gets another look
+                // for a few seconds; it used to stay floating until Task View or Alt+Tab focused it (2026-12-07)
+                if matches!(
+                    event,
+                    WindowManagerEvent::Show(WinEvent::ObjectShow, _)
+                        | WindowManagerEvent::Uncloak(_, _)
+                        | WindowManagerEvent::TitleUpdate(_, _)
+                ) && !self.known_hwnds.contains_key(&event.window().hwnd)
+                {
+                    crate::hypr::recheck_later(event.window(), &rule_debug);
+                }
                 if rule_debug.matches_ignore_identifier.is_some() {
                     border_manager::send_notification(Option::from(event.hwnd()));
                 }
@@ -675,6 +703,7 @@ impl WindowManager {
             }
         }
 
+        self.rebind_lost_virtual_desktop();
         if let Some(publication) = self.prepare_event_desktop_publication()?
             && publication.publish()?.is_break()
         {
@@ -696,6 +725,12 @@ impl WindowManager {
 
         // Make sure we have the most recently focused monitor from any event
         match event {
+            // Aether: only a window the user is already working with moves the focus to its monitor. A NEW window
+            // (Show, or the focus it takes on first appearing) shows up wherever its app last put it - usually a
+            // monitor that already has windows - and following it made every new app land there instead of on
+            // the monitor the user clicked. The new window is placed on the focused monitor instead.
+            WindowManagerEvent::FocusChange(_, window) | WindowManagerEvent::Show(_, window)
+                if !self.monitors().iter().any(|m| m.workspaces().iter().any(|w| w.contains_window(window.hwnd))) => {}
             WindowManagerEvent::FocusChange(_, window)
             | WindowManagerEvent::Show(_, window)
             | WindowManagerEvent::MoveResizeEnd(_, window) if !owned_foreground => {
@@ -928,6 +963,16 @@ impl WindowManager {
                     let (focused_monitor_idx, focused_workspace_idx) = match existing_workspace_placement {
                         Some((pair, _)) => pair,
                         None => {
+                            // Only ordinary new windows follow the cursor. A launcher lease
+                            // already owns its first monitor, even if the pointer has moved.
+                            if !matches!(event, WindowManagerEvent::Uncloak(_, _))
+                                && !self.known_hwnds.contains_key(&window.hwnd)
+                                && !crate::hypr::launch_workspace::owns_initial_placement(self, window.hwnd)
+                                && let Some(cursor_idx) = self.monitor_idx_from_current_pos()
+                                && cursor_idx != self.focused_monitor_idx()
+                            {
+                                self.focus_monitor(cursor_idx)?;
+                            }
                             let monitor = self.focused_monitor_idx();
                             (monitor, self.focused_workspace_idx_for_monitor_idx(monitor)?)
                         }
@@ -1544,12 +1589,15 @@ impl WindowManager {
                     }
                 }
             }
+            // Aether: a window that got its title after it appeared qualifies now - tile it (2026-12-07)
+            WindowManagerEvent::TitleUpdate(_, window) => {
+                crate::hypr::adopt_unmanaged(self, window);
+            }
             WindowManagerEvent::MouseCapture(..)
             | WindowManagerEvent::DesktopRevealSettled(_)
             | WindowManagerEvent::OverviewDrop(_)
             | WindowManagerEvent::TopLevelObservation(..)
-            | WindowManagerEvent::Cloak(..)
-            | WindowManagerEvent::TitleUpdate(..) => {}
+            | WindowManagerEvent::Cloak(..) => {}
         };
         drop(modifier_drag_completion);
 
@@ -1784,17 +1832,17 @@ impl WindowManager {
                 _,
                 _,
                 ModifierDragKind::Resize {
-                    delta: (right, bottom),
+                    delta: (width, height),
+                    edges: (x, y),
                     ..
                 },
             ) => {
-                // Modifier resize is anchored at the press frame's top-left.
-                // Neither the current layout slot nor a later native placement
-                // can reinterpret the settled width/height change.
+                // Use the grabbed edges and settled size, never the live cursor or a later retile.
                 Ok(Some(Rect {
-                    right,
-                    bottom,
-                    ..Rect::default()
+                    left: if x < 0 { -width } else { 0 },
+                    right: if x > 0 { width } else { 0 },
+                    top: if y < 0 { -height } else { 0 },
+                    bottom: if y > 0 { height } else { 0 },
                 }))
             }
             _ => live_delta().map(Some),
@@ -1922,12 +1970,21 @@ impl WindowManager {
     }
 
     fn remove_event_window(&mut self, event: WindowManagerEvent, window: Window) -> eyre::Result<()> {
-        if !self.focused_workspace()?.contains_window(window.hwnd) {
+        // A display transition may briefly leave the same HWND on two monitors.
+        // Prefer the focused membership, but still handle a close on a peer.
+        let idx = if self.focused_workspace().is_ok_and(|ws| ws.contains_window(window.hwnd)) {
+            self.focused_monitor_idx()
+        } else if let Some(peer) = self.monitors().iter().position(|monitor| {
+            monitor.focused_workspace().is_some_and(|ws| ws.contains_window(window.hwnd))
+        }) {
+            peer
+        } else {
             return Ok(());
-        }
+        };
+        let workspace = self.focused_workspace_for_monitor_idx_mut(idx)?;
         let desktop_hidden = !matches!(event, WindowManagerEvent::Destroy(..)) && window.has_desktop_visibility();
         if desktop_hidden {
-            self.focused_workspace_mut()?.remove_desktop_hidden_window(window.hwnd)?;
+            workspace.remove_desktop_hidden_window(window.hwnd)?;
             if let WindowManagerEvent::UnmanageExplicit(_, owner) = event
                 && self.presentation_locations(window).next().is_none()
             {
@@ -1936,10 +1993,19 @@ impl WindowManager {
                 window.release_desktop_unmanaged(owner);
             }
         } else {
-            self.focused_workspace_mut()?.remove_window(window.hwnd)?;
+            workspace.remove_window(window.hwnd)?;
         }
-        self.update_focused_workspace(false, false)?;
+        if idx == self.focused_monitor_idx() {
+            self.update_focused_workspace(false, false)?;
+        } else {
+            self.update_focused_workspace_by_monitor_idx(idx)?;
+        }
         self.already_moved_window_handles.lock().remove(&window.hwnd);
+        if matches!(event, WindowManagerEvent::Destroy(..)) && closed_window_had_focus(window.hwnd)
+            && !self.monitors()[idx].desktop_reveal.is_active()
+        {
+            self.focus_after_close(idx)?;
+        }
         Ok(())
     }
 
@@ -2210,6 +2276,81 @@ impl WindowManager {
     }
 }
 
+/// Aether: the desktop, a taskbar or one of the shell's own windows (qsw / qs) - what the user clicks on a monitor
+/// that has no app windows
+fn clicked_monitor_surface(window: Window) -> bool {
+    if let Ok(class) = window.class()
+        && matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+    {
+        return true;
+    }
+    window.exe().is_ok_and(|exe| {
+        // up to the first dot: a running exe renamed for a backup reports the new name ("qsw.exe.before-x")
+        let stem = exe.split('.').next().unwrap_or_default().to_ascii_lowercase();
+        stem == "qsw" || stem == "qs"
+    })
+}
+
+/// the last two foreground windows and when the newer one came: after an Alt+F4 Windows activates the next window
+/// in z-order (often on the other monitor) before the destroy event arrives
+static FOREGROUND_TRAIL: Mutex<(isize, isize, Option<std::time::Instant>)> = Mutex::new((0, 0, None));
+
+fn record_foreground(hwnd: isize) {
+    let mut trail = FOREGROUND_TRAIL.lock();
+    if trail.0 != hwnd {
+        *trail = (hwnd, trail.0, Some(std::time::Instant::now()));
+    }
+}
+
+/// the closed window was the one the user was in: still the foreground one, or it was until Windows handed focus on
+/// a moment ago. A window closing in the background (a popup, a game launcher) must not move focus
+fn closed_window_had_focus(hwnd: isize) -> bool {
+    let trail = FOREGROUND_TRAIL.lock();
+    trail.0 == hwnd
+        || (trail.1 == hwnd && trail.2.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(750)))
+}
+
+impl WindowManager {
+    /// Hyprland: after a close focus goes to the window under the cursor, else to the last focused window of the
+    /// workspace under the cursor - not to whatever Windows picked next in z-order on another monitor
+    fn focus_after_close(&mut self, closed_on: usize) -> eyre::Result<()> {
+        let target = self.monitor_idx_from_current_pos().unwrap_or(closed_on);
+        let under_cursor = WindowsApi::cursor_pos()
+            .map(crate::hypr::binds::root_window_at)
+            .unwrap_or_default();
+        let Some(workspace) = self.monitors().get(target).and_then(|m| m.focused_workspace()) else {
+            return Ok(());
+        };
+        if self.monitors()[target].desktop_reveal.is_active() || crate::hypr::game_mode::active() {
+            return Ok(());
+        }
+        let candidate = if under_cursor != 0 && workspace.contains_window(under_cursor) {
+            Some(under_cursor)
+        } else {
+            workspace
+                .focused_container()
+                .and_then(|c| c.focused_window())
+                .map(|w| w.hwnd)
+        };
+
+        if target != self.focused_monitor_idx() {
+            self.focus_monitor(target)?;
+        }
+        let Some(hwnd) = candidate else {
+            tracing::info!("focus after close: monitor {target} has no window to focus");
+            return Ok(());
+        };
+        if WindowsApi::foreground_window().is_ok_and(|fg| fg == hwnd) {
+            return Ok(());
+        }
+        if let Some(workspace) = self.monitors_mut().get_mut(target).and_then(|m| m.focused_workspace_mut()) {
+            let _ = workspace.focus_container_by_window(hwnd);
+        }
+        tracing::info!("focus after close: {hwnd} on monitor {target} (under the cursor or last focused there)");
+        Window::from(hwnd).focus(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2360,6 +2501,7 @@ mod tests {
         let kind = ModifierDragKind::Resize {
             owner: (1, 2),
             delta: (32, -17),
+            edges: (1, 1),
         };
         let resized = WindowManagerEvent::ModifierDragEnd(window, release, kind);
         assert_eq!(
@@ -2372,6 +2514,15 @@ mod tests {
                 ..Rect::default()
             }),
         );
+        for (edges, expected) in [
+            ((-1, -1), Rect { left: -32, top: 17, ..Rect::default() }),
+            ((-1, 0), Rect { left: -32, ..Rect::default() }),
+            ((0, 1), Rect { bottom: -17, ..Rect::default() }),
+        ] {
+            let kind = ModifierDragKind::Resize { owner: (1, 2), delta: (32, -17), edges };
+            let event = WindowManagerEvent::ModifierDragEnd(window, release, kind);
+            assert_eq!(WindowManager::mouse_resize_delta(event, || panic!("read live geometry"))?, Some(expected));
+        }
         assert!(
             matches!(resized.subscriber_event(), WindowManagerEvent::MoveResizeEnd(WinEvent::SystemMoveSizeEnd, w) if w == window)
         );
@@ -2767,6 +2918,7 @@ mod tests {
                     ModifierDragKind::Resize {
                         owner,
                         delta: (settled.right - tiled.right, settled.bottom - tiled.bottom),
+                        edges: (1, 1),
                     }
                 };
                 assert_ne!(WindowsApi::window_rect(window.hwnd)?, tiled, "{case}: missing preview");

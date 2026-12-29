@@ -23,7 +23,7 @@ function fixture(initial = '', enabled = true, os = 'windows') {
         lastSetAt: 0, windowsSyncAvailable: true, windowsSyncBusy: false, windowsSyncPending: false,
         pendingWindowsBackgrounds: null, activeWallpaperSave: null, queuedWallpaperSave: null,
         pendingWindowsDesktop: null, pendingWindowsLock: '', applyingWindowsBackgrounds: null,
-        smartArg: [], schemeCache: {},
+        smartArg: [], schemeCache: {}, videoExt: /\.(mp4|webm)$/i,
     };
     const starts = [], applied = [], tasks = [];
     let disk = initial, tick = null, now = 50_000, viewText = initial;
@@ -32,7 +32,8 @@ function fixture(initial = '', enabled = true, os = 'windows') {
         root, saveProc: proc, saveOutput: proc.stdout,
         WinSettings: { loaded: true, syncWindowsDesktop: enabled, syncWindowsLockScreen: false,
             windowsDesktopStills: {}, windowsLockStill: '' },
-        Win: { Wallpaper: { syncWindowsBackgrounds: (...args) => (applied.push(args), true) } },
+        Win: { FsUtils: { classify: p => p ? 'file' : 'missing' },
+            Wallpaper: { currentWallpaper: () => '', syncWindowsBackgrounds: (...args) => (applied.push(args), true) } },
         Colours: { scheme: 'fixture' },
         Quickshell: { execDetached: args => starts.push(args) },
         Qt: { platform: { os }, callLater: fn => tasks.push(fn) },
@@ -41,6 +42,7 @@ function fixture(initial = '', enabled = true, os = 'windows') {
             get running() { return !!tick; },
             restart: () => { tick = () => ctx.applyPending(); },
         },
+        pathWriter: { setText(text) { disk = text.trim(); } },
         committedFile: { reload() {}, text: () => disk },
         wallpaperState: { reload() {}, text: () => viewText },
         text: () => viewText,
@@ -336,4 +338,26 @@ test('desktop and lock requests can share the native lane with separate outcomes
     assert.deepEqual(JSON.parse(JSON.stringify(f.applied)), [[F, monitorStills, ''], [A, monitorStills, F]]);
     assert.equal(f.root.windowsDesktopStatus, 'Desktop update refused.');
     assert.equal(f.root.windowsLockStatus, 'Windows lock screen set.');
+});
+test('a first-run import cannot overwrite or publish a newer choice', () => {
+    const f = fixture();
+    f.watch('', true); f.drain();
+    assert.equal(f.starts[0][3], F);
+    f.select(A); f.storage(F); f.exit(0, receipt(F)); f.drain(); f.timer();
+    assert.deepEqual(f.applied, []);
+    assert.equal(f.starts[1][3], A);
+    f.storage(A); f.exit(0, receipt(A)); f.drain(); f.timer();
+    assert.deepEqual(f.applied.map(([path]) => path), [A]);
+});
+
+test('video waits for the still writer and never authorizes a Windows update', () => {
+    const f = fixture(F);
+    const video = 'C:/wall/live.mp4';
+    f.select(A); f.select(video);
+    assert.equal(f.root.readCurrentWallpaper(), F);
+    f.storage(A); f.exit(0, receipt(A)); f.drain(); f.timer();
+    assert.equal(f.starts.length, 1);
+    assert.equal(f.root.readCurrentWallpaper(), video);
+    assert.equal(f.root.wallpaperSaving, false);
+    assert.deepEqual(f.applied, []);
 });

@@ -7,10 +7,13 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
+
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = ROOT / 'cli/src/caelestia'
@@ -44,6 +47,7 @@ class CommitTests(unittest.TestCase):
         scheme = SimpleNamespace(name='fixture', mode='dark', colours={}, update_colours=lambda: None)
         self.env = {
             'os': os, 'Path': Path, 'Namespace': argparse.Namespace, 'tempfile': tempfile, 'json': json,
+            'Image': Image, 'shutil': shutil,
             'wallpaper_path_path': self.path, 'wallpaper_link_path': self.path.parent / 'current',
             'wallpaper_thumbnail_path': self.path.parent / 'thumbnail.jpg', 'wallpapers_cache_dir': base / 'cache',
             'is_animated': lambda path: False, 'is_valid_wallpaper': lambda path: path.is_file(),
@@ -52,11 +56,12 @@ class CommitTests(unittest.TestCase):
             'get_colours_for_wall': lambda *args: {'preview': True},
         }
         load_function('utils/paths.py', 'atomic_write', self.env)
+        load_function('utils/wallpaper.py', 'import_picture', self.env)
         load_function('utils/wallpaper.py', 'set_wallpaper', self.env)
         self.command = load_function('subcommands/wallpaper.py', 'Command', self.env)
 
     def run_command(self, **overrides):
-        args = {'file': str(self.alias), 'no_smart': True, 'commit_receipt': True, 'print': None}
+        args = {'file': str(self.alias), 'no_smart': True, 'commit_receipt': True, 'print': None, 'prefer': []}
         args.update(overrides)
         self.stdout = io.StringIO()
         with redirect_stdout(self.stdout):
@@ -70,6 +75,16 @@ class CommitTests(unittest.TestCase):
         prefix = 'AETHER_WALLPAPER_COMMIT '
         self.assertTrue(line.startswith(prefix), line)
         self.assertEqual(json.loads(line[len(prefix):]), {'selected': str(self.alias), 'path': str(self.selection)})
+
+    def test_preferred_picture_receipt_uses_imported_copy_and_original_request(self):
+        picture = self.selection.parent / 'TranscodedWallpaper'
+        Image.new('RGB', (2, 2), 'blue').save(picture, format='PNG')
+        line = self.run_command(prefer=[str(self.selection), str(picture)]).strip()
+        imported = self.path.parent / 'windows.png'
+        self.assertEqual(imported.read_bytes(), picture.read_bytes())
+        self.assertEqual(self.path.read_text(), str(imported))
+        self.assertEqual(json.loads(line.removeprefix('AETHER_WALLPAPER_COMMIT ')),
+                         {'selected': str(self.alias), 'path': str(imported)})
 
     def test_palette_failure_preserves_existing_path_and_emits_no_receipt(self):
         self.path.parent.mkdir()

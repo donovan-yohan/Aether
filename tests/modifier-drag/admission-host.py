@@ -22,7 +22,7 @@ def main():
     binds = (SRC / "hypr/binds.rs").read_text()
     events = (SRC / "window_manager_event.rs").read_text()
     start = between(binds, "pub fn start(", "/// Runs one dispatcher")
-    native = between(binds, "fn drag_owner_is_current(", "static TABLE:").split("#[cfg(test)]", 1)[0]
+    native = between(binds, "fn grab_edges(", "static TABLE:").split("#[cfg(test)]", 1)[0]
     pieces = {
         "MOTION_PATH": json.dumps(str(SRC / "hypr/binds/drag_motion.rs"), ensure_ascii=False),
         "ROUTE_PATH": json.dumps(str(SRC / "modifier_drag_route.rs"), ensure_ascii=False),
@@ -96,7 +96,8 @@ impl WindowsApi {
     fn window_thread_process_id(hwnd: isize) -> (u32, u32) { (hwnd as u32, 1) }
     fn window_outer_origin(_: isize) -> color_eyre::Result<POINT> { Ok(POINT { x: 10, y: 20 }) }
     fn window_rect(_: isize) -> color_eyre::Result<Rect> {
-        Ok(Rect { left: 10, top: 20, right: 400, bottom: 320 })
+        // The fixed test coordinates grab the lower-right corner.
+        Ok(Rect { left: -250, top: -280, right: 400, bottom: 320 })
     }
     fn move_modifier_preview(hwnd: isize, _: (u32, u32), x: i32, y: i32) -> color_eyre::Result<()> {
         native_write(hwnd, (x, y));
@@ -124,6 +125,8 @@ const WM_MOUSEWHEEL: u32 = 0x20a;
 const SUPER: u8 = 8;
 const ALT: u8 = 4;
 static MODS: AtomicU8 = AtomicU8::new(SUPER);
+fn held_mods() -> u8 { MODS.load(Ordering::SeqCst) }
+static MOUSE_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static OTHER_KEY: AtomicBool = AtomicBool::new(false);
 struct Flags { mouse: bool }
 struct Bind { flags: Flags, dispatcher: &'static str }

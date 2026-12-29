@@ -95,6 +95,13 @@ Singleton {
             Win.Clipboard.copy(Number(m[1]));
             return true;
         }
+        // `wl-copy --type image/png < /path/shot.png` (screenshot pickers)
+        m = s.match(/^\s*wl-copy\b[^<|]*<\s*(?:'([^']+)'|"([^"]+)"|(.+?))\s*$/);   // unquoted: the rest (a user name may hold spaces)
+        if (m) {
+            const file = m[1] || m[2] || m[3];
+            if (/\.(png|jpe?g|bmp|gif|webp)$/i.test(file))
+                return Win.Clipboard.copyImageFile(file);
+        }
         return false;
     }
 
@@ -126,6 +133,8 @@ Singleton {
             Quickshell.execDetached(["explorer.exe", "shell:RecycleBinFolder"]);
         else if (/^[a-z][a-z0-9+.-]+:/i.test(what) && !/^[a-z]:[\\/]/i.test(what))
             Qt.openUrlExternally(what);
+        else if (what.startsWith("\\\\"))
+            Qt.openUrlExternally("file://" + what.replace(/\\/g, "/"));   // UNC: keep the host
         else
             Qt.openUrlExternally("file:///" + what.replace(/\\/g, "/").replace(/^\/+/, ""));
         return true;
@@ -213,6 +222,9 @@ Singleton {
             monitor.setBrightness(target);
             return true;
         }
+        const pct = Math.round(monitor.brightness * 100);
+        if (args.includes("-m") || args.includes("--machine-readable")) // device,class,current,percent,max
+            return `aether,backlight,${pct},${pct}%,100\n`;
         return `Device 'aether' of class 'backlight':\n\tCurrent brightness: ${Math.round(monitor.brightness * 100)} (${Math.round(monitor.brightness * 100)}%)\n\tMax brightness: 100\n`;
     }
 

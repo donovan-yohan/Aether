@@ -32,6 +32,8 @@ pub enum Action {
     MoveToSpecial { name: String, silent: bool },
     /// a dispatcher that exists in Hyprland but is not done yet / cannot be done on Windows
     Unsupported(String),
+    /// no dispatcher of that name anywhere (hyprctl answers "Invalid dispatcher")
+    Invalid(String),
     /// nothing to do (eg. `pass`)
     Nothing,
 }
@@ -47,10 +49,16 @@ impl PartialEq for Action {
             (Action::ToggleSpecial(a), Action::ToggleSpecial(b)) => a == b,
             (Action::MoveToSpecial { name: a, silent: x }, Action::MoveToSpecial { name: b, silent: y }) => a == b && x == y,
             (Action::Unsupported(a), Action::Unsupported(b)) => a == b,
+            (Action::Invalid(a), Action::Invalid(b)) => a == b,
             (Action::Nothing, Action::Nothing) => true,
             _ => false,
         }
     }
+}
+
+/// `l` / `left` / `u`... for other modules (groups in ipc.rs)
+pub fn direction_of(arg: &str) -> Option<OperationDirection> {
+    direction(arg)
 }
 
 fn direction(arg: &str) -> Option<OperationDirection> {
@@ -151,12 +159,14 @@ pub fn translate(dispatcher: &str, arg: &str) -> Action {
     let arg = arg.trim();
     let wm = |m: SocketMessage| Action::Wm(vec![m]);
     match dispatcher.trim() {
-        "exec" | "execr" => Action::Exec(strip_exec_rules(arg).to_string()),
+        "exec" | "execr" => Action::Exec(arg.trim().to_string()), // binds::exec takes the [rules] for the window
         "pass" | "sendshortcut" | "sendkeystate" => Action::Nothing,
         "killactive" | "forcekillactive" => wm(SocketMessage::Close),
         "closewindow" | "killwindow" if arg.is_empty() || arg == "activewindow" => wm(SocketMessage::Close),
         "togglefloating" | "setfloating" | "settiled" => wm(SocketMessage::ToggleFloat),
-        // fullscreen 0 = real fullscreen, 1 = maximize (keeps gaps and bars), 2 = fullscreen state only
+        // fullscreen 0 = real fullscreen (binds::run_plain toggles it before this is reached), 1 = maximize (keeps
+        // gaps and bars), 2 = only the fullscreen state, no geometry change. Anything else is not a mode: it used to
+        // fall through to ToggleMaximize, so `fullscreen 2` and a typo both moved the window
         "fullscreen" => match arg {
             "" | "0" => wm(SocketMessage::ToggleMaximize),
             "1" => wm(SocketMessage::ToggleMonocle),
@@ -180,7 +190,13 @@ pub fn translate(dispatcher: &str, arg: &str) -> Action {
             }
         }
         "resizewindow" if arg.is_empty() => Action::Drag(MouseDrag::Resize),
-        "swapwindow" => direction(arg).map_or_else(|| Action::Unsupported(format!("swapwindow {arg}")), |d| wm(SocketMessage::MoveWindow(d))),
+        // Hyprland's swapwindow exchanges the active window with its neighbour; MoveWindow pushes it there and shifts
+        // the others along (that is what `swapnext` already does through CycleMoveWindow)
+        "swapwindow" => match arg {
+            "l" | "u" => wm(SocketMessage::CycleMoveWindow(CycleDirection::Previous)),
+            "r" | "d" => wm(SocketMessage::CycleMoveWindow(CycleDirection::Next)),
+            _ => Action::Unsupported(format!("swapwindow {arg}")),
+        },
         "resizeactive" => resize(arg).map_or_else(|| Action::Unsupported(format!("resizeactive {arg}")), Action::Wm),
         "cyclenext" => wm(SocketMessage::CycleFocusWindow(if arg.starts_with("prev") { CycleDirection::Previous } else { CycleDirection::Next })),
         "swapnext" => wm(SocketMessage::CycleMoveWindow(if arg.starts_with("prev") { CycleDirection::Previous } else { CycleDirection::Next })),
@@ -202,6 +218,7 @@ pub fn translate(dispatcher: &str, arg: &str) -> Action {
         }
         "togglespecialworkspace" => Action::ToggleSpecial(arg.to_string()),
         "toggledesktop" if arg.is_empty() => wm(SocketMessage::ToggleDesktop),
+        "toggledesktop" => Action::Unsupported(format!("toggledesktop {arg}")),
         "focusmonitor" => match arg {
             "l" | "u" | "-1" => wm(SocketMessage::CycleFocusMonitor(CycleDirection::Previous)),
             "r" | "d" | "+1" => wm(SocketMessage::CycleFocusMonitor(CycleDirection::Next)),
@@ -245,19 +262,10 @@ pub fn translate(dispatcher: &str, arg: &str) -> Action {
         "exit" => wm(SocketMessage::Stop),
         "forcerendererreload" => wm(SocketMessage::Retile),
         "minimize" => wm(SocketMessage::Minimize),
-        other => Action::Unsupported(format!("{other} {arg}").trim().to_string()),
+        other => Action::Invalid(other.to_string()),
     }
 }
 
-/// `exec [float; workspace 2] kitty` -> `kitty` (the inline rules come with milestone 4)
-fn strip_exec_rules(arg: &str) -> &str {
-    if arg.starts_with('[')
-        && let Some(end) = arg.find(']')
-    {
-        return arg[end + 1..].trim();
-    }
-    arg
-}
 
 #[cfg(test)]
 mod tests {
@@ -277,7 +285,8 @@ mod tests {
         assert_eq!(translate("fullscreen", "2"), Action::Nothing);
         assert!(matches!(translate("fullscreen", "nonsense"), Action::Unsupported(_)));
         assert_eq!(translate("movefocus", "l"), wm(vec![SocketMessage::FocusWindow(OperationDirection::Left)]));
-        assert_eq!(translate("swapwindow", "d"), wm(vec![SocketMessage::MoveWindow(OperationDirection::Down)]));
+        // swapwindow: an exchange with the neighbour, not a push (MoveWindow shifts the others along)
+        assert_eq!(translate("swapwindow", "d"), wm(vec![SocketMessage::CycleMoveWindow(CycleDirection::Next)]));
         assert_eq!(
             translate("resizeactive", "-40 0"),
             wm(vec![SocketMessage::ResizeDelta(40), SocketMessage::ResizeWindowAxis(Axis::Horizontal, Sizing::Decrease)])
@@ -317,9 +326,10 @@ mod tests {
         assert_eq!(translate("movewindow", "mon:l"), wm(vec![SocketMessage::CycleMoveContainerToMonitor(CycleDirection::Previous)]));
         assert_eq!(translate("submap", "resize"), Action::Submap(Some("resize".into())));
         assert_eq!(translate("submap", "reset"), Action::Submap(None));
-        assert_eq!(translate("exec", "[float] kitty --hold"), Action::Exec("kitty --hold".into()));
+        assert_eq!(translate("exec", "[float] kitty --hold"), Action::Exec("[float] kitty --hold".into()));
         assert_eq!(translate("cyclenext", "prev"), wm(vec![SocketMessage::CycleFocusWindow(CycleDirection::Previous)]));
-        assert!(matches!(translate("pin", ""), Action::Unsupported(_)));
+        assert!(matches!(translate("pin", ""), Action::Invalid(_)), "pin is actions.rs");
+        assert!(matches!(translate("nosuchdispatcher", "x"), Action::Invalid(_)));
         assert_eq!(translate("overview", ""), wm(vec![SocketMessage::ToggleOverview]));
         assert_eq!(translate("setlayout", "scrolling"), wm(vec![SocketMessage::ChangeLayout(crate::core::DefaultLayout::Scrolling)]));
     }

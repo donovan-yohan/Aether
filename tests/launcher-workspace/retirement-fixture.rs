@@ -16,17 +16,17 @@ mod retirement {
 
     enum WindowManagerEvent {
         Sample { foreground: isize, navigation: u64 },
-        Barrier(Sender<(usize, usize, usize, Vec<isize>)>),
+        Barrier(Sender<(usize, usize, usize, Vec<isize>)>, mpsc::Sender<()>),
     }
 
-    fn dispatch_event(wm: &Mutex<WindowManager>, event: WindowManagerEvent) {
-        let wm = wm.lock();
+    fn dispatch_event(wm: &mut WindowManager, event: WindowManagerEvent) {
         match event {
             WindowManagerEvent::Sample { foreground, navigation } => {
                 FOREGROUND.set(foreground);
                 EPOCH.set(navigation);
             }
-            WindowManagerEvent::Barrier(done) => {
+            WindowManagerEvent::Barrier(done, drained) => {
+                assert!(wm.follow_ups.after_drain.replace(drained).is_none());
                 let selected = &wm.monitors()[1];
                 let effects = FOCUS_EFFECTS.with_borrow(|items| items.clone());
                 done.send((wm.focused_monitor_idx(), selected.focused_workspace_idx(), selected.workspaces().len(), effects)).unwrap();
@@ -42,7 +42,11 @@ mod retirement {
 
     fn snapshot(sender: &Sender<WindowManagerEvent>) -> (usize, usize, usize, Vec<isize>) {
         let (send, recv) = crossbeam_channel::bounded(1);
-        sender.send(WindowManagerEvent::Barrier(send)).unwrap();
+        // Wait for the listener's next empty read, not just dispatch. Taking the
+        // WM lock before that read would block the retirement rendezvous.
+        let (drained, idle) = mpsc::channel();
+        sender.send(WindowManagerEvent::Barrier(send, drained)).unwrap();
+        idle.recv_timeout(WAIT).unwrap();
         recv.recv_timeout(WAIT).unwrap()
     }
 

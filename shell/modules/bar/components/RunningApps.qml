@@ -44,7 +44,7 @@ StyledRect {
         const place = mode === "titleAndPlace" ? placeOf(window) : null;
         return {
             title,
-            detail: place?.workspace > 0 ? `workspace ${place.workspace}${place.monitor ? " on " + place.monitor.name : ""}` : ""
+            detail: place?.workspace > 0 ? `workspace ${wsNum(place)}${place.monitor ? " on " + place.monitor.name : ""}` : ""
         };
     }
 
@@ -278,12 +278,19 @@ StyledRect {
         return "";
     }
 
+    function wsNum(place: var): int {
+        const screen = place.monitor && Screens.screens.find(s => Hypr.monitorFor(s) === place.monitor);
+        const panel = screen && Hypr.panelWorkspace(screen);
+        const slot = panel ? place.workspace - panel.base : 0;
+        return slot > 0 && slot <= panel.capacity ? slot : place.workspace;
+    }
+
     function badgeOf(t: var): string {
         const p = placeOf(t);
         if (p.workspace < 1)
             return "";
         const other = p.monitorId !== -1 && barMonitor && p.monitorId !== barMonitor.id;
-        return other ? `${p.monitorId + 1}:${p.workspace}` : `${p.workspace}`;
+        return other ? `${p.monitorId + 1}:${wsNum(p)}` : `${wsNum(p)}`;
     }
 
     readonly property int iconSize: Math.round(Tokens.sizes.bar.innerWidth * Math.max(0.3, Math.min(0.9, opt("iconScale"))))

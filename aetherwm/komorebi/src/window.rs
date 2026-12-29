@@ -476,7 +476,7 @@ impl Window {
     }
 
     pub fn center(&mut self, work_area: &Rect, resize: bool) -> eyre::Result<()> {
-        self.set_position(&self.centered_rect(work_area, resize)?, true)
+        self.set_position(&self.center_rect(work_area, resize)?, true)
     }
 
     pub(crate) fn center_launcher_first(
@@ -487,10 +487,10 @@ impl Window {
         current: &dyn Fn() -> bool,
         commit: impl FnOnce(),
     ) -> eyre::Result<()> {
-        WindowsApi::launcher_first_center(self.hwnd, owner, current, || self.centered_rect(work_area, resize), commit)
+        WindowsApi::launcher_first_center(self.hwnd, owner, current, || self.center_rect(work_area, resize), commit)
     }
 
-    fn centered_rect(&self, work_area: &Rect, resize: bool) -> eyre::Result<Rect> {
+    pub fn center_rect(&self, work_area: &Rect, resize: bool) -> eyre::Result<Rect> {
         let (target_width, target_height) = if resize {
             let (aspect_ratio_width, aspect_ratio_height) = FLOATING_WINDOW_TOGGLE_ASPECT_RATIO
                 .lock()
@@ -506,7 +506,12 @@ impl Window {
         let x = work_area.left + ((work_area.right - target_width) / 2);
         let y = work_area.top + ((work_area.bottom - target_height) / 2);
 
-        Ok(Rect { left: x, top: y, right: target_width, bottom: target_height })
+        Ok(Rect {
+            left: x,
+            top: y,
+            right: target_width,
+            bottom: target_height,
+        })
     }
 
     pub fn set_position(&self, layout: &Rect, top: bool) -> eyre::Result<()> {
@@ -1225,6 +1230,8 @@ impl Window {
     }
 
     pub fn focus(self, mouse_follows_focus: bool) -> eyre::Result<()> {
+        let mouse_follows_focus = mouse_follows_focus && crate::window_manager::may_warp_cursor();
+
         // If the target window is already focused, do nothing.
         if let Ok(ihwnd) = WindowsApi::foreground_window()
             && ihwnd == self.hwnd
@@ -1472,13 +1479,21 @@ impl Window {
         }
 
         // Hyprland: a window parked in a special workspace (scratchpad) is not tiled while it is there
-        if crate::hypr::special::is_special(self.hwnd) {
+        if crate::hypr::special::is_special(self.hwnd) || crate::hypr::actions::is_parked(self.hwnd) {
             return Ok(false);
         }
 
         // Aether: never tile a game or a popup - a borderless window covering its whole monitor (a fullscreen game,
         // left exactly as it is), a no-activate window (notification toasts) or Steam's friends/chat toasts
         if crate::hypr::leave_alone(self.hwnd) {
+            return Ok(false);
+        }
+
+        // Aether: games are never tiled. A game often opens with a title bar for a moment before it goes fullscreen;
+        // tiling it then shrinks it, and games like Overwatch save that as "windowed" for every later launch.
+        if let (Ok(class), Ok(path)) = (self.class(), self.path())
+            && crate::hypr::is_game(&class, &path)
+        {
             return Ok(false);
         }
 

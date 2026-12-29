@@ -13,6 +13,7 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
@@ -76,6 +77,8 @@ pub struct Client {
     pub workspace: usize,
     pub floating: bool,
     pub fullscreen: bool,
+    /// the windows of its group (a komorebi stack), itself included; empty when it is not grouped
+    pub group: Vec<i64>,
 }
 
 impl Client {
@@ -175,8 +178,11 @@ impl Model {
                 appearance: AppearanceSlot::from_monitor(monitor),
             });
             for (w_idx, ws) in workspaces.iter().enumerate() {
-                let push = |win: &Value, floating: bool, fullscreen: bool, model: &mut Model| {
+                let push = |win: &Value, floating: bool, fullscreen: bool, group: Vec<i64>, model: &mut Model| {
                     let Some(hwnd) = win["hwnd"].as_i64() else { return };
+                    if model.clients.iter().any(|c| c.hwnd == hwnd) {
+                        return;
+                    }
                     let (l, t, r, b) = rect_of(&win["rect"]);
                     model.clients.push(Client {
                         hwnd,
@@ -188,26 +194,33 @@ impl Model {
                         workspace: w_idx,
                         floating,
                         fullscreen,
+                        group,
                     });
+                };
+                let group_of = |container: &Value| -> Vec<i64> {
+                    let wins = ring(&container["windows"]).0;
+                    if wins.len() > 1 { wins.iter().filter_map(|w| w["hwnd"].as_i64()).collect() } else { Vec::new() }
                 };
                 let (containers, focused_c) = ring(&ws["containers"]);
                 for container in containers {
+                    let group = group_of(container);
                     for win in ring(&container["windows"]).0 {
-                        push(win, false, false, &mut model);
+                        push(win, false, false, group.clone(), &mut model);
                     }
                 }
                 if let Some(monocle) = ws.get("monocle_container").filter(|v| !v.is_null()) {
+                    let group = group_of(monocle);
                     for win in ring(&monocle["windows"]).0 {
-                        push(win, false, true, &mut model);
+                        push(win, false, true, group.clone(), &mut model);
                     }
                 }
                 if let Some(max) = ws.get("maximized_window").filter(|v| !v.is_null()) {
-                    push(max, false, true, &mut model);
+                    push(max, false, true, Vec::new(), &mut model);
                 }
                 let floating = &ws["floating_windows"];
                 let floats: Vec<Value> = floating.as_array().cloned().unwrap_or_else(|| ring(floating).0.to_vec());
                 for win in &floats {
-                    push(win, true, false, &mut model);
+                    push(win, true, false, Vec::new(), &mut model);
                 }
                 // the active window: the focused container's focused window on the focused workspace
                 if m == focused_monitor && w_idx == focused_ws {
@@ -238,8 +251,37 @@ impl Model {
                     workspace: w,
                     floating: true,
                     fullscreen: false,
+                    group: Vec::new(),
                 });
             }
+        }
+        // pinned windows (actions.rs takes them off their workspace): floating on the shown workspace of the monitor
+        // they are on, which is every workspace for a pinned window
+        for hwnd in super::extra::pinned_list() {
+            if model.clients.iter().any(|c| c.hwnd == hwnd as i64) || !crate::windows_api::WindowsApi::is_window(hwnd) {
+                continue;
+            }
+            let Ok(rect) = crate::windows_api::WindowsApi::window_rect(hwnd) else { continue };
+            let (cx, cy) = ((rect.left + rect.right / 2) as i64, (rect.top + rect.bottom / 2) as i64);
+            let m = model
+                .monitors
+                .iter()
+                .position(|x| cx >= x.x && cx < x.x + x.width && cy >= x.y && cy < x.y + x.height)
+                .unwrap_or(model.focused_monitor);
+            let Some(w) = model.monitors.get(m).map(|x| x.focused_workspace) else { continue };
+            let exe = crate::Window::from(hwnd).exe().unwrap_or_default();
+            model.clients.push(Client {
+                hwnd: hwnd as i64,
+                title: crate::windows_api::WindowsApi::window_text_w(hwnd).unwrap_or_default(),
+                class: class_of(&exe),
+                at: (rect.left as i64, rect.top as i64),
+                size: (rect.right as i64, rect.bottom as i64),
+                monitor: m,
+                workspace: w,
+                floating: true,
+                fullscreen: false,
+                group: Vec::new(),
+            });
         }
         // a focused floating window wins (komorebi keeps tiled focus separately)
         if let Ok(foreground) = crate::windows_api::WindowsApi::foreground_window()
@@ -266,10 +308,10 @@ impl Model {
         self.monitors
             .get(monitor)
             .and_then(|m| m.workspace_names.get(workspace).cloned().flatten())
-            .unwrap_or_else(|| workspace_id(monitor, workspace).to_string())
+            .unwrap_or_else(|| (workspace + 1).to_string())
     }
 
-    fn client(&self, hwnd: i64) -> Option<&Client> {
+    pub fn client(&self, hwnd: i64) -> Option<&Client> {
         self.clients.iter().find(|c| c.hwnd == hwnd)
     }
 
@@ -310,7 +352,7 @@ impl Model {
             "size": [c.size.0, c.size.1],
             "workspace": self.ws_ref(c.monitor, c.workspace),
             "floating": c.floating,
-            "pseudo": false,
+            "pseudo": super::actions::is_pseudo(c.hwnd as isize),
             "monitor": c.monitor,
             "class": c.class,
             "title": c.title,
@@ -318,12 +360,12 @@ impl Model {
             "initialTitle": c.title,
             "pid": pid,
             "xwayland": false,
-            "pinned": false,
+            "pinned": super::extra::is_pinned(c.hwnd as isize),
             "fullscreen": if c.fullscreen { 1 } else { 0 },
             "fullscreenClient": if c.fullscreen { 1 } else { 0 },
-            "grouped": [],
-            "tags": [],
-            "swallowing": "0x0",
+            "grouped": c.group.iter().map(|h| format!("0x{h:x}")).collect::<Vec<_>>(),
+            "tags": super::extra::tags(c.hwnd as isize),
+            "swallowing": super::actions::swallowing(c.hwnd as isize).map_or_else(|| "0x0".to_string(), |p| format!("0x{p:x}")),
             "focusHistoryID": if Some(c.hwnd) == self.active { 0 } else { 1 },
             "inhibitingIdle": false,
             "xdgTag": "",
@@ -353,7 +395,22 @@ impl Model {
     }
 
     pub fn workspaces_json(&self) -> Value {
-        Value::Array(self.live_workspaces().into_iter().map(|(m, w)| self.workspace_json(m, w)).collect())
+        let mut list: Vec<Value> = self.live_workspaces().into_iter().map(|(m, w)| self.workspace_json(m, w)).collect();
+        // special workspaces with windows, like Hyprland (negative ids)
+        for (id, name, windows, m) in super::special::workspaces() {
+            list.push(json!({
+                "id": id,
+                "name": name,
+                "monitor": self.monitors.get(m).map(|x| x.name.clone()).unwrap_or_default(),
+                "monitorID": m,
+                "windows": windows,
+                "hasfullscreen": false,
+                "lastwindow": "0x0",
+                "lastwindowtitle": "",
+                "ispersistent": false
+            }));
+        }
+        Value::Array(list)
     }
 
     pub fn monitors_json(&self) -> Value {
@@ -381,7 +438,7 @@ impl Model {
                         "height": mon.height,
                         "physicalWidth": 0,
                         "physicalHeight": 0,
-                        "refreshRate": 60.0,
+                        "refreshRate": super::monitors::refresh_rate(&mon.name) as f64,
                         "x": mon.x,
                         "y": mon.y,
                         "activeWorkspace": self.ws_ref(m, mon.focused_workspace),
@@ -389,7 +446,7 @@ impl Model {
                         "aetherAppearance": mon.appearance.as_ref().map(|a| json!({
                             "version": 1, "deviceId": a.device_id, "slot": a.slot
                         })),
-                        "specialWorkspace": { "id": 0, "name": "" },
+                        "specialWorkspace": super::special::shown_on(m).map_or_else(|| json!({ "id": 0, "name": "" }), |(id, name)| json!({ "id": id, "name": name })),
                         "reserved": mon.reserved,
                         "scale": 1.0,
                         "transform": 0,
@@ -405,7 +462,7 @@ impl Model {
                         "disabled": false,
                         "currentFormat": "XRGB8888",
                         "mirrorOf": "none",
-                        "availableModes": [format!("{}x{}@60.00Hz", mon.width, mon.height)]
+                        "availableModes": super::monitors::mode_strings(&mon.name)
                     })
                 })
                 .collect(),
@@ -428,12 +485,35 @@ impl Model {
 /// the Hyprland events between two models (what changed), in Hyprland's order
 pub fn events_between(old: &Model, new: &Model) -> Vec<String> {
     let mut out = Vec::new();
+    // monitors plugged in / out (the first model has none: no events for what was there at start)
+    if !old.monitors.is_empty() {
+        for (m, mon) in new.monitors.iter().enumerate() {
+            if !old.monitors.iter().any(|o| o.name == mon.name) {
+                out.push(format!("monitoradded>>{}", mon.name));
+                out.push(format!("monitoraddedv2>>{},{},{}", m, mon.name, mon.description));
+            }
+        }
+        for (m, mon) in old.monitors.iter().enumerate() {
+            if !new.monitors.iter().any(|n| n.name == mon.name) {
+                out.push(format!("monitorremoved>>{}", mon.name));
+                out.push(format!("monitorremovedv2>>{},{},{}", m, mon.name, mon.description));
+            }
+        }
+    }
     let old_live: Vec<(usize, usize)> = old.live_workspaces();
     let new_live: Vec<(usize, usize)> = new.live_workspaces();
     for &(m, w) in &new_live {
         if !old_live.contains(&(m, w)) {
             out.push(format!("createworkspace>>{}", new.ws_name(m, w)));
             out.push(format!("createworkspacev2>>{},{}", workspace_id(m, w), new.ws_name(m, w)));
+        }
+    }
+    // renamed workspaces (renameworkspace, a workspace rule's name)
+    for (m, mon) in new.monitors.iter().enumerate() {
+        for w in 0..mon.workspace_names.len() {
+            if old.monitors.get(m).is_some_and(|o| w < o.workspace_names.len()) && old.ws_name(m, w) != new.ws_name(m, w) {
+                out.push(format!("renameworkspace>>{},{}", workspace_id(m, w), new.ws_name(m, w)));
+            }
         }
     }
     // windows that appeared / moved / changed
@@ -451,6 +531,14 @@ pub fn events_between(old: &Model, new: &Model) -> Vec<String> {
                 }
                 if o.floating != c.floating {
                     out.push(format!("changefloatingmode>>{},{}", c.bare(), u8::from(c.floating)));
+                }
+                // joining / leaving a group that exists before and after (a group made or dissolved is togglegroup)
+                let still_grouped = |group: &[i64]| group.iter().any(|h| *h != c.hwnd && new.client(*h).is_some_and(|x| !x.group.is_empty()));
+                let was_grouped = |group: &[i64]| group.iter().any(|h| *h != c.hwnd && old.client(*h).is_some_and(|x| !x.group.is_empty()));
+                if o.group.is_empty() && !c.group.is_empty() && was_grouped(&c.group) {
+                    out.push(format!("moveintogroup>>{}", c.bare()));
+                } else if !o.group.is_empty() && c.group.is_empty() && still_grouped(&o.group) {
+                    out.push(format!("moveoutofgroup>>{}", c.bare()));
                 }
             }
         }
@@ -528,20 +616,16 @@ pub fn events_between(old: &Model, new: &Model) -> Vec<String> {
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static LAST: LazyLock<Mutex<Option<Model>>> = LazyLock::new(|| Mutex::new(None));
+/// windows that left their workspace minimized (minimized>>addr,0 when they come back)
+/// the workspace shown before the current one (hl.get_last_workspace)
+static LAST_WORKSPACE: LazyLock<Mutex<Option<i64>>> = LazyLock::new(|| Mutex::new(None));
+static MINIMIZED: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 static WM: LazyLock<Mutex<Option<Arc<Mutex<WindowManager>>>>> = LazyLock::new(|| Mutex::new(None));
-/// event-socket clients (pipe handles as isize: HANDLE is not Send)
-static LISTENERS: Mutex<Vec<Arc<EventListener>>> = Mutex::new(Vec::new());
-// Preserve the existing one-writer delivery while keeping listener admission
-// independent of pipe backpressure. This is not a queued publication lane.
-static EVENT_DELIVERY: Mutex<()> = Mutex::new(());
-
-struct EventListener(isize);
-
-impl Drop for EventListener {
-    fn drop(&mut self) {
-        close(self.0);
-    }
-}
+/// event-socket clients: each has its own writer thread (see on_event_client), so a listener that stops reading
+/// never blocks the WM, which sends events while it holds its own lock
+type Listener = (usize, std::sync::mpsc::SyncSender<Arc<String>>);
+static LISTENERS: LazyLock<Mutex<Vec<Listener>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static NEXT_LISTENER: AtomicUsize = AtomicUsize::new(1);
 
 /// `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE` with forward slashes (sets both for children)
 pub fn socket_dir() -> String {
@@ -683,32 +767,36 @@ fn on_request_client(raw: isize) {
 
 fn on_event_client(raw: isize) {
     tracing::info!("hypr ipc: event listener connected");
-    LISTENERS.lock().push(Arc::new(EventListener(raw)));
+    // up to 4096 batches waiting: a client further behind than that is dropped (Hyprland drops slow clients too)
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<String>>(4096);
+    let id = NEXT_LISTENER.fetch_add(1, Ordering::SeqCst);
+    LISTENERS.lock().push((id, tx));
+    std::thread::spawn(move || {
+        while let Ok(text) = rx.recv() {
+            if !write_all(HANDLE(raw as _), text.as_bytes()) {
+                break;
+            }
+        }
+        close(raw);
+        // forget the client when its writer ends, not at the next broadcast: one that leaves while the desktop is
+        // idle used to keep its sender (and the layer poll waking for it) until some unrelated event arrived
+        LISTENERS.lock().retain(|(i, _)| *i != id);
+    });
+}
+
+/// events from elsewhere (extra.rs: pin, kill)
+pub fn broadcast_events(lines: &[String]) {
+    broadcast(lines);
 }
 
 fn broadcast(lines: &[String]) {
     if lines.is_empty() {
         return;
     }
-    let text = encode_events(lines);
-    let delivery = EVENT_DELIVERY.lock();
-    deliver_events(&text, &delivery);
-}
-
-fn encode_events(lines: &[String]) -> String {
-    lines.iter().map(|line| format!("{line}\n")).collect()
-}
-
-fn deliver_events(text: &str, _delivery: &parking_lot::MutexGuard<'_, ()>) {
-    let listeners = LISTENERS.lock().clone();
-    for listener in listeners {
-        if !write_all(HANDLE(listener.0 as _), text.as_bytes()) {
-            LISTENERS
-                .lock()
-                .retain(|live| !Arc::ptr_eq(live, &listener));
-            // `listener` retains the exact handle until after registry unlock.
-        }
-    }
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let text = Arc::new(text);
+    // a full queue or a writer that ended (client gone) drops the client; dropping its sender ends its thread
+    LISTENERS.lock().retain(|(_, tx)| tx.try_send(text.clone()).is_ok());
 }
 
 /// a submap change (binds.rs) as Hyprland's `submap>>name`
@@ -718,10 +806,33 @@ pub fn aether_event(message: &str) {
 }
 
 pub fn submap_changed(name: Option<&str>) {
-    broadcast(&[format!("submap>>{}", name.unwrap_or(""))]);
+    // the same spelling `hyprctl submap` answers with, so a shell comparing the query and the event agrees
+    broadcast(&[format!("submap>>{}", name.unwrap_or("default"))]);
 }
 
-fn current_model() -> Model {
+/// the live state a Lua bind function reads with hl.get_* (prelude.lua loads it from $AETHER_HL_STATE)
+pub fn lua_state_json() -> Value {
+    let m = current_model();
+    let parse = |s: String| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null);
+    let last_window = super::extra::PREVIOUS.load(Ordering::SeqCst) as i64;
+    let last_ws = LAST_WORKSPACE.lock().unwrap_or(0);
+    let p = crate::windows_api::WindowsApi::cursor_pos().unwrap_or_default();
+    json!({
+        "clients": m.clients_json(),
+        "workspaces": m.workspaces_json(),
+        "monitors": m.monitors_json(),
+        "activewindow": m.active_window_json(),
+        "lastwindow": m.client(last_window).map(|c| m.client_json(c)).unwrap_or(Value::Null),
+        "activeworkspace": m.active_workspace_json(),
+        "lastworkspace": m.workspaces_json().as_array().and_then(|a| a.iter().find(|w| w["id"].as_i64() == Some(last_ws)).cloned()).unwrap_or(Value::Null),
+        "cursor": { "x": p.x, "y": p.y },
+        "submap": super::binds::current_submap().unwrap_or_default(),
+        "layers": parse(super::requests::layers(&m, true)),
+        "devices": parse(super::requests::devices(true)),
+    })
+}
+
+pub fn current_model() -> Model {
     let wm = WM.lock().clone();
     match wm {
         Some(wm) => {
@@ -739,19 +850,35 @@ pub fn on_state(state: &State) {
     }
     let model = Model::from_wm_state(state);
     let mut last = LAST.lock();
-    observe_model(last.as_ref(), &model);
-    let events = last.as_ref().map(|old| events_between(old, &model)).unwrap_or_default();
+    let mut events = last.as_ref().map(|old| events_between(old, &model)).unwrap_or_default();
+    events.extend(observe_model(last.as_ref(), &model));
     *last = Some(model);
-    drop(last);
+    // Queue while the transition still owns LAST. Only listener threads write to pipes.
     broadcast(&events);
 }
 
-fn observe_model(old: Option<&Model>, model: &Model) {
+fn observe_model(old: Option<&Model>, model: &Model) -> Vec<String> {
     if let Some(old) = old {
         for client in &model.clients {
             if !old.clients.iter().any(|c| c.hwnd == client.hwnd) {
                 super::rules::window_opened(client.hwnd as isize);
                 super::looks::window_opened(client.hwnd as isize);
+                super::actions::window_opened(client.hwnd as isize, &model.clients);
+            }
+        }
+    }
+    // a window that left because it was minimized: Hyprland's minimized>>addr,1 (komorebi drops minimized windows)
+    let mut extra_events = Vec::new();
+    if let Some(old) = old {
+        for c in &old.clients {
+            if model.client(c.hwnd).is_none() && crate::windows_api::WindowsApi::is_iconic(c.hwnd as isize) {
+                MINIMIZED.lock().insert(c.hwnd);
+                extra_events.push(format!("minimized>>{},1", c.bare()));
+            }
+        }
+        for c in &model.clients {
+            if old.client(c.hwnd).is_none() && MINIMIZED.lock().remove(&c.hwnd) {
+                extra_events.push(format!("minimized>>{},0", c.bare()));
             }
         }
     }
@@ -761,42 +888,24 @@ fn observe_model(old: Option<&Model>, model: &Model) {
         super::rules::workspace_shown(workspace_id(m, w), empty);
         super::special::canvas_workspace_shown(m, w);
     }
+    if let Some(old) = old
+        && old.active != model.active
+        && let Some(prev) = old.active
+    {
+        super::extra::PREVIOUS.store(prev as isize, Ordering::SeqCst);
+    }
+    if let Some(old) = old
+        && let (Some(a), Some(b)) = (old.monitors.get(old.focused_monitor), model.monitors.get(model.focused_monitor))
+        && (old.focused_monitor, a.focused_workspace) != (model.focused_monitor, b.focused_workspace)
+    {
+        *LAST_WORKSPACE.lock() = Some(workspace_id(old.focused_monitor, a.focused_workspace));
+    }
+    extra_events
 }
 
-// Other state publishers already keep WM from capture through broadcast.
-// Canvas drops WM before writing, so it must reserve the same writer at
-// commit, or a later WM turn can overtake it (or an old snapshot can replay).
 pub(super) fn announce_canvas(wm: &Mutex<WindowManager>) {
-    loop {
-        let manager = wm.lock();
-        if !STARTED.load(Ordering::SeqCst) {
-            return;
-        }
-        let model = Model::from_wm_state(&State::from(&*manager));
-        let mut last = LAST.lock();
-        let events = last.as_ref().map(|old| events_between(old, &model)).unwrap_or_default();
-        let delivery = if events.is_empty() {
-            None
-        } else if let Some(delivery) = EVENT_DELIVERY.try_lock() {
-            Some(delivery)
-        } else {
-            // Never wait for the writer with WM or LAST held. This projection
-            // was not admitted: neither hooks nor LAST advance on this attempt.
-            drop(last);
-            drop(manager);
-            drop(EVENT_DELIVERY.lock());
-            continue;
-        };
-
-        observe_model(last.as_ref(), &model);
-        *last = Some(model);
-        drop(last);
-        drop(manager);
-        if let Some(delivery) = delivery {
-            deliver_events(&encode_events(&events), &delivery);
-        }
-        return;
-    }
+    let manager = wm.lock();
+    on_state(&State::from(&*manager));
 }
 
 pub fn start(wm: Arc<Mutex<WindowManager>>) {
@@ -831,6 +940,38 @@ pub(super) fn start_with_reader(wm: Arc<Mutex<WindowManager>>, start_reader: imp
     for alias in runtime_aliases(&dir) {
         listen(&alias);
     }
+    super::extra::watch_urgent();
+    // layer surfaces (topmost windows nothing tiles) have no komorebi event: look once a second while someone listens
+    std::thread::spawn(|| {
+        let mut known: Vec<(isize, String)> = Vec::new();
+        let mut first = true;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if LISTENERS.lock().is_empty() {
+                known.clear();
+                continue;
+            }
+            let now = super::requests::layer_set(&current_model());
+            let mut events = Vec::new();
+            for (h, ns) in &now {
+                if !known.iter().any(|(k, _)| k == h) {
+                    events.push(format!("openlayer>>{ns}"));
+                }
+            }
+            for (h, ns) in &known {
+                if !now.iter().any(|(k, _)| k == h) {
+                    events.push(format!("closelayer>>{ns}"));
+                }
+            }
+            // the first look only learns what is there already (a count comparison reported layers that had been
+            // open for a while whenever a new one appeared)
+            if !first {
+                broadcast(&events);
+            }
+            first = false;
+            known = now;
+        }
+    });
 }
 
 // ------------------------------------------------------------------------------------------- requests
@@ -877,7 +1018,12 @@ pub fn handle_request(request: &str) -> String {
             out(m.active_workspace_json(), format!("workspace ID {} ({})\n", workspace_id(m.focused_monitor, w), m.ws_name(m.focused_monitor, w)))
         }
         "dispatch" => {
-            let (dispatcher, arg) = args.split_once(' ').map_or((args, ""), |(d, a)| (d, a.trim()));
+            // Lua shells send `hl.dsp.focus({ workspace = 2 })`; the classic form is `workspace 2`
+            let lua = args.starts_with("hl.").then(|| super::lua::translate_call(args));
+            let (dispatcher, arg) = match &lua {
+                Some((d, a)) => (d.as_str(), a.as_str()),
+                None => args.split_once(' ').map_or((args, ""), |(d, a)| (d, a.trim())),
+            };
             // Keep multi-message actions (e.g. resize delta then axis) together across
             // clients, without holding the registry while dispatch acquires the WM.
             static DISPATCH: Mutex<()> = Mutex::new(());
@@ -885,7 +1031,9 @@ pub fn handle_request(request: &str) -> String {
             let manager = WM.lock().clone();
             match manager {
                 Some(wm) => {
+                    super::binds::INVALID_DISPATCHER.with(|c| c.set(false));
                     match run_dispatch(&wm, dispatcher, arg) {
+                        Ok(()) if super::binds::INVALID_DISPATCHER.with(|c| c.replace(false)) => "Invalid dispatcher".into(),
                         Ok(()) => "ok".into(),
                         Err(error) => format!("error: {error}"),
                     }
@@ -895,7 +1043,7 @@ pub fn handle_request(request: &str) -> String {
         }
         "getoption" => {
             match super::accepted_option(args) {
-                Some(v) => out(json!({ "option": args, "str": v, "int": v.trim().parse::<i64>().unwrap_or(0), "float": v.trim().parse::<f64>().unwrap_or(0.0), "set": true }), format!("str: {v}\nset: true\n")),
+                Some(v) => out(json!({ "option": args, "str": v, "int": v.trim().parse::<f64>().map(|f| f as i64).unwrap_or(0), "float": v.trim().parse::<f64>().unwrap_or(0.0), "set": true }), format!("str: {v}\nset: true\n")),
                 None => out(json!({ "option": args, "set": false }), "no such option\n".into()),
             }
         }
@@ -922,8 +1070,8 @@ pub fn handle_request(request: &str) -> String {
             out(Value::Array(list), format!("{} binds\n", binds.len()))
         }
         "version" => out(
-            json!({ "branch": "aether", "commit": "komorebi-fork", "version": "0.50.0", "dirty": false, "commit_message": "Hyprland on Windows (Aether)", "commit_date": "", "tag": "v0.50.0", "commits": "0", "buildAquamarine": "", "flags": [] }),
-            "AetherWM (Aether's window manager, based on komorebi) - Hyprland IPC v0.50 compatible\n".into(),
+            json!({ "branch": "aether", "commit": "komorebi-fork", "version": "0.57.0", "dirty": false, "commit_message": "Hyprland on Windows (Aether)", "commit_date": "", "tag": "v0.57.0", "commits": "0", "buildAquamarine": "", "flags": [] }),
+            "AetherWM (Aether's window manager, based on komorebi) - Hyprland IPC v0.57 compatible\n".into(),
         ),
         "reload" => {
             let manager = WM.lock().clone();
@@ -950,10 +1098,56 @@ pub fn handle_request(request: &str) -> String {
                 None => "no window manager".into(),
             }
         }
-        "descriptions" => out(json!([]), String::new()),
-        "layers" => out(json!({}), String::new()),
-        "devices" => out(json!({ "mice": [], "keyboards": [], "tablets": [], "touch": [], "switches": [] }), String::new()),
-        "workspacerules" | "globalshortcuts" | "animations" | "configerrors" => out(json!([]), String::new()),
+        // Hyprland 0.55+: `hyprctl eval "hl.config({ general = { gaps_in = 4 } })"`, any Lua the config could hold
+        "eval" => eval_lua(args),
+        "locked" => out(json!({ "locked": false }), "false".into()),
+        "status" => out(json!({ "status": "ok" }), "ok".into()),
+        "reloadshaders" | "setcursor" => "ok".into(),
+        "kill" => super::extra::kill_mode(),
+        "notify" => super::extra::notify(args),
+        "dismissnotify" => super::extra::dismiss(args),
+        "seterror" => super::extra::set_error(args),
+        "switchxkblayout" => super::extra::switch_layout(args.split_whitespace().last().unwrap_or("next")),
+        "getprop" => {
+            let (selector, prop) = args.split_once(' ').map_or((args, ""), |(s, p)| (s, p.trim()));
+            let m = model();
+            match find_client_in(&m, selector) {
+                Some(c) => {
+                    let v = m.client_json(&c);
+                    let value = match prop {
+                        "pin" | "pinned" => v["pinned"].clone(),
+                        "fullscreen" => v["fullscreen"].clone(),
+                        p => super::actions::prop(c.hwnd as isize, p)
+                            .map(|s| s.trim().parse::<f64>().map_or_else(|_| json!(s), |f| json!(f)))
+                            .or_else(|| v.get(p).cloned())
+                            .or_else(|| default_prop(c.hwnd as isize, p))
+                            .unwrap_or(Value::Null),
+                    };
+                    if value.is_null() { format!("prop not found: {prop}") } else { out(json!({ prop: value }), value.to_string().trim_matches('"').to_string()) }
+                }
+                None => "window not found".into(),
+            }
+        }
+        "decorations" => {
+            let found = find_client_in(&model(), args).is_some();
+            super::requests::decorations(&super::accepted_config(), found, json)
+        }
+        "layouts" => out(json!(["dwindle", "master", "scrolling", "columns", "rows", "grid"]), "dwindle\nmaster\nscrolling\ncolumns\nrows\ngrid\n".into()),
+        "plugin" => "no plugins loaded".into(),
+        // night light: hyprsunset's IPC (SekaiPop drives it through hyprctl); the WM tints the monitors itself
+        "hyprsunset" => super::sunset::request(args),
+        "rollinglog" => super::requests::rolling_log(args),
+        "systeminfo" => format!("AetherWM {} on Windows\n", env!("CARGO_PKG_VERSION")),
+        "output" => "outputs are your real monitors on Windows (no headless outputs)".into(),
+        "repl" => "repl needs a terminal: use hyprctl eval \"...\"".into(),
+        "descriptions" => super::requests::descriptions(&super::accepted_config(), json),
+        "layers" => super::requests::layers(&model(), json),
+        "devices" => super::requests::devices(json),
+        "workspacerules" => super::requests::workspace_rules(&super::accepted_config(), json),
+        "animations" => super::requests::animations(&super::accepted_config(), json),
+        "configerrors" => super::requests::config_errors(&super::accepted_config(), json),
+        // global shortcuts are registered through the XDG portal on Linux; Windows apps register their own hotkeys
+        "globalshortcuts" => out(json!([]), String::new()),
         "splash" => "Hyprland on Windows".into(),
         "cursorpos" => {
             let p = crate::windows_api::WindowsApi::cursor_pos().unwrap_or_default();
@@ -1015,12 +1209,296 @@ pub fn run_dispatch(wm: &Arc<Mutex<WindowManager>>, dispatcher: &str, arg: &str)
     if dispatcher == "workspace" && let Some(panel) = arg.strip_prefix("panel:") {
         return run_panel_workspace(wm, panel);
     }
+    if dispatcher == "reloadconfig" {
+        return super::reload(wm);
+    }
     if let Some(message) = cross_monitor_workspace_message(dispatcher, arg) {
-        let _ = crate::process_command::run_command(wm, message);
+        crate::process_command::run_command(wm, message)?;
     } else {
         super::binds::run(wm, dispatcher, arg);
     }
     Ok(())
+}
+
+/// `hyprctl eval <lua>`: run it through hyprlua like a config file, apply what it set, run what it dispatched
+fn eval_lua(code: &str) -> String {
+    let code = code.trim().trim_matches('\'');
+    if code.is_empty() {
+        return "eval needs Lua code".into();
+    }
+    let path = std::env::temp_dir().join(format!("aetherwm-eval-{}.lua", nanoid::nanoid!()));
+    if let Err(error) = std::fs::write(&path, code) {
+        return format!("eval: {error}");
+    }
+    let mut conf = super::conf::HyprConf::default();
+    super::lua::merge(&path, &mut conf);
+    let _ = std::fs::remove_file(&path);
+    let Some(wm) = WM.lock().clone() else { return "no window manager".into() };
+    if let Err(error) = super::apply_fragment(&wm, &conf) {
+        return format!("error: {error}");
+    }
+    for cmd in &conf.exec {
+        super::binds::exec(cmd);
+    }
+    for call in &conf.dispatches {
+        let (d, a) = super::lua::translate_call(call);
+        if let Err(error) = run_dispatch(&wm, &d, &a) {
+            return format!("error: {error}");
+        }
+    }
+    "ok".into()
+}
+
+/// Hyprland's window selectors: `class:re`, `title:re`, `initialclass:`, `initialtitle:`, `address:0x..`, `pid:N`,
+/// `tag:name`, `activewindow`, `floating`, `tiled`; a bare word is a class regex
+pub fn find_client_in(m: &Model, selector: &str) -> Option<Client> {
+    let selector = selector.trim();
+    let (kind, value) = selector.split_once(':').unwrap_or(("class", selector));
+    let re = |v: &str| regex::RegexBuilder::new(v).case_insensitive(true).build().ok();
+    let found = match kind {
+        "activewindow" | "" if value.is_empty() || selector == "activewindow" => m.active.and_then(|h| m.client(h)),
+        "address" => {
+            let h = i64::from_str_radix(value.trim_start_matches("0x"), 16).ok()?;
+            m.client(h)
+        }
+        "pid" => {
+            let pid: u32 = value.parse().ok()?;
+            m.clients.iter().find(|c| crate::windows_api::WindowsApi::window_thread_process_id(c.hwnd as isize).0 == pid)
+        }
+        "title" | "initialtitle" => {
+            let r = re(value)?;
+            m.clients.iter().find(|c| r.is_match(&c.title))
+        }
+        "tag" => m.clients.iter().find(|c| super::extra::tags(c.hwnd as isize).iter().any(|t| t == value)),
+        "floating" => m.clients.iter().find(|c| c.floating),
+        "tiled" => m.clients.iter().find(|c| !c.floating),
+        _ => {
+            let r = re(value)?;
+            m.clients.iter().find(|c| r.is_match(&c.class))
+        }
+    };
+    let found = match (selector, found) {
+        ("activewindow", _) => m.active.and_then(|h| m.client(h)),
+        ("floating", _) => m.clients.iter().find(|c| c.floating),
+        ("tiled", _) => m.clients.iter().find(|c| !c.floating),
+        (_, f) => f,
+    };
+    found.cloned()
+}
+
+pub fn find_client(selector: &str) -> Option<Client> {
+    find_client_in(&current_model(), selector)
+}
+
+/// focus a window wherever it is: its monitor and workspace first, then the window
+pub fn focus_client(wm: &Arc<Mutex<WindowManager>>, c: &Client) {
+    let m = current_model();
+    let shown = m.monitors.get(c.monitor).is_some_and(|x| x.focused_workspace == c.workspace) && m.focused_monitor == c.monitor;
+    if !shown {
+        let _ = crate::process_command::run_command(wm, crate::core::SocketMessage::FocusMonitorWorkspaceNumber(c.monitor, c.workspace));
+    }
+    let _ = crate::Window::from(c.hwnd as isize).focus(false);
+}
+
+/// a dispatcher's `,address:0x..` / `,class:..` tail (closewindow, movewindowpixel...) -> the window, or the active one
+fn target(selector: &str) -> isize {
+    if selector.trim().is_empty() {
+        return 0;
+    }
+    find_client(selector).map_or(-1, |c| c.hwnd as isize)
+}
+
+/// the dispatchers extra_dispatch runs itself (focusmonitor only by name; the config test asks this)
+#[cfg(test)]
+pub fn extra_handles(dispatcher: &str) -> bool {
+    matches!(
+        dispatcher,
+        "focuswindow" | "focusurgentorlast" | "focuscurrentorlast" | "forcekillactive" | "signal" | "signalwindow"
+            | "centerwindow" | "bringactivetotop" | "alterzorder" | "moveactive" | "movewindowpixel"
+            | "resizewindowpixel" | "movecursortocorner" | "movecursor" | "dpms" | "tagwindow" | "sendshortcut"
+            | "global" | "event" | "renameworkspace" | "focusworkspaceoncurrentmonitor" | "swapactiveworkspaces"
+            | "moveworkspacetomonitor" | "removeworkspace" | "togglegroup" | "moveintogroup" | "moveoutofgroup" | "movewindoworgroup"
+            | "changegroupactive" | "movegroupwindow" | "lockgroups" | "lockactivegroup"
+    )
+}
+
+/// Hyprland dispatchers that are not about tiling (extra.rs) or need the window list; true = handled
+pub fn extra_dispatch(wm: &Arc<Mutex<WindowManager>>, dispatcher: &str, arg: &str) -> bool {
+    use crate::core::CycleDirection;
+    use crate::core::SocketMessage;
+    let arg = arg.trim();
+    let run = |message: SocketMessage| {
+        let _ = crate::process_command::run_command(wm, message);
+    };
+    let (main, tail) = arg.split_once(',').map_or((arg, ""), |(a, b)| (a.trim(), b.trim()));
+    match dispatcher {
+        "focuswindow" => {
+            if let Some(c) = find_client(arg) {
+                focus_client(wm, &c);
+            }
+        }
+        "focusurgentorlast" | "focuscurrentorlast" => {
+            let urgent = if dispatcher == "focusurgentorlast" { super::extra::URGENT.swap(0, Ordering::SeqCst) } else { 0 };
+            if urgent != 0
+                && let Some(c) = current_model().clients.iter().find(|c| c.hwnd as isize == urgent).cloned()
+            {
+                focus_client(wm, &c);
+                return true;
+            }
+            let prev = super::extra::PREVIOUS.load(Ordering::SeqCst);
+            if let Some(c) = current_model().clients.iter().find(|c| c.hwnd as isize == prev).cloned() {
+                focus_client(wm, &c);
+            }
+        }
+        "closewindow" | "killwindow" if !arg.is_empty() && arg != "activewindow" => {
+            if let Some(c) = find_client(arg) {
+                if dispatcher == "killwindow" { super::extra::terminate(c.hwnd as isize) } else { super::extra::close(c.hwnd as isize) }
+            }
+        }
+        "forcekillactive" => super::extra::terminate(crate::windows_api::WindowsApi::foreground_window().unwrap_or(0)),
+        "signal" => super::extra::signal(0, arg),
+        "signalwindow" => {
+            let t = target(main);
+            if t >= 0 {
+                super::extra::signal(t, tail);
+            }
+        }
+        "centerwindow" => super::extra::center(0),
+        "bringactivetotop" => super::extra::zorder(0, true),
+        "alterzorder" => {
+            let t = target(tail);
+            if t >= 0 {
+                super::extra::zorder(t, main != "bottom");
+            }
+        }
+        "moveactive" => super::extra::move_by(0, arg),
+        "movewindowpixel" | "resizewindowpixel" => {
+            let t = target(tail);
+            if t >= 0 {
+                if dispatcher == "movewindowpixel" { super::extra::move_by(t, main) } else { super::extra::resize_by(t, main) }
+            }
+        }
+        "movecursortocorner" => super::extra::cursor_to_corner(arg),
+        "movecursor" => super::extra::cursor_to(arg),
+        "dpms" => super::extra::dpms(arg),
+        "tagwindow" => {
+            let (tag, sel) = arg.split_once(' ').map_or((arg, ""), |(t, s)| (t, s.trim()));
+            let t = target(sel);
+            if t >= 0 {
+                super::extra::tag(t, tag);
+            }
+        }
+        "sendshortcut" => super::extra::send_shortcut(arg),
+        "global" => aether_event(&format!("global {arg}")),
+        "event" => broadcast(&[format!("custom>>{arg}")]),
+        "renameworkspace" => {
+            let (id, name) = arg.split_once(' ').map_or((arg, ""), |(i, n)| (i, n.trim()));
+            if let Some((m, w)) = id.parse::<i64>().ok().and_then(workspace_of_focused) {
+                run(SocketMessage::WorkspaceName(m, w, if name.is_empty() { (w + 1).to_string() } else { name.to_string() }));
+            }
+        }
+        "focusworkspaceoncurrentmonitor" => { let _ = run_dispatch(wm, "workspace", arg); }
+        "swapactiveworkspaces" => {
+            let mons: Vec<usize> = arg.split_whitespace().filter_map(|s| monitor_index(s)).collect();
+            if let [a, b] = mons[..] {
+                let focused = current_model().focused_monitor;
+                run(SocketMessage::SwapWorkspacesToMonitorNumber(if focused == a { b } else { a }));
+            }
+        }
+        "removeworkspace" => {
+            // the desk menu's "delete this desktop". komorebi can close only the focused, empty, unnamed workspace, so
+            // do it when that is the one asked for and no window sits on it - never switch the view, never drop a window.
+            if let Some((m, w)) = arg.parse::<i64>().ok().and_then(workspace_of_focused) {
+                let model = current_model();
+                let focused_empty = model.focused_monitor == m
+                    && model.monitors.get(m).is_some_and(|mon| mon.focused_workspace == w)
+                    && !model.clients.iter().any(|c| c.monitor == m && c.workspace == w);
+                if focused_empty {
+                    // a named desktop is not closeable as-is: reset the name first, then close it
+                    run(SocketMessage::WorkspaceName(m, w, (w + 1).to_string()));
+                    run(SocketMessage::CloseWorkspace);
+                }
+            }
+        }
+        "moveworkspacetomonitor" => {
+            let (ws, mon) = arg.split_once(' ').map_or((arg, ""), |(w, m)| (w, m.trim()));
+            if let Some(n) = monitor_index(mon) {
+                // komorebi moves the *focused* workspace, so a workspace that is not shown has to be focused first -
+                // but when it already is (the usual case) the focus step only caused a spurious switch event
+                let already = ws.parse::<i64>().ok().and_then(workspace_of_focused).is_some_and(|(m, w)| {
+                    let model = current_model();
+                    model.focused_monitor == m && model.monitors.get(m).is_some_and(|mon| mon.focused_workspace == w)
+                });
+                if !already {
+                    let _ = run_dispatch(wm, "workspace", ws);
+                }
+                run(SocketMessage::MoveWorkspaceToMonitorNumber(n));
+                // the moved workspace is now the one shown on monitor n
+                let model = current_model();
+                if let Some(target) = model.monitors.get(n) {
+                    let w = target.focused_workspace;
+                    let name = model.ws_name(n, w);
+                    broadcast(&[
+                        format!("moveworkspace>>{name},{}", target.name),
+                        format!("moveworkspacev2>>{},{name},{}", workspace_id(n, w), target.name),
+                    ]);
+                }
+            }
+        }
+        "focusmonitor" if arg.parse::<i64>().is_err() && !matches!(arg, "l" | "r" | "u" | "d" | "+1" | "-1") => {
+            if let Some(n) = monitor_index(arg) {
+                run(SocketMessage::FocusMonitorNumber(n));
+            }
+        }
+        "workspaceopt" if arg == "allfloat" => run(SocketMessage::ToggleWorkspaceFloatOverride),
+        // groups are komorebi's stacks (a tabbed container)
+        "togglegroup" => {
+            let stacked = wm.lock().focused_container().map(|c| c.windows().len() > 1).unwrap_or(false);
+            run(if stacked { SocketMessage::UnstackAll } else { SocketMessage::StackAll });
+            broadcast(&[format!("togglegroup>>{},{:x}", u8::from(!stacked), crate::windows_api::WindowsApi::foreground_window().unwrap_or(0))]);
+        }
+        "moveintogroup" | "moveoutofgroup" | "movewindoworgroup" => {
+            if dispatcher == "moveoutofgroup" {
+                run(SocketMessage::UnstackWindow);
+            } else if let Some(d) = super::dispatch::direction_of(arg) {
+                run(SocketMessage::StackWindow(d));
+            }
+            let h = crate::windows_api::WindowsApi::foreground_window().unwrap_or(0);
+            broadcast(&[format!("{}>>{h:x}", if dispatcher == "moveoutofgroup" { "moveoutofgroup" } else { "moveintogroup" })]);
+        }
+        "changegroupactive" => match arg {
+            "b" | "prev" => run(SocketMessage::CycleStack(CycleDirection::Previous)),
+            "f" | "next" | "" => run(SocketMessage::CycleStack(CycleDirection::Next)),
+            n => {
+                if let Ok(i) = n.parse::<usize>() {
+                    run(SocketMessage::FocusStackWindow(i.saturating_sub(1)));
+                }
+            }
+        },
+        "movegroupwindow" => run(SocketMessage::CycleStackIndex(if arg == "b" { CycleDirection::Previous } else { CycleDirection::Next })),
+        "lockgroups" | "lockactivegroup" => broadcast(&[format!("lockgroups>>{}", u8::from(arg != "unlock"))]),
+        // nothing to do on Windows (no pseudotiling, swallowing, idle inhibitors or per-window props yet)
+        _ => return false,
+    }
+    true
+}
+
+/// a monitor by number or name (DISPLAY1, its description)
+fn monitor_index(s: &str) -> Option<usize> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<usize>() {
+        return Some(n);
+    }
+    current_model().monitors.iter().position(|m| m.name.eq_ignore_ascii_case(s) || m.description.eq_ignore_ascii_case(s))
+}
+
+/// workspace ids 1-10 are on the focused monitor, 11+ name one
+fn workspace_of_focused(id: i64) -> Option<(usize, usize)> {
+    if id > IDS_PER_MONITOR as i64 {
+        return workspace_of(id);
+    }
+    let m = current_model().focused_monitor;
+    (id >= 1).then(|| (m, (id - 1) as usize))
 }
 
 #[cfg(test)]
@@ -1083,7 +1561,7 @@ mod tests {
         // focused container 1 on the focused workspace (unless a client of ours is in the foreground)
         assert!(m.active == Some(255) || m.clients.iter().any(|c| Some(c.hwnd) == m.active));
         assert_eq!(m.ws_name(0, 1), "web");
-        assert_eq!(m.ws_name(1, 1), "12");
+        assert_eq!(m.ws_name(1, 1), "2");
         // live: focused ones + ones with windows
         assert_eq!(m.live_workspaces(), vec![(0, 0), (1, 0), (1, 1)]);
         let ws = m.workspaces_json();
@@ -1130,11 +1608,11 @@ mod tests {
             json!({ "windows": {"focused": 0, "elements": [ {"hwnd": 400, "title": "New", "exe": "wt.exe", "rect": {"left": 0, "top": 0, "right": 5, "bottom": 5}} ]} }));
         let new = Model::from_state(&s);
         let e = events_between(&old, &new);
-        assert!(e.contains(&"openwindow>>190,11,wt,New".to_string()), "{e:?}");
+        assert!(e.contains(&"openwindow>>190,1,wt,New".to_string()), "{e:?}");
         assert!(e.contains(&"closewindow>>ff".to_string()), "{e:?}");
         assert!(e.contains(&"windowtitlev2>>64,Discord - #general".to_string()), "{e:?}");
-        assert!(e.contains(&"workspace>>11".to_string()), "{e:?}");
-        assert!(e.contains(&"workspacev2>>11,11".to_string()), "{e:?}");
+        assert!(e.contains(&"workspace>>1".to_string()), "{e:?}");
+        assert!(e.contains(&"workspacev2>>11,1".to_string()), "{e:?}");
         assert!(events_between(&new, &new).is_empty());
     }
 
@@ -1145,5 +1623,57 @@ mod tests {
         assert!(handle_request("[[BATCH]]splash;splash").contains("\n\n"));
         assert!(handle_request("nonsense").starts_with("unknown request"));
         assert_eq!(handle_request("j/clients"), "[]");
+    }
+}
+
+/// `getprop` for a property no rule or setprop changed: what the window has anyway, as Hyprland answers
+fn default_prop(h: isize, p: &str) -> Option<Value> {
+    let opt = super::accepted_option;
+    let num = |k: &str, d: f64| json!(opt(k).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(d));
+    Some(match p {
+        "opacity" | "alpha" | "alphaoverride" | "opacity_override" => json!(super::actions::current_alpha(h)),
+        "opacity_inactive" | "alpha_inactive" | "alphainactive" => num("decoration:inactive_opacity", 1.0),
+        "opacity_fullscreen" | "alpha_fullscreen" | "alphafullscreen" => num("decoration:fullscreen_opacity", 1.0),
+        "rounding" => num("decoration:rounding", 0.0),
+        "rounding_power" | "roundingpower" => num("decoration:rounding_power", 2.0),
+        "border_size" | "bordersize" => num("general:border_size", 1.0),
+        "scroll_mouse" | "scrollmouse" => num("input:scroll_factor", 1.0),
+        "scroll_touchpad" | "scrolltouchpad" => num("input:touchpad:scroll_factor", 1.0),
+        "no_anim" | "noanim" | "no_blur" | "noblur" | "no_border" | "noborder" | "no_dim" | "nodim" | "no_shadow" | "noshadow"
+        | "no_rounding" | "norounding" | "no_focus" | "nofocus" | "no_max_size" | "nomaxsize" | "no_follow_mouse" | "nofollowmouse"
+        | "no_shortcuts_inhibit" | "noshortcutsinhibit" | "no_screen_share" | "noscreenshare" | "no_vrr" | "novrr" | "dim_around"
+        | "dimaround" | "opaque" | "force_rgbx" | "forcergbx" | "sync_fullscreen" | "syncfullscreen" | "immediate" | "xray"
+        | "keep_aspect_ratio" | "keepaspectratio" | "focus_on_activate" | "focusonactivate" | "stay_focused" | "stayfocused"
+        | "render_unfocused" | "renderunfocused" | "persistent_size" | "persistentsize" | "allows_input" | "allowsinput"
+        | "no_initial_focus" | "noinitialfocus" | "no_close_for" => json!(false),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod group_event_tests {
+    use super::*;
+
+    fn win(hwnd: i64, group: &[i64]) -> Client {
+        Client { hwnd, title: String::new(), class: "x".into(), at: (0, 0), size: (1, 1), monitor: 0, workspace: 0, floating: false, fullscreen: false, group: group.to_vec() }
+    }
+
+    fn model(clients: Vec<Client>) -> Model {
+        let monitor = Monitor { name: "M".into(), description: String::new(), x: 0, y: 0, width: 1, height: 1, reserved: [0; 4], focused_workspace: 0, workspace_names: vec![None], numbered_slots: None, device_id: String::new(), appearance: None };
+        Model { monitors: vec![monitor], clients, focused_monitor: 0, active: None }
+    }
+
+    #[test]
+    fn hypr_group_join_and_leave() {
+        let before = model(vec![win(1, &[1, 2]), win(2, &[1, 2]), win(3, &[])]);
+        let joined = model(vec![win(1, &[1, 2, 3]), win(2, &[1, 2, 3]), win(3, &[1, 2, 3])]);
+        let ev = events_between(&before, &joined);
+        assert_eq!(ev.iter().filter(|e| e.starts_with("moveintogroup>>")).collect::<Vec<_>>(), vec!["moveintogroup>>3"]);
+        let ev = events_between(&joined, &before);
+        assert_eq!(ev.iter().filter(|e| e.starts_with("moveoutofgroup>>")).collect::<Vec<_>>(), vec!["moveoutofgroup>>3"]);
+        // a group made from nothing or dissolved is togglegroup, not moveintogroup / moveoutofgroup
+        let none = model(vec![win(1, &[]), win(2, &[]), win(3, &[])]);
+        assert!(!events_between(&none, &before).iter().any(|e| e.contains("group>>")));
+        assert!(!events_between(&before, &none).iter().any(|e| e.contains("group>>")));
     }
 }

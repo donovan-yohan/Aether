@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include <qdir.h>
 #include <qfileinfo.h>
 #include <qguiapplication.h>
 #include <qhash.h>
@@ -287,6 +288,18 @@ void TrackedWindow::refreshIdentity() {
 		CloseHandle(process);
 	}
 
+	// Steam's windows belong to its web helper (bincefcef.win64steamwebhelper.exe): report steam.exe so a pin
+	// launches Steam (the helper alone crashes when Steam is closed - V1.5 issue #7)
+	if (!exe.isEmpty() && QFileInfo(exe).fileName().compare(QStringLiteral("steamwebhelper.exe"), Qt::CaseInsensitive) == 0) {
+		auto dir = QFileInfo(exe).absoluteDir();
+		for (int up = 0; up < 4 && dir.cdUp(); up++) {
+			if (QFileInfo::exists(dir.filePath(QStringLiteral("steam.exe")))) {
+				exe = QDir::toNativeSeparators(dir.filePath(QStringLiteral("steam.exe")));
+				break;
+			}
+		}
+	}
+
 	if (appId.isEmpty() && !exe.isEmpty()) {
 		appId = QFileInfo(exe).fileName().toLower();
 		if (appId.endsWith(".exe")) appId.chop(4);
@@ -438,7 +451,13 @@ void TrackedWindow::fullscreenOn(QScreen* screen) {
 		    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
 		);
 
+		// a window that was maximized before fullscreen comes back maximized: the style/rect above only
+		// give it the maximized rectangle, and IsZoomed() would report false, so the tiler would treat
+		// it as a normal floating window and the snap state would be lost
+		if (backup.maximized) ShowWindowAsync(this->mHwnd, SW_MAXIMIZE);
+
 		backup.active = false;
+		backup.maximized = false;
 		return;
 	}
 
@@ -448,6 +467,7 @@ void TrackedWindow::fullscreenOn(QScreen* screen) {
 	if (!backup.active) {
 		backup.style = GetWindowLongPtrW(this->mHwnd, GWL_STYLE);
 		GetWindowRect(this->mHwnd, &backup.rect);
+		backup.maximized = IsZoomed(this->mHwnd) != FALSE;
 		backup.active = true;
 	}
 

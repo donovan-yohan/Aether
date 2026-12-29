@@ -92,8 +92,16 @@ pub fn set_rules(window_rules: &[WindowRule], workspace_rules: Vec<WorkspaceRule
 // Windows 11's own system backdrop (DWMWA_SYSTEMBACKDROP_TYPE) behind the whole window, set from outside like
 // MicaForEveryone does. It shows where the app draws see-through pixels (eg. alacritty's window.opacity).
 
+/// what a glassed window had before the rule, so removing the rule puts it back (a rule forces dark mode for the
+/// acrylic's tint; leaving it on a window that was not dark was a visible leftover)
+#[derive(Clone, Copy)]
+struct GlassState {
+    fill: bool,
+    dark: Option<i32>,
+}
+
 /// windows this process gave a backdrop to (so a removed rule can take it off again)
-static GLASSED: LazyLock<Mutex<std::collections::HashMap<isize, bool>>> =
+static GLASSED: LazyLock<Mutex<std::collections::HashMap<isize, GlassState>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// the backdrop the effects ask for: (DWMSBT type: 2 mica, 3 acrylic, 4 mica-alt; dark; fill), the last one wins.
@@ -127,7 +135,7 @@ fn backdrop_for(effects: &[String]) -> Option<(i32, bool, bool)> {
 /// effects that only change how a window looks or animates (no reason to focus it for them)
 fn is_passive(effect: &str) -> bool {
     let name = effect.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-    matches!(name.as_str(), "acrylic" | "glass" | "mica" | "mica-alt" | "micaalt" | "tabbed" | "noanim" | "animation" | "animspeed" | "caption")
+    matches!(name.as_str(), "acrylic" | "glass" | "mica" | "mica-alt" | "micaalt" | "tabbed" | "noanim" | "animation" | "animspeed" | "caption" | "nosnapshot")
 }
 
 #[repr(C)]
@@ -161,6 +169,7 @@ fn extend_frame(hwnd: isize, all: bool) {
 fn set_backdrop(hwnd: isize, backdrop: Option<(i32, bool, bool)>) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE;
+    use windows::Win32::Graphics::Dwm::DwmGetWindowAttribute;
     use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: i32 = 20;
     const DWMWA_SYSTEMBACKDROP_TYPE: i32 = 38;
@@ -172,8 +181,17 @@ fn set_backdrop(hwnd: isize, backdrop: Option<(i32, bool, bool)>) {
             4,
         )
     };
+    let get = |attribute: i32| -> Option<i32> {
+        let mut value: i32 = 0;
+        let result = unsafe {
+            DwmGetWindowAttribute(HWND(hwnd as *mut core::ffi::c_void), DWMWINDOWATTRIBUTE(attribute), std::ptr::addr_of_mut!(value).cast(), 4)
+        };
+        result.is_ok().then_some(value)
+    };
     match backdrop {
         Some((kind, dark, fill)) => {
+            // remember the window's own dark mode (a second rule keeps the first memory, not the forced value)
+            let previous = GLASSED.lock().get(&hwnd).map(|g| g.dark).unwrap_or_else(|| get(DWMWA_USE_IMMERSIVE_DARK_MODE));
             // the acrylic's tint follows the window's dark mode
             let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
             if fill {
@@ -181,12 +199,15 @@ fn set_backdrop(hwnd: isize, backdrop: Option<(i32, bool, bool)>) {
             }
             let result = set(DWMWA_SYSTEMBACKDROP_TYPE, kind);
             tracing::info!("hypr: backdrop {kind} for {hwnd}: {result:?}");
-            GLASSED.lock().insert(hwnd, fill);
+            GLASSED.lock().insert(hwnd, GlassState { fill, dark: previous });
         }
         None => {
-            if let Some(filled) = GLASSED.lock().remove(&hwnd) {
+            if let Some(state) = GLASSED.lock().remove(&hwnd) {
                 let _ = set(DWMWA_SYSTEMBACKDROP_TYPE, 0); // DWMSBT_AUTO: the app's own again
-                if filled {
+                if let Some(dark) = state.dark {
+                    let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
+                }
+                if state.fill {
                     extend_frame(hwnd, false);
                 }
             }
@@ -342,6 +363,10 @@ pub struct AnimRule {
     pub noanim: bool,
     pub style: Option<String>,
     pub speed: Option<f64>,
+    /// Aether `nosnapshot`: drawn live while it resizes, never from a still picture (`aether:resize_snapshot`). A
+    /// see-through window's picture has what was behind it baked in, so it warped and looked frozen while stretched.
+    /// Windows given a backdrop (acrylic / glass / mica / tabbed) are see-through, so they get it too.
+    pub nosnapshot: bool,
 }
 
 pub fn animation_rule(hwnd: isize) -> AnimRule {
@@ -358,6 +383,12 @@ pub fn animation_rule(hwnd: isize) -> AnimRule {
             "noanim" => out.noanim = !matches!(arg.trim(), "0" | "off" | "false"),
             "animation" if !arg.trim().is_empty() => out.style = Some(arg.trim().to_string()),
             "animspeed" => out.speed = arg.trim().parse::<f64>().ok().filter(|s| *s > 0.0),
+            "nosnapshot" => out.nosnapshot = !matches!(arg.trim(), "0" | "off" | "false"),
+            "acrylic" | "glass" | "mica" | "mica-alt" | "micaalt" | "tabbed"
+                if !arg.split_whitespace().any(|w| matches!(w.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) =>
+            {
+                out.nosnapshot = true
+            }
             _ => {}
         }
     }
@@ -365,7 +396,7 @@ pub fn animation_rule(hwnd: isize) -> AnimRule {
 }
 /// a window opened (ipc::on_state saw it): its rules run on the rules thread
 pub fn window_opened(hwnd: isize) {
-    if RULES.read().is_empty() {
+    if RULES.read().is_empty() && !super::actions::exec_rules_pending() {
         return;
     }
     if let Some(tx) = NEW_WINDOWS.get() {
@@ -538,7 +569,8 @@ fn apply(wm: &Arc<Mutex<WindowManager>>, hwnd: isize) {
         return;
     }
     let window = Window::from(hwnd);
-    let effects = effects_for(&class_candidates(window), &window.title().unwrap_or_default());
+    let mut effects = effects_for(&class_candidates(window), &window.title().unwrap_or_default());
+    effects.extend(super::actions::take_exec_rules(hwnd));
     if effects.is_empty() {
         return;
     }
@@ -593,7 +625,11 @@ fn apply(wm: &Arc<Mutex<WindowManager>>, hwnd: isize) {
                 }
             }
             "center" => center = true,
-            other => tracing::info!("hypr: window rule '{other}' is not done on Windows yet"),
+            other => {
+                if !super::actions::rule_effect(wm, hwnd, other, &rest) {
+                    tracing::info!("hypr: window rule '{other}' is not done on Windows yet");
+                }
+            }
         }
     }
 
@@ -733,7 +769,7 @@ mod tests {
         assert_eq!(backdrop_for(&e(&["mica-alt fill"])), Some((4, true, true)));
         assert_eq!(backdrop_for(&e(&["acrylic", "acrylic off"])), None);
         assert_eq!(backdrop_for(&e(&["float", "animation genie"])), None);
-        assert!(is_passive("acrylic") && is_passive("animation genie") && !is_passive("float"));
+        assert!(is_passive("acrylic") && is_passive("animation genie") && is_passive("nosnapshot") && !is_passive("float"));
     }
 
     #[test]
@@ -760,14 +796,21 @@ pub fn add_rules(window_rules: &[WindowRule]) -> usize {
     count
 }
 
-// ---- Aether: title-bar colours (`windowrule = caption #303030 #ffffff #1e1e1e, class:.*`, `caption off`) ----
+// ---- Aether: title-bar colours (`windowrule = caption 303030 ffffff 1e1e1e, class:.*`, `caption off`; no `#` - it starts a comment) ----
 // The app's real title bar, recoloured by Windows itself (DWMWA_CAPTION_COLOR / TEXT_COLOR / BORDER_COLOR, set from
 // outside like the backdrops above) with rounded corners and dark mode - a distro's header-bar colours (Debian:
 // Adwaita's #303030 header, white title). Apps that draw their own title bar (Chrome, Electron, Store apps) keep it.
 
+/// what a recoloured window had before the rule (dark mode and corner style, which the rule forces on)
+#[derive(Clone, Copy)]
+struct CaptionState {
+    dark: Option<u32>,
+    corners: Option<u32>,
+}
+
 /// windows this process recoloured
-static CAPTIONED: LazyLock<Mutex<std::collections::HashSet<isize>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+static CAPTIONED: LazyLock<Mutex<std::collections::HashMap<isize, CaptionState>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 fn colorref(hex: &str) -> Option<u32> {
     let hex = hex.trim().trim_start_matches('#').trim_start_matches("rgb(").trim_start_matches("rgba(").trim_end_matches(')');
@@ -792,7 +835,13 @@ fn caption_for(effects: &[String]) -> Option<(u32, u32, u32)> {
             out = None;
             continue;
         }
-        let caption = rest.first().and_then(|c| colorref(c)).unwrap_or(0x303030);
+        // Aether: a bare `caption` is what's left of `caption #303030 ..., class:...` once hyprland.conf's `#` comment
+        // ate the colours AND the class matcher - it then painted every window (light apps too) dark. Colours are
+        // written without `#` (or as `##303030`); no colour = ignore the rule.
+        let Some(caption) = rest.first().and_then(|c| colorref(c)) else {
+            tracing::warn!("windowrule caption without a colour ignored (write colours without '#', e.g. caption 303030 ffffff)");
+            continue;
+        };
         let text = rest.get(1).and_then(|c| colorref(c)).unwrap_or(0xffffff);
         let border = rest.get(2).and_then(|c| colorref(c)).unwrap_or(caption);
         out = Some((caption, text, border));
@@ -803,6 +852,7 @@ fn caption_for(effects: &[String]) -> Option<(u32, u32, u32)> {
 fn set_caption(hwnd: isize, colours: Option<(u32, u32, u32)>) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE;
+    use windows::Win32::Graphics::Dwm::DwmGetWindowAttribute;
     use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     const DARK: i32 = 20;
     const CORNERS: i32 = 33;
@@ -818,20 +868,38 @@ fn set_caption(hwnd: isize, colours: Option<(u32, u32, u32)>) {
             4,
         )
     };
+    let get = |attribute: i32| -> Option<u32> {
+        let mut value: u32 = 0;
+        let result = unsafe {
+            DwmGetWindowAttribute(HWND(hwnd as *mut core::ffi::c_void), DWMWINDOWATTRIBUTE(attribute), std::ptr::addr_of_mut!(value).cast(), 4)
+        };
+        result.is_ok().then_some(value)
+    };
     match colours {
         Some((caption, text, border)) => {
+            let previous = {
+                let existing = CAPTIONED.lock().get(&hwnd).copied();
+                existing.unwrap_or(CaptionState { dark: get(DARK), corners: get(CORNERS) })
+            };
             let _ = set(DARK, 1);
             let _ = set(CORNERS, 2); // DWMWCP_ROUND
             let _ = set(CAPTION, caption);
             let _ = set(TEXT, text);
             let _ = set(BORDER, border);
-            CAPTIONED.lock().insert(hwnd);
+            CAPTIONED.lock().insert(hwnd, previous);
         }
         None => {
-            if CAPTIONED.lock().remove(&hwnd) {
+            if let Some(state) = CAPTIONED.lock().remove(&hwnd) {
                 let _ = set(CAPTION, DEFAULT);
                 let _ = set(TEXT, DEFAULT);
                 let _ = set(BORDER, DEFAULT);
+                // a window that was neither dark nor rounded went back to its own look, not the rule's
+                if let Some(dark) = state.dark {
+                    let _ = set(DARK, dark);
+                }
+                if let Some(corners) = state.corners {
+                    let _ = set(CORNERS, corners);
+                }
             }
         }
     }

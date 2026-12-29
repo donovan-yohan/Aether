@@ -7,7 +7,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, mpsc};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+type File = Pipe;
 
 extern crate self as tracing;
 #[macro_export]
@@ -95,7 +97,8 @@ mod hypr {
             (&*pipe).write_all(bytes).is_ok()
         }
         fn close(raw: isize) {
-            assert!(HANDLES.lock().remove(&raw).is_some());
+            let mut handles = HANDLES.lock();
+            assert!(handles.remove(&raw).is_some());
             CLOSED.lock().push(raw);
         }
         /*HYPR_REGISTRY*/
@@ -108,7 +111,7 @@ mod hypr {
         pub(crate) fn reset() {
             let listeners = std::mem::take(&mut *LISTENERS.lock());
             drop(listeners);
-            HANDLES.lock().clear();
+            super::super::wait_until(|| HANDLES.lock().is_empty());
             CLOSED.lock().clear();
             *WRITE_ENTRY.lock() = None;
         }
@@ -133,9 +136,9 @@ enum SocketMessage {
 }
 #[derive(Serialize)]
 enum WindowManagerEvent { TitleUpdate(u8, u8), Show(u8, u8), Uncloak(u8, u8) }
-#[derive(Clone, Copy, Default)] struct Options { filter_state_changes: bool }
-static SUBSCRIPTION_SOCKETS: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
-static SUBSCRIPTION_SOCKET_OPTIONS: Mutex<BTreeMap<String, Options>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy, Default)] struct SubscribeOptions { filter_state_changes: bool }
+static SUBSCRIPTION_SOCKETS: LazyLock<Mutex<HashMap<String, PathBuf>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SUBSCRIPTION_SOCKET_OPTIONS: LazyLock<Mutex<HashMap<String, SubscribeOptions>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static SUBSCRIPTION_PIPES: LazyLock</*LEGACY_PIPE_TYPE*/> = LazyLock::new(|| Arc::new(Mutex::new(HashMap::new())));
 static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| std::env::current_dir().unwrap());
 static INCOMING: Mutex<BTreeMap<String, Pipe>> = Mutex::new(BTreeMap::new());
@@ -163,7 +166,11 @@ fn hypr_join_during_backpressure_receives_only_the_next_complete_event() {
     ipc::listen(11, old);
     let (steady, steady_peer, _, _) = pipe(false);
     ipc::listen(12, steady);
-    let publisher = std::thread::spawn(|| ipc::aether_event("A"));
+    let (done, finished) = mpsc::channel();
+    let publisher = std::thread::spawn(move || {
+        ipc::aether_event("A");
+        done.send(()).unwrap();
+    });
     entered.recv_timeout(TIMEOUT).unwrap();
     let (replacement, new_peer, _, _) = pipe(false);
     let (joined, admission) = mpsc::channel();
@@ -172,15 +179,16 @@ fn hypr_join_during_backpressure_receives_only_the_next_complete_event() {
         joined.send(()).unwrap();
     });
     let admitted_before_drain = admission.recv_timeout(BEFORE_DRAIN).is_ok();
-    assert!(!publisher.is_finished(), "A finished without draining the saturated socket");
+    finished.recv_timeout(BEFORE_DRAIN).expect("blocked publisher");
+    let mut steady = BufReader::new(steady_peer);
+    read_line(&mut steady, "aether>>A\n");
     empty(&new_peer);
     drain(&mut old_peer, count);
     publisher.join().unwrap();
     join.join().unwrap();
     assert!(admitted_before_drain, "HYPR_ACCEPT_WAITS_ON_EXISTING_WRITE");
-    let (mut old, mut steady, mut new) = (BufReader::new(old_peer), BufReader::new(steady_peer), BufReader::new(new_peer));
+    let (mut old, mut new) = (BufReader::new(old_peer), BufReader::new(new_peer));
     read_line(&mut old, "aether>>A\n");
-    read_line(&mut steady, "aether>>A\n");
     ipc::submap_changed(Some("B"));
     for peer in [&mut old, &mut steady, &mut new] { read_line(peer, "submap>>B\n"); }
     println!("Hypr: accepted next listener before drain; old and steady got A; all three got B");
@@ -194,12 +202,16 @@ fn hypr_failed_incarnation_is_closed_once_without_skipping_healthy_listener() {
     let (steady, steady_peer, _, _) = pipe(false);
     ipc::listen(11, old);
     ipc::listen(12, steady);
-    let publisher = std::thread::spawn(|| ipc::aether_event("A"));
+    let (done, finished) = mpsc::channel();
+    let publisher = std::thread::spawn(move || {
+        ipc::aether_event("A");
+        done.send(()).unwrap();
+    });
     entered.recv_timeout(TIMEOUT).unwrap();
-    assert!(!publisher.is_finished());
+    finished.recv_timeout(BEFORE_DRAIN).expect("blocked publisher");
     drop(old_peer);
     publisher.join().unwrap();
-    assert_eq!(ipc::closed(), [11]);
+    wait_until(|| ipc::closed() == [11]);
     let (new, new_peer, _, _) = pipe(false);
     // Model OS numeric handle reuse only after the old owner was closed.
     ipc::listen(11, new);
@@ -214,7 +226,7 @@ fn hypr_failed_incarnation_is_closed_once_without_skipping_healthy_listener() {
 }
 
 #[test]
-fn hypr_direct_publishers_keep_one_synchronous_writer() {
+fn hypr_direct_publishers_keep_one_ordered_writer_without_waiting() {
     ipc::reset();
     let (pipe, mut peer, count, entered) = pipe(true);
     ipc::listen(14, pipe);
@@ -223,12 +235,11 @@ fn hypr_direct_publishers_keep_one_synchronous_writer() {
     let writes = ipc::observe_writes();
     let (began, scheduled) = mpsc::channel();
     let second = std::thread::spawn(move || {
-        began.send(()).unwrap();
         ipc::submap_changed(Some("B"));
+        began.send(()).unwrap();
     });
-    scheduled.recv_timeout(TIMEOUT).unwrap();
+    scheduled.recv_timeout(BEFORE_DRAIN).expect("blocked second publisher");
     let before_drain = writes.recv_timeout(BEFORE_DRAIN);
-    assert!(!first.is_finished());
     drain(&mut peer, count);
     first.join().unwrap();
     second.join().unwrap();
@@ -239,6 +250,14 @@ fn hypr_direct_publishers_keep_one_synchronous_writer() {
     read_line(&mut peer, "submap>>B\n");
     println!("Hypr: second direct producer did not enter its write before A drained");
     ipc::reset();
+}
+
+fn wait_until(ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !ready() {
+        assert!(Instant::now() < deadline, "listener did not retire");
+        std::thread::yield_now();
+    }
 }
 
 fn notification(value: u8) -> eyre::Result<()> {

@@ -48,11 +48,15 @@ if 'existing_workspace_placement.is_none()' in monitor_follow:
     # This fixture has no released launcher child; open-host.py separately
     # runs the matching production observation/placement with a live grant.
     monitor_follow = 'let existing_workspace_placement: Option<()> = None;\n' + monitor_follow
+cursor_placement = span(consume, '                            // Only ordinary new windows follow the cursor.',
+                        '                            let monitor = self.focused_monitor_idx();')
 reconcile = span(consume, '                    // Check for potential `alt-tab` event',
                  '                    // Aether: a window komorebi has never seen grows in')
 duplicates = span(consume, '                    // after enforce_workspace_rules() has run,',
                   '                    if proceed {\n                        let behaviour')
-keyboard = span(keys, 'unsafe extern "system" fn keyboard_proc(', '/// a window bindm may drag')
+keyboard = span(keys, 'static HELD:', '/// mouse hook calls')
+keyboard += span(keys, 'fn held_mods(', '/// Hyprland key name')
+keyboard += span(keys, 'unsafe extern "system" fn keyboard_proc(', '/// not a tool/no-activate window')
 if 'fn route_overview_layout(' in keys:
     # Desktop app attribution runs with no overview owner. Keep the real
     # keyboard hook and queue policy; the layout consumer has a separate fixture.
@@ -125,7 +129,7 @@ startup = span(consume, '        if let WindowManagerEvent::Show(_, window) = ev
 deferred = span(consume, '        self.recheck_deferred_presentation();', '        let Some((event, first_show, owned_foreground))') \
     if '        self.recheck_deferred_presentation();' in consume else ''
 fixture = here.with_name('input-event-fixture.rs').read_text()
-parts = {'SHOW_MAPPING': show, 'MONITOR_FOLLOW': monitor_follow, 'RECONCILE': reconcile,
+parts = {'SHOW_MAPPING': show, 'MONITOR_FOLLOW': monitor_follow, 'CURSOR_PLACEMENT': cursor_placement, 'RECONCILE': reconcile,
          'DUPLICATE_GUARD': duplicates, 'KEYBOARD': keyboard, 'OBSERVATION': observation,
          'CONSUMER_HELPERS': helper, 'ACTIVATION_SCOPE': scope, 'RESOLVE': resolve,
          'NEEDS': needs, 'PERFORM': item(consume, '    pub(crate) fn perform_reconciliation(' if '    pub(crate) fn perform_reconciliation(' in consume else '    fn perform_reconciliation('),

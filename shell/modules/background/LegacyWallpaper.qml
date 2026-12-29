@@ -8,9 +8,15 @@ import qs.components.filedialog
 import qs.components.widgets
 import qs.services
 import qs.utils
+import qs.modules.aetherbar as AB
 
 Item {
     id: root
+
+    required property var shellScreen
+    readonly property var mon: Hypr.monitorFor(shellScreen)
+    readonly property string own: AB.AetherBarConfig.perScreenWalls && mon
+        ? AB.AetherBarConfig.screenWall(mon.name, mon.activeWorkspace?.id ?? Hypr.activeWsId) : ""
 
     // A cold inherited image or video can fail silently. The backing below is already
     // paintable, but give real media a bounded head start during a same-display handoff.
@@ -100,6 +106,7 @@ Item {
 
     WallpaperImpl {
         id: impl
+        source: root.own && !Wallpapers.showPreview ? root.own : Wallpapers.current
 
         anchors.fill: parent
     }

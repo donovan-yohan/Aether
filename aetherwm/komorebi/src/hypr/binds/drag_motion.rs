@@ -13,7 +13,7 @@ pub(super) struct DragMotion {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DragGeometry {
     Move { outer_origin: Point },
-    Resize { origin: Point, size: Point },
+    Resize { origin: Point, size: Point, edges: (i8, i8) },
 }
 
 impl DragMotion {
@@ -198,7 +198,7 @@ mod tests {
     };
     const OTHER: DragMotion = DragMotion { hwnd: 102, ..FIRST };
     const RESIZE: DragMotion = DragMotion {
-        geometry: DragGeometry::Resize { origin: (0, 0), size: (350, 280) },
+        geometry: DragGeometry::Resize { origin: (0, 0), size: (350, 280), edges: (1, 1) },
         ..FIRST
     };
 

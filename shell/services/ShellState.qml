@@ -34,6 +34,28 @@ Singleton {
         return Hypr.focusedMonitor ? forActive() : null;
     }
 
+    function forCursor(): ScreenState {
+        return launcherTarget();
+    }
+
+    // one-shot: open the launcher with text already in it (Super+W routed to Caelestia's wallpaper list).
+    // Not persisted on ScreenState, or a stale query would reopen the launcher after a shell start.
+    property string launcherQuery: ""
+    property ShellScreen launcherQueryScreen
+    // the launcher panel is open in LauncherPicker's own window (another shell's launcher is picked, or a distro look):
+    // the launcher key's hand-off to that other launcher must leave it alone
+    property bool launcherInPicker: false
+    // Caelestia's dashboard was asked for by name (`aether caelestiaDash`, the Helper's "caelestia dashboard"):
+    // it opens even when another shell's bar is in use (dashboard/Wrapper.qml); cleared when it closes
+    property bool caeDashAsked: false // read by modules/dashboard/Wrapper.qml
+    function openLauncherWith(query: string, s = launcherTarget()): void {
+        if (!s)
+            return;
+        launcherQueryScreen = s.modelData;
+        s.launcher = true;
+        launcherQuery = query;
+    }
+
     function forActive(): ScreenState {
         const mon = Hypr.focusedMonitor;
         for (const s of states.instances)

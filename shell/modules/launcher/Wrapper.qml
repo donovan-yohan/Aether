@@ -7,6 +7,7 @@ import qs.components
 import qs.components.effects
 import qs.services
 import qs.modules.launcher.services
+import "../aethersettings"
 
 Item {
     id: root
@@ -21,7 +22,7 @@ Item {
     Connections {
         target: root.screenState
         function onLauncherChanged(): void {
-            if (root.screenState.launcher && WinSettings.mixLauncher !== "caelestia") {
+            if (root.screenState.launcher && WinSettings.mixLauncher !== "caelestia" && !ShellState.launcherInPicker) {
                 root.screenState.launcher = false;
                 WinSettings.callPart("launcher", WinSettings.mixLauncher);
             }
@@ -82,14 +83,14 @@ Item {
     // (ContentWindow.qml shrinks launcherBg to nothing in this case)
     Loader {
         anchors.fill: parent
-        active: root.centred && WinSettings.glass === "liquid" && !WinSettings.distroMode && root.visible
+        active: root.centred && (WinSettings.glass === "liquid" || Prefs.menuGlass) && !WinSettings.distroMode && root.visible
         sourceComponent: LiquidGlass {
             radius: Tokens.rounding.extraLarge
             bezel: 14
             refraction: 10
             source: Wallpapers.current ? "file:///" + Wallpapers.current.split("\\").join("/") : ""
             screenSize: Qt.size(root.screen.width, root.screen.height)
-            tint: Qt.alpha(Colours.palette.m3surface, 0.5)
+            tint: Qt.alpha(Colours.palette.m3surface, Prefs.menuTint)
         }
     }
 

@@ -42,7 +42,7 @@ mod park {
         Ok(())
     }
     static PARKED: LazyLock<Mutex<HashMap<isize, ParkState>>> = LazyLock::new(|| Lock::new(HashMap::new()));
-    fn save(_: &HashMap<isize, ParkState>) {}
+    fn save() {}
 ''' + between(park, 'const PARK_X:', 'lazy_static! {') + between(
     park, 'pub fn is_parked(', '/// Reassert an existing park') + between(
     park, 'pub(crate) fn reserve_unpark_for_owner(', '/// A stack callback') + between(
