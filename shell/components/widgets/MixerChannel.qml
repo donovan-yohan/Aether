@@ -92,11 +92,12 @@ RowLayout {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 implicitHeight: root.master ? Tokens.padding.medium : Tokens.padding.small
+                to: Math.max(1, Audio.mixerMaxVolume)
                 value: root.level
                 stepSize: 0.01
                 opacity: root.muted ? 0.5 : 1
                 Accessible.name: root.label
-                onInteraction: v => Audio.setMixerVolume(root.modelData, v)
+                onInteraction: fraction => Audio.setMixerVolume(root.modelData, fraction * to)
                 onMoved: Audio.setMixerVolume(root.modelData, value)
 
                 Behavior on opacity {

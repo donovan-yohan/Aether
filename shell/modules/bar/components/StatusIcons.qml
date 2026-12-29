@@ -83,9 +83,11 @@ StyledRect {
                     delegate: EntryWrapper {
                         id: speaker
 
-                        Accessible.role: Accessible.Button
-                        Accessible.name: Tr.tr("Volume mixer")
-                        Accessible.onPressAction: root.audioRequested(speaker)
+                        readonly property bool canOpen: root.Config.bar.popouts.statusIcons
+
+                        Accessible.role: canOpen ? Accessible.Button : Accessible.StaticText
+                        Accessible.name: canOpen ? Tr.tr("Volume mixer") : Strings.percentOne(Audio.volume)
+                        Accessible.onPressAction: if (canOpen) root.audioRequested(speaker)
 
                         MaterialIcon {
                             animate: true
@@ -94,6 +96,7 @@ StyledRect {
                             fill: 1
 
                             TapHandler {
+                                enabled: speaker.canOpen
                                 margin: speaker.margin
                                 onTapped: root.audioRequested(speaker)
                             }

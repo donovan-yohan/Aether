@@ -183,6 +183,19 @@ ShellRoot {
             const error = test.check(page, page.flickable, true) || test.checkPicker(page, expected);
             if (error)
                 return finish(error);
+            if (phase === "settings" && expected !== Nexus.NexusState.NoPicker) {
+                const link = test.findAll(page, item => item.visible && item.inputDevice !== undefined && item.expanded && item.clicked !== undefined)[0];
+                if (!link)
+                    return finish("missing expanded device shortcut");
+                link.clicked(null);
+                if (page.nState.audioPicker !== Nexus.NexusState.NoPicker)
+                    return finish("could not collapse the picker");
+                // Reopen during the exit fade, before the same Nexus instance unloads.
+                popup.close();
+                popup.detach("audio", expected);
+                phase = "reopen";
+                return;
+            }
             console.log("checked picker", expected, "playback rows", test.streams.length);
             popup.close();
             if (++index === destinations.length)

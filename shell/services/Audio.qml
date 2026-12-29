@@ -46,14 +46,17 @@ Singleton {
         setVolume(volume - (amount || GlobalConfig.services.audioIncrement));
     }
 
+    // Core Audio uses a unit scalar. PipeWire can allow amplification.
+    readonly property real mixerMaxVolume: Qt.platform.os === "windows" ? Math.min(1, GlobalConfig.services.maxVolume) : GlobalConfig.services.maxVolume
+
     // The mixer has a separate mute button: changing a level must not unmute it.
     function setMixerVolume(node: PwNode, value: real): void {
         if (node?.ready && node.audio && (node.isStream ? node.isSink : node === sink || node === source))
-            node.audio.volume = Math.max(0, Math.min(1, GlobalConfig.services.maxVolume, value));
+            node.audio.volume = Math.max(0, Math.min(mixerMaxVolume, value));
     }
 
     function scrollMixerVolume(node: PwNode, delta: real): void {
-        if (delta && node?.audio)
+        if (delta && node?.audio && (delta < 0 || node.audio.volume < mixerMaxVolume))
             setMixerVolume(node, node.audio.volume + Math.sign(delta) * GlobalConfig.services.audioIncrement);
     }
 
