@@ -308,6 +308,34 @@ mod saved_tiles {
     }
 
     #[test]
+    fn pruning_only_tiles_keeps_an_explicitly_selected_floating_layer() {
+        for hwnd in [TAB_PROXY, -1] {
+            let mut work = Workspace::default();
+            work.add_container_to_back(cached_members_container(&[hwnd]));
+            work.add_container_to_back(cached_members_container(&[23]));
+            work.layer = WorkspaceLayer::Floating;
+            let restored = restore(work);
+            assert_eq!(restored.containers().len(), 1);
+            assert!(restored.floating_windows().is_empty());
+            assert!(matches!(restored.layer, WorkspaceLayer::Floating));
+        }
+    }
+
+    #[test]
+    fn a_maximized_float_keeps_its_layer_when_another_float_is_pruned() {
+        let mut work = Workspace::default();
+        work.layer = WorkspaceLayer::Floating;
+        work.floating_windows_mut()
+            .push_back(Window { hwnd: TAB_PROXY });
+        work.maximized_window = Some(Window { hwnd: 24 });
+        work.maximized_window_restore_idx = Some(0);
+        let restored = restore(work);
+        assert!(restored.floating_windows().is_empty());
+        assert_eq!(restored.restore_focus_candidate().unwrap().hwnd, 24);
+        assert!(matches!(restored.layer, WorkspaceLayer::Floating));
+    }
+
+    #[test]
     fn last_floating_proxy_returns_focus_to_the_tile() {
         let mut work = Workspace::default();
         work.add_container_to_back(cached_members_container(&[23]));

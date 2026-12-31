@@ -7341,12 +7341,13 @@ fn prune_closed_windows(workspace: &mut Workspace) -> usize {
         (seen - remaining, new_focus.min(remaining.saturating_sub(1)))
     }
 
-    let (mut removed, floating_focus) = prune_windows(
+    let (removed_floats, floating_focus) = prune_windows(
         workspace.focused_floating_window_idx(),
         workspace.floating_windows_mut(),
     );
     workspace.floating_windows.focus(floating_focus);
 
+    let mut removed = removed_floats;
     for container in workspace
         .containers
         .elements_mut()
@@ -7375,7 +7376,10 @@ fn prune_closed_windows(workspace: &mut Workspace) -> usize {
         workspace.maximized_window = None;
         removed += 1;
     }
-    if removed > 0 && workspace.floating_windows().is_empty() {
+    if (removed_floats > 0 || lost_maximized)
+        && workspace.floating_windows().is_empty()
+        && workspace.maximized_window.is_none()
+    {
         workspace.layer = WorkspaceLayer::Tiling;
     }
 
