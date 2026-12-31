@@ -23,6 +23,7 @@ overview = 'overview.rs'
 ipc = 'hypr/ipc.rs'
 display_module = src / 'hypr/display_layout.rs'
 has_display_layouts = display_module.is_file()
+has_restore_transitions = has_display_layouts and 'fn restore_focus_candidate(' in (src / 'workspace.rs').read_text()
 has_appearance = 'impl AppearanceSlot {' in (src / ipc).read_text()
 if not has_display_layouts:
     if sys.argv[1:2] == ['--ownership']:
@@ -147,6 +148,11 @@ for token, body in {
         + cut('workspace.rs', '    pub(crate) fn member_windows(', '    pub fn visible_windows(')
         + (cut('workspace.rs', '    pub(crate) fn set_explicit_layout(', '    pub fn load_static_config(') if has_display_layouts else '')
         + cut('workspace.rs', '    pub(crate) fn layout_rule(', '    fn update_inner('),
+    'RESTORE_TRANSITIONS': (
+        cut('workspace.rs', '    pub(crate) fn restore_focus_candidate(', '    pub(crate) fn layout_area(')
+        + cut('workspace.rs', '    pub fn reintegrate_monocle_container(', '    pub fn cycle_monocle_container(')
+        + cut('workspace.rs', '    pub fn reintegrate_maximized_window(', '\n    }') + '\n    }'
+        if has_restore_transitions else 'fn reintegrate_monocle_container(&mut self) -> Result<()> { unreachable!() }'),
     'MONITOR_METHODS': (methods(monitor, *monitor_range).rstrip().removesuffix('#[tracing::instrument(skip(self))]')
         + methods(monitor, '    pub(crate) fn move_container_to_workspace_from(', '    pub fn update_focused_workspace(').rstrip().removesuffix('#[tracing::instrument(skip(self))]')).replace('Workspace::default()', 'fresh_workspace()'),
     'TIDY_METHOD': cut('window_manager.rs', '    pub fn tidy_dynamic_workspaces(', '    pub fn remove_focused_workspace('),
@@ -175,6 +181,9 @@ source += '\n' + cut('modifier_drag_route.rs', 'pub(crate) fn unique_monitor_ind
 source += '\n' + fixture
 if 'prune_closed_windows(workspace)' in source:
     source += '\n' + cut('window_manager.rs', 'fn prune_closed_windows(', '\n}') + '\n}'
+    if 'fn can_restore_from_state(' in (src / 'window.rs').read_text():
+        source += '\n' + cut('window.rs', 'fn permanently_ignored_class(', '\n}') + '\n}'
+        source += '\nimpl Window {\n' + cut('window.rs', '    pub(crate) fn can_restore_from_state(', '\n    }') + '\n    }\n}'
 hypr_mod = 'hypr/mod.rs'
 main_text = (src / hypr_mod).read_text()
 new_defaults = cut(hypr_mod, 'fn workspace_gaps(', '// Preserve the last applied explicit bindings') if 'fn workspace_gaps(' in main_text else ''
@@ -313,6 +322,8 @@ with tempfile.TemporaryDirectory(prefix='aether-numbered-') as tmp:
     cfg = (['--cfg', 'launcher_placement'] if combined else []) + (['--cfg', 'display_layouts'] if has_display_layouts else []) + (['--cfg', 'appearance'] if has_appearance else []) + (['--cfg', 'reconcile_cache'] if has_cache else [])
     if 'device_id: String,' in cut(ipc, 'pub struct Monitor {', '\n}'):
         cfg += ['--cfg', 'ipc_device_id']
+    if has_restore_transitions:
+        cfg += ['--cfg', 'restore_transitions']
     if has_fragment:
         cfg += ['--cfg', 'config_fragment']
     # Historical source controls used the global ID as the default name as well.

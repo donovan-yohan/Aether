@@ -450,7 +450,7 @@ impl WindowManager {
         }
 
         // Aether: one window closed since the state was saved used to throw the whole state away, so a WM restart
-        // scattered every window across workspaces. Drop the closed ones and restore the rest.
+        // scattered every window across workspaces. Keep all restorable members.
         let mut pruned = 0usize;
         for monitor in state.monitors.elements_mut() {
             for workspace in monitor.workspaces_mut() {
@@ -458,7 +458,9 @@ impl WindowManager {
             }
         }
         if pruned > 0 {
-            tracing::info!("dropped {pruned} closed window(s) from the saved state");
+            tracing::info!(
+                "dropped {pruned} closed or permanently ignored window(s) from the saved state"
+            );
         }
         let can_apply = true;
 
@@ -5071,6 +5073,103 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn shell_tab_proxy_never_occupies_a_live_or_restored_tile() -> eyre::Result<()> {
+        use crate::window::RuleDebug;
+        use crate::winevent::WinEvent;
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, UnregisterClassW, WNDCLASSW,
+            WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::{PCWSTR, w};
+
+        unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        struct HiddenWindow(HWND, PCWSTR, HINSTANCE);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+                let _ = unsafe { UnregisterClassW(self.1, Some(self.2)) };
+            }
+        }
+
+        let instance = HINSTANCE::from(WindowsApi::module_handle_w()?);
+        let create = |name| -> eyre::Result<HiddenWindow> {
+            WindowsApi::register_class_w(&WNDCLASSW {
+                hInstance: instance,
+                lpszClassName: name,
+                lpfnWndProc: Some(wndproc),
+                ..Default::default()
+            })?;
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_WINDOWEDGE,
+                    name,
+                    w!("Tab fixture"),
+                    WS_OVERLAPPEDWINDOW,
+                    30,
+                    40,
+                    640,
+                    480,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                )?
+            };
+            Ok(HiddenWindow(hwnd, name, instance))
+        };
+        let proxy = create(w!("Windows.Internal.Shell.TabProxyWindow"))?;
+        let tab = Window::from(proxy.0);
+        let mut saved = Workspace::default();
+        let controls = [
+            create(w!("Chrome_WidgetWin_1"))?,
+            create(w!("CabinetWClass"))?,
+            create(w!("Windows.Internal.Shell.TabProxyWindowPreview"))?,
+        ];
+        for control in &controls {
+            let window = Window::from(control.0);
+            assert!(window.should_manage(None, &mut RuleDebug::default())?);
+            saved.new_container_for_window(window);
+        }
+        for event in [
+            None,
+            Some(WindowManagerEvent::Show(WinEvent::ObjectShow, tab)),
+            Some(WindowManagerEvent::Cloak(WinEvent::ObjectCloaked, tab)),
+            Some(WindowManagerEvent::TitleUpdate(
+                WinEvent::ObjectNameChange,
+                tab,
+            )),
+            Some(WindowManagerEvent::Uncloak(WinEvent::ObjectUncloaked, tab)),
+            Some(WindowManagerEvent::Manage(tab)),
+        ] {
+            let mut debug = RuleDebug::default();
+            assert!(
+                !tab.should_manage(event, &mut debug)?,
+                "managed tab proxy at {event:?}"
+            );
+            assert_eq!(
+                debug.matches_permaignore_class.as_deref(),
+                Some("Windows.Internal.Shell.TabProxyWindow")
+            );
+        }
+
+        saved.new_container_for_window(tab);
+        saved.focus_container(controls.len());
+        saved.latest_layout = vec![Rect::default(); saved.containers().len()];
+        assert_eq!(prune_closed_windows(&mut saved), 1);
+        assert!(!saved.contains_window(tab.hwnd));
+        assert_eq!(saved.containers().len(), controls.len());
+        assert!(saved.focused_container_idx() < saved.containers().len());
+        assert_eq!(saved.resize_dimensions, vec![None; controls.len()]);
+        assert!(saved.latest_layout.is_empty(), "stale proxy tile geometry");
+        assert_eq!(prune_closed_windows(&mut saved), 0);
+        Ok(())
+    }
+
+    #[test]
     fn a_fresh_workspace_switch_keeps_the_pointer_when_asked() {
         WARP_ON_WORKSPACE_CHANGE.store(false, Ordering::SeqCst);
         *LAST_WORKSPACE_FOCUS.lock() = Some(Instant::now());
@@ -7225,62 +7324,100 @@ mod tests {
     }
 }
 
-/// Aether: removes windows that no longer exist from a saved workspace (tiled, monocle, maximized, floating), drops
-/// containers left empty and keeps the focus indexes in range. Returns how many windows were removed.
+/// Drop closed and permanently ignored windows without changing which surviving app has focus.
 fn prune_closed_windows(workspace: &mut Workspace) -> usize {
-    let alive = |w: &Window| w.exe().is_ok();
-    let mut removed = 0usize;
+    fn prune_windows(focus: usize, windows: &mut VecDeque<Window>) -> (usize, usize) {
+        let mut seen = 0;
+        let mut new_focus = 0;
+        windows.retain(|window| {
+            let keep = window.can_restore_from_state();
+            if keep && seen < focus {
+                new_focus += 1;
+            }
+            seen += 1;
+            keep
+        });
+        let remaining = windows.len();
+        (seen - remaining, new_focus.min(remaining.saturating_sub(1)))
+    }
 
-    let containers_before = workspace.containers().len();
-    for container in workspace.containers_mut().iter_mut() {
-        let before = container.windows().len();
-        container.windows_mut().retain(alive);
-        removed += before - container.windows().len();
-        if container.focused_window_idx() >= container.windows().len() {
-            container.focus_window(container.windows().len().saturating_sub(1));
+    let (mut removed, floating_focus) = prune_windows(
+        workspace.focused_floating_window_idx(),
+        workspace.floating_windows_mut(),
+    );
+    workspace.floating_windows.focus(floating_focus);
+
+    for container in workspace
+        .containers
+        .elements_mut()
+        .iter_mut()
+        .chain(&mut workspace.monocle_container)
+    {
+        let (dropped, focus) =
+            prune_windows(container.focused_window_idx(), container.windows_mut());
+        removed += dropped;
+        if focus != container.focused_window_idx() {
+            container.focus_window(focus);
         }
     }
-    workspace.containers_mut().retain(|c| !c.windows().is_empty());
+
+    let lost_monocle = workspace
+        .monocle_container
+        .as_ref()
+        .is_some_and(|c| c.windows().is_empty());
+    if lost_monocle {
+        workspace.monocle_container = None;
+    }
+    let lost_maximized = workspace
+        .maximized_window
+        .is_some_and(|window| !window.can_restore_from_state());
+    if lost_maximized {
+        workspace.maximized_window = None;
+        removed += 1;
+    }
+    if removed > 0 && workspace.floating_windows().is_empty() {
+        workspace.layer = WorkspaceLayer::Tiling;
+    }
+
+    // A restore slot is a gap, including the one after the last surviving tile.
+    // Only focus must be clamped to an existing element.
+    let surviving_before = |slot| {
+        workspace
+            .containers()
+            .iter()
+            .take(slot)
+            .filter(|c| !c.windows().is_empty())
+            .count()
+    };
+    let focus = workspace.focused_container_idx();
+    let new_focus = surviving_before(focus);
+    let monocle_slot = workspace
+        .monocle_container
+        .as_ref()
+        .map(|_| surviving_before(workspace.monocle_container_restore_idx.unwrap_or(focus)));
+    workspace.maximized_window_restore_idx = workspace
+        .maximized_window
+        .map(|_| surviving_before(workspace.maximized_window_restore_idx.unwrap_or(focus)));
+    workspace.monocle_container_restore_idx = monocle_slot;
+
+    let containers_before = workspace.containers().len();
+    workspace
+        .containers_mut()
+        .retain(|c| !c.windows().is_empty());
     let containers_now = workspace.containers().len();
-    if containers_now != containers_before {
-        // per-container sizes no longer line up with the containers; let the layout start fresh
-        workspace.resize_dimensions = vec![None; containers_now];
-        workspace.monocle_container_restore_idx = None;
-        workspace.maximized_window_restore_idx = None;
+    let lost_container = containers_now != containers_before || lost_monocle;
+    if lost_container || lost_maximized {
+        workspace.latest_layout.clear();
+    }
+    if lost_container {
+        workspace.resize_dimensions =
+            vec![None; containers_now + usize::from(monocle_slot.is_some())];
         workspace.preselected_container_idx = None;
         workspace.promotion_swap_container_idx = None;
     }
-    if workspace.focused_container_idx() >= containers_now {
-        workspace.focus_container(containers_now.saturating_sub(1));
+    let new_focus = new_focus.min(containers_now.saturating_sub(1));
+    if new_focus != focus {
+        workspace.focus_container(new_focus);
     }
-
-    if let Some(container) = workspace.monocle_container.as_mut() {
-        let before = container.windows().len();
-        container.windows_mut().retain(alive);
-        removed += before - container.windows().len();
-        if container.windows().is_empty() {
-            workspace.monocle_container = None;
-            workspace.monocle_container_restore_idx = None;
-        } else if container.focused_window_idx() >= container.windows().len() {
-            container.focus_window(0);
-        }
-    }
-
-    if let Some(window) = workspace.maximized_window
-        && !alive(&window)
-    {
-        workspace.maximized_window = None;
-        workspace.maximized_window_restore_idx = None;
-        removed += 1;
-    }
-
-    let before = workspace.floating_windows().len();
-    workspace.floating_windows_mut().retain(alive);
-    removed += before - workspace.floating_windows().len();
-    let floating_now = workspace.floating_windows().len();
-    if workspace.focused_floating_window_idx() >= floating_now {
-        workspace.floating_windows.focus(floating_now.saturating_sub(1));
-    }
-
     removed
 }

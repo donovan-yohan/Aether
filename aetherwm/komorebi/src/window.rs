@@ -7,7 +7,6 @@ use crate::IGNORE_IDENTIFIERS;
 use crate::LAYERED_WHITELIST;
 use crate::MANAGE_IDENTIFIERS;
 use crate::NO_TITLEBAR;
-use crate::PERMAIGNORE_CLASSES;
 use crate::REGEX_IDENTIFIERS;
 use crate::SLOW_APPLICATION_COMPENSATION_TIME;
 use crate::SLOW_APPLICATION_IDENTIFIERS;
@@ -89,6 +88,13 @@ static TILE_PARKS: std::sync::LazyLock<parking_lot::Mutex<HashMap<isize, TilePar
 
 pub static MINIMUM_WIDTH: AtomicI32 = AtomicI32::new(0);
 pub static MINIMUM_HEIGHT: AtomicI32 = AtomicI32::new(0);
+
+fn permanently_ignored_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Chrome_RenderWidgetHostHWND" | "Windows.Internal.Shell.TabProxyWindow"
+    )
+}
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -1422,6 +1428,15 @@ impl Window {
         WindowsApi::real_window_class_w(self.hwnd)
     }
 
+    pub(crate) fn can_restore_from_state(self) -> bool {
+        // Saved workspaces include legitimately cloaked windows. Only apply the
+        // permanent exclusions here, not the visibility checks in should_manage.
+        self.exe().is_ok()
+            && !self
+                .class()
+                .is_ok_and(|class| permanently_ignored_class(&class))
+    }
+
     pub fn is_cloaked(self) -> eyre::Result<bool> {
         WindowsApi::is_window_cloaked(self.hwnd)
     }
@@ -1478,6 +1493,18 @@ impl Window {
             return Ok(false);
         }
 
+        // Explorer's tab proxies can acquire a caption and emit title changes while
+        // invisible. Mark these helpers before transient checks can schedule a retry.
+        debug.is_window = true;
+        let Ok(class) = self.class() else {
+            return Ok(false);
+        };
+        if permanently_ignored_class(&class) {
+            debug.class = Some(class.clone());
+            debug.matches_permaignore_class = Some(class);
+            return Ok(false);
+        }
+
         // Hyprland: a window parked in a special workspace (scratchpad) is not tiled while it is there
         if crate::hypr::special::is_special(self.hwnd) || crate::hypr::actions::is_parked(self.hwnd) {
             return Ok(false);
@@ -1491,7 +1518,7 @@ impl Window {
 
         // Aether: games are never tiled. A game often opens with a title bar for a moment before it goes fullscreen;
         // tiling it then shrinks it, and games like Overwatch save that as "windowed" for every later launch.
-        if let (Ok(class), Ok(path)) = (self.class(), self.path())
+        if let Ok(path) = self.path()
             && crate::hypr::is_game(&class, &path)
         {
             return Ok(false);
@@ -1501,8 +1528,6 @@ impl Window {
         if crate::hypr::is_splash(self.hwnd) {
             return Ok(false);
         }
-
-        debug.is_window = true;
 
         let rect = WindowsApi::window_rect(self.hwnd).unwrap_or_default();
 
@@ -1546,7 +1571,7 @@ impl Window {
             (true, _) |
             // If not allowing cloaked windows, we need to ensure the window is not cloaked
             (false, false) => {
-                if let (Ok(title), Ok(exe_name), Ok(class), Ok(path)) = (self.title(), self.exe(), self.class(), self.path()) {
+                if let (Ok(title), Ok(exe_name), Ok(path)) = (self.title(), self.exe(), self.path()) {
                     debug.title = Some(title.clone());
                     debug.exe_name = Some(exe_name.clone());
                     debug.class = Some(class.clone());
@@ -1617,14 +1642,6 @@ fn window_is_eligible(
                 || (class == "XamlWindow" && title == "Snipping Tool Overlay")))
     {
         return false;
-    }
-
-    {
-        let permaignore_classes = PERMAIGNORE_CLASSES.lock();
-        if permaignore_classes.contains(class) {
-            debug.matches_permaignore_class = Some(class.clone());
-            return false;
-        }
     }
 
     let regex_identifiers = REGEX_IDENTIFIERS.lock();
