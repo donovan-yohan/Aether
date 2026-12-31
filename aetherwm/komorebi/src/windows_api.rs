@@ -252,6 +252,19 @@ pub(crate) type LauncherPeerPlacement = (isize, (u32, u32), Rect);
 
 pub struct WindowsApi;
 
+fn has_cloak_reason(flags: u32) -> bool {
+    flags & (DWM_CLOAKED_APP | DWM_CLOAKED_SHELL | DWM_CLOAKED_INHERITED) != 0
+}
+
+#[test]
+fn dwm_cloak_reasons_can_be_combined() {
+    assert!(!has_cloak_reason(0));
+    for reason in [DWM_CLOAKED_APP, DWM_CLOAKED_SHELL, DWM_CLOAKED_INHERITED] {
+        assert!(has_cloak_reason(reason));
+        assert!(has_cloak_reason(reason | DWM_CLOAKED_SHELL));
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static FIXTURE_FOREGROUND: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
@@ -1907,10 +1920,7 @@ impl WindowsApi {
         let mut cloaked: u32 = 0;
         Self::dwm_get_window_attribute(hwnd, DWMWA_CLOAKED, &mut cloaked)?;
 
-        Ok(matches!(
-            cloaked,
-            DWM_CLOAKED_APP | DWM_CLOAKED_SHELL | DWM_CLOAKED_INHERITED
-        ))
+        Ok(has_cloak_reason(cloaked))
     }
 
     pub fn is_window(hwnd: isize) -> bool {

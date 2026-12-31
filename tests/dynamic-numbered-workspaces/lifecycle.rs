@@ -31,8 +31,10 @@ impl Container {
     fn windows_mut(&mut self) -> &mut VecDeque<Window> { &mut self.windows.entries }
     fn focused_window_idx(&self) -> usize { self.windows.focused }
     fn focus_window(&mut self, slot: usize) { self.windows.focus(slot); }
+    fn load_focused_window(&self) { assert!(self.focused_window().is_some()); }
     fn restore(&mut self) { unreachable!("not a native restoration fixture") }
 }
+const TAB_PROXY: isize = isize::MAX;
 #[derive(Clone, Copy, Default)]
 struct Window { hwnd: isize }
 impl Window {
@@ -42,6 +44,14 @@ impl Window {
     fn restore(&mut self) { unreachable!("not a native restoration fixture") }
     fn exe(&self) -> Result<()> {
         if self.hwnd < 0 { Err("unreadable synthetic HWND".into()) } else { Ok(()) }
+    }
+    fn class(self) -> Result<String> {
+        let class = if self.hwnd == TAB_PROXY {
+            "Windows.Internal.Shell.TabProxyWindow"
+        } else {
+            "Chrome_WidgetWin_1"
+        };
+        Ok(class.into())
     }
     fn is_focused(&self) -> bool { false }
     fn minimize(&self) { unreachable!("fixture has no native foreground window") }
@@ -113,7 +123,9 @@ impl Workspace {
     fn remove_focused_container(&mut self) -> Option<Container> { self.containers.entries.pop_front() }
     fn add_container_to_back(&mut self, container: Container) { self.containers.entries.push_back(container); }
     fn focused_container(&self) -> Option<&Container> { self.containers.entries.get(self.focused_container_idx()) }
-    fn reintegrate_monocle_container(&mut self) -> Result<()> { unreachable!() }
+    fn focused_container_mut(&mut self) -> Option<&mut Container> { self.containers.entries.get_mut(self.containers.focused) }
+    fn focused_floating_window(&self) -> Option<&Window> { self.floating_windows().get(self.focused_floating_window_idx()) }
+    RESTORE_TRANSITIONS
     fn cancel_preselect(&mut self) {
         if let Some(slot) = self.preselected_container_idx.take() { self.containers.entries.remove(slot); }
     }
@@ -244,6 +256,168 @@ fn fixture() -> WindowManager {
         wm.monitors.entries.push_back(monitor);
     }
     wm
+}
+
+#[cfg(restore_transitions)]
+mod saved_tiles {
+    use super::*;
+
+    fn restore(work: Workspace) -> Workspace {
+        let mut manager = fixture();
+        let mut monitors = fixture().monitors;
+        let monitor = &mut monitors.elements_mut()[1];
+        monitor.ensure_workspace_count(2);
+        monitor.workspaces_mut()[1] = work;
+        manager.apply_state(State { monitors });
+        manager.monitors()[1].workspaces()[1].clone()
+    }
+
+    #[test]
+    fn focused_container_survives_a_removed_predecessor() {
+        let mut work = Workspace::default();
+        for hwnd in [TAB_PROXY, 10, 20] {
+            work.add_container_to_back(cached_members_container(&[hwnd]));
+        }
+        work.focus_container(1);
+        let restored = restore(work);
+        assert_eq!(restored.containers().len(), 2);
+        assert_eq!(restored.restore_focus_candidate().unwrap().hwnd, 10);
+        assert_eq!(
+            restore(restored).restore_focus_candidate().unwrap().hwnd,
+            10
+        );
+    }
+
+    #[test]
+    fn focused_stack_member_survives_a_removed_predecessor() {
+        let mut work = Workspace::default();
+        let mut stack = cached_members_container(&[TAB_PROXY, 11, 12]);
+        stack.focus_window(1);
+        work.add_container_to_back(stack);
+        assert_eq!(restore(work).restore_focus_candidate().unwrap().hwnd, 11);
+    }
+
+    #[test]
+    fn floating_focus_survives_a_removed_predecessor() {
+        let mut work = Workspace::default();
+        work.layer = WorkspaceLayer::Floating;
+        work.floating_windows_mut()
+            .extend([TAB_PROXY, 21, 22].map(|hwnd| Window { hwnd }));
+        work.floating_windows.focus(1);
+        assert_eq!(restore(work).restore_focus_candidate().unwrap().hwnd, 21);
+    }
+
+    #[test]
+    fn pruning_only_tiles_keeps_an_explicitly_selected_floating_layer() {
+        for hwnd in [TAB_PROXY, -1] {
+            let mut work = Workspace::default();
+            work.add_container_to_back(cached_members_container(&[hwnd]));
+            work.add_container_to_back(cached_members_container(&[23]));
+            work.layer = WorkspaceLayer::Floating;
+            let restored = restore(work);
+            assert_eq!(restored.containers().len(), 1);
+            assert!(restored.floating_windows().is_empty());
+            assert!(matches!(restored.layer, WorkspaceLayer::Floating));
+        }
+    }
+
+    #[test]
+    fn a_maximized_float_keeps_its_layer_when_another_float_is_pruned() {
+        let mut work = Workspace::default();
+        work.layer = WorkspaceLayer::Floating;
+        work.floating_windows_mut()
+            .push_back(Window { hwnd: TAB_PROXY });
+        work.maximized_window = Some(Window { hwnd: 24 });
+        work.maximized_window_restore_idx = Some(0);
+        let restored = restore(work);
+        assert!(restored.floating_windows().is_empty());
+        assert_eq!(restored.restore_focus_candidate().unwrap().hwnd, 24);
+        assert!(matches!(restored.layer, WorkspaceLayer::Floating));
+    }
+
+    #[test]
+    fn last_floating_proxy_returns_focus_to_the_tile() {
+        let mut work = Workspace::default();
+        work.add_container_to_back(cached_members_container(&[23]));
+        work.layer = WorkspaceLayer::Floating;
+        work.floating_windows_mut()
+            .push_back(Window { hwnd: TAB_PROXY });
+        let restored = restore(work);
+        assert!(restored.floating_windows().is_empty());
+        assert_eq!(restored.restore_focus_candidate().unwrap().hwnd, 23);
+    }
+
+    #[test]
+    fn monocle_preserves_its_focused_member_and_middle_insertion_slot() {
+        let mut work = Workspace::default();
+        for hwnd in [TAB_PROXY, 10, 20] {
+            work.add_container_to_back(cached_members_container(&[hwnd]));
+        }
+        let mut stack = cached_members_container(&[-1, 31, 32]);
+        stack.focus_window(1);
+        work.monocle_container = Some(stack);
+        work.monocle_container_restore_idx = Some(2);
+        let mut restored = restore(work);
+        assert_eq!(restored.resize_dimensions, vec![None; 3]);
+        restored.reintegrate_monocle_container().unwrap();
+        assert_eq!(restored.focused_container_idx(), 1);
+        assert_eq!(restored.restore_focus_candidate().unwrap().hwnd, 31);
+        assert_eq!(restored.containers().len(), 3);
+    }
+
+    #[test]
+    fn maximized_window_can_return_to_the_end_or_an_empty_workspace() {
+        for count in 0..=2 {
+            let mut work = Workspace::default();
+            work.add_container_to_back(cached_members_container(&[TAB_PROXY]));
+            for hwnd in 1..=count {
+                work.add_container_to_back(cached_members_container(&[hwnd]));
+            }
+            work.maximized_window = Some(Window { hwnd: 41 });
+            work.maximized_window_restore_idx = Some(count as usize + 1);
+            let mut restored = restore(work);
+            restored.reintegrate_maximized_window().unwrap();
+            assert_eq!(restored.focused_container_idx(), count as usize);
+            assert_eq!(restored.restore_focus_candidate().unwrap().hwnd, 41);
+            assert_eq!(restored.containers().len(), count as usize + 1);
+        }
+    }
+
+    #[test]
+    fn empty_modes_do_not_keep_restore_slots() {
+        let mut work = Workspace::default();
+        work.monocle_container = Some(cached_members_container(&[TAB_PROXY]));
+        work.monocle_container_restore_idx = Some(0);
+        work.maximized_window = Some(Window { hwnd: -1 });
+        work.maximized_window_restore_idx = Some(0);
+        let restored = restore(work);
+        assert!(restored.monocle_container.is_none());
+        assert!(restored.monocle_container_restore_idx.is_none());
+        assert!(restored.maximized_window.is_none());
+        assert!(restored.maximized_window_restore_idx.is_none());
+        assert!(restored.restore_focus_candidate().is_none());
+    }
+
+    #[test]
+    fn a_maximized_proxy_does_not_leave_its_previous_geometry() {
+        let mut work = Workspace::default();
+        work.maximized_window = Some(Window { hwnd: TAB_PROXY });
+        work.maximized_window_restore_idx = Some(0);
+        work.latest_layout.push(Rect::default());
+        let restored = restore(work);
+        assert!(restored.is_empty());
+        assert!(restored.latest_layout.is_empty());
+    }
+
+    #[test]
+    fn removing_a_maximized_float_returns_focus_to_the_remaining_tile() {
+        let mut work = Workspace::default();
+        work.add_container_to_back(cached_members_container(&[51]));
+        work.layer = WorkspaceLayer::Floating;
+        work.maximized_window = Some(Window { hwnd: TAB_PROXY });
+        work.maximized_window_restore_idx = Some(0);
+        assert_eq!(restore(work).restore_focus_candidate().unwrap().hwnd, 51);
+    }
 }
 
 fn focus(wm: &mut WindowManager, key: u32) -> Result<()> {
