@@ -5128,11 +5128,25 @@ mod tests {
             create(w!("Chrome_WidgetWin_1"))?,
             create(w!("CabinetWClass"))?,
             create(w!("Windows.Internal.Shell.TabProxyWindowPreview"))?,
+            create(w!("IME Settings"))?,
         ];
         for control in &controls {
             let window = Window::from(control.0);
             assert!(window.should_manage(None, &mut RuleDebug::default())?);
             saved.new_container_for_window(window);
+        }
+        for (name, class) in [(w!("IME"), "IME"), (w!("MSCTFIME UI"), "MSCTFIME UI")] {
+            let helper = create(name)?;
+            let window = Window::from(helper.0);
+            assert_eq!(window.class()?, class);
+            let uncloak = WindowManagerEvent::Uncloak(WinEvent::ObjectUncloaked, window);
+            let mut debug = RuleDebug::default();
+            assert!(
+                !window.should_manage(Some(uncloak), &mut debug)?,
+                "tiled {class} on uncloak"
+            );
+            assert_eq!(debug.matches_permaignore_class.as_deref(), Some(class));
+            assert!(!window.can_restore_from_state());
         }
         for event in [
             None,
