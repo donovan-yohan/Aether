@@ -90,9 +90,14 @@ pub static MINIMUM_WIDTH: AtomicI32 = AtomicI32::new(0);
 pub static MINIMUM_HEIGHT: AtomicI32 = AtomicI32::new(0);
 
 fn permanently_ignored_class(class: &str) -> bool {
+    // Input helpers inherit their owner's executable (including Discord's manage
+    // override). Tiling them on uncloak makes the reaper undo the layout again.
     matches!(
         class,
-        "Chrome_RenderWidgetHostHWND" | "Windows.Internal.Shell.TabProxyWindow"
+        "Chrome_RenderWidgetHostHWND"
+            | "Windows.Internal.Shell.TabProxyWindow"
+            | "IME"
+            | "MSCTFIME UI"
     )
 }
 
@@ -1493,8 +1498,8 @@ impl Window {
             return Ok(false);
         }
 
-        // Explorer's tab proxies can acquire a caption and emit title changes while
-        // invisible. Mark these helpers before transient checks can schedule a retry.
+        // Invisible helpers can emit title and uncloak events. Mark them before
+        // transient checks can schedule a retry or an app override can admit them.
         debug.is_window = true;
         let Ok(class) = self.class() else {
             return Ok(false);

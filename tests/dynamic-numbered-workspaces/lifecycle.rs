@@ -35,6 +35,8 @@ impl Container {
     fn restore(&mut self) { unreachable!("not a native restoration fixture") }
 }
 const TAB_PROXY: isize = isize::MAX;
+const IME: isize = isize::MAX - 1;
+const IME_UI: isize = isize::MAX - 2;
 #[derive(Clone, Copy, Default)]
 struct Window { hwnd: isize }
 impl Window {
@@ -46,10 +48,11 @@ impl Window {
         if self.hwnd < 0 { Err("unreadable synthetic HWND".into()) } else { Ok(()) }
     }
     fn class(self) -> Result<String> {
-        let class = if self.hwnd == TAB_PROXY {
-            "Windows.Internal.Shell.TabProxyWindow"
-        } else {
-            "Chrome_WidgetWin_1"
+        let class = match self.hwnd {
+            TAB_PROXY => "Windows.Internal.Shell.TabProxyWindow",
+            IME => "IME",
+            IME_UI => "MSCTFIME UI",
+            _ => "Chrome_WidgetWin_1",
         };
         Ok(class.into())
     }
@@ -270,6 +273,18 @@ mod saved_tiles {
         monitor.workspaces_mut()[1] = work;
         manager.apply_state(State { monitors });
         manager.monitors()[1].workspaces()[1].clone()
+    }
+
+    #[test]
+    fn restored_input_helpers_do_not_displace_the_app() {
+        let mut work = Workspace::default();
+        for hwnd in [IME, 10, IME_UI] {
+            work.add_container_to_back(cached_members_container(&[hwnd]));
+        }
+        work.focus_container(2);
+        let restored = restore(work);
+        assert_eq!(restored.containers().len(), 1);
+        assert_eq!(restored.restore_focus_candidate().unwrap().hwnd, 10);
     }
 
     #[test]
